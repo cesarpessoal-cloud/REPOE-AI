@@ -1,0 +1,6 @@
+{
+  "name": "Repõe Aí",
+  "description": "Lista de compras inteligente, leitor de cupom fiscal (NFC-e) e previsão automática de reposição para sua casa.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,794 @@
+import { useEffect, useRef, useState } from 'react';
+import { Html5Qrcode } from 'html5-qrcode';
+import {
+  Ban,
+  Camera,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Link2,
+  Plus,
+  QrCode,
+  ReceiptText,
+  ShoppingBag,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import {
+  CATEGORIES,
+  Category,
+  IgnoredItem,
+  NfceDraftItem,
+  NfceReceiptDraft,
+  NfceTriageAction,
+  PantryItem,
+  UNITS,
+  Unit,
+} from '../types';
+import { getTodayISO } from '../utils/dates';
+import {
+  buildSimulatedReceiptDraft,
+  parseNfceUrlWithFallback,
+} from '../utils/nfce';
+import { formatCurrencyBR } from '../utils/pricing';
+import { BottomSheet } from './BottomSheet';
+
+interface NfceScannerModalProps {
+  open: boolean;
+  onClose: () => void;
+  pantryItems: PantryItem[];
+  ignoredItems: IgnoredItem[];
+  onConfirmReceipt: (draft: NfceReceiptDraft) => void;
+}
+
+type CaptureMode = 'camera' | 'url';
+
+export function NfceScannerModal({
+  open,
+  onClose,
+  pantryItems,
+  ignoredItems,
+  onConfirmReceipt,
+}: NfceScannerModalProps) {
+  const [step, setStep] = useState<'capture' | 'review'>('capture');
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('url');
+  const [urlInput, setUrlInput] = useState('');
+  const [isLoadingUrl, setIsLoadingUrl] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
+  const [showAutoIgnored, setShowAutoIgnored] = useState(false);
+
+  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const scannerContainerId = 'repoe-ai-qr-reader';
+
+  const stopCamera = async () => {
+    if (scannerRef.current) {
+      try {
+        if (scannerRef.current.isScanning) {
+          await scannerRef.current.stop();
+        }
+        scannerRef.current.clear();
+      } catch {
+        // Ignore cleanup error if scanner wasn't running
+      } finally {
+        scannerRef.current = null;
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      stopCamera();
+      setStep('capture');
+      setDraft(null);
+      setCameraError(null);
+      setIsLoadingUrl(false);
+      setShowAutoIgnored(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || step !== 'capture' || captureMode !== 'camera') {
+      stopCamera();
+      return;
+    }
+
+    let cancelled = false;
+    setCameraError(null);
+
+    const startCamera = async () => {
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        if (cancelled) return;
+
+        const scanner = new Html5Qrcode(scannerContainerId);
+        scannerRef.current = scanner;
+
+        await scanner.start(
+          { facingMode: 'environment' },
+          { fps: 10, qrbox: { width: 220, height: 220 } },
+          async (decodedText) => {
+            if (cancelled) return;
+            await stopCamera();
+            setUrlInput(decodedText);
+            setIsLoadingUrl(true);
+            const parsed = await parseNfceUrlWithFallback(
+              decodedText,
+              pantryItems,
+              ignoredItems
+            );
+            setDraft(parsed);
+            setIsLoadingUrl(false);
+            setStep('review');
+          },
+          () => {
+            // Frame scan miss ignored
+          }
+        );
+      } catch {
+        if (!cancelled) {
+          setCameraError(
+            'Câmera indisponível ou sem permissão neste navegador. Cole a URL da NFC-e ou use "Simular Cupom Fiscal Realista".'
+          );
+        }
+      }
+    };
+
+    startCamera();
+
+    return () => {
+      cancelled = true;
+      stopCamera();
+    };
+  }, [open, step, captureMode, pantryItems, ignoredItems]);
+
+  const handleParseUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!urlInput.trim()) return;
+    setIsLoadingUrl(true);
+    const parsed = await parseNfceUrlWithFallback(
+      urlInput.trim(),
+      pantryItems,
+      ignoredItems
+    );
+    setDraft(parsed);
+    setIsLoadingUrl(false);
+    setStep('review');
+  };
+
+  const handleSimulateReceipt = () => {
+    stopCamera();
+    const simulated = buildSimulatedReceiptDraft(pantryItems, ignoredItems);
+    setDraft(simulated);
+    setStep('review');
+  };
+
+  const handleUpdateLine = (
+    lineId: string,
+    patch: Partial<NfceDraftItem>
+  ) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        items: prev.items.map((line) =>
+          line.id === lineId ? { ...line, ...patch } : line
+        ),
+      };
+    });
+  };
+
+  const handleAddEmptyLine = () => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const newLine: NfceDraftItem = {
+        id: `manual-nfce-${Date.now()}`,
+        rawName: '',
+        matchedItemId: null,
+        autoIgnored: false,
+        triageAction: 'casual',
+        category: 'Mercearia',
+        quantity: 1,
+        unit: 'un',
+        unitPrice: 0,
+      };
+      return {
+        ...prev,
+        items: [...prev.items, newLine],
+      };
+    });
+  };
+
+  const handleRemoveLine = (lineId: string) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        items: prev.items.filter((line) => line.id !== lineId),
+      };
+    });
+  };
+
+  const recognizedLines =
+    draft?.items.filter((i) => i.matchedItemId !== null && !i.autoIgnored) ??
+    [];
+  const outOfRoutineLines =
+    draft?.items.filter((i) => i.matchedItemId === null && !i.autoIgnored) ??
+    [];
+  const autoIgnoredLines = draft?.items.filter((i) => i.autoIgnored) ?? [];
+
+  const restockOrAddCount =
+    draft?.items.filter(
+      (i) =>
+        i.rawName.trim() &&
+        (i.triageAction === 'restock' || i.triageAction === 'add_routine')
+    ).length ?? 0;
+
+  const casualCount =
+    draft?.items.filter(
+      (i) => i.rawName.trim() && i.triageAction === 'casual'
+    ).length ?? 0;
+
+  const receiptTotal =
+    draft?.items
+      .filter((i) => i.triageAction !== 'ignore')
+      .reduce((acc, i) => acc + i.quantity * i.unitPrice, 0) ?? 0;
+
+  const hasAnyActionable =
+    (draft?.items.some((i) => i.rawName.trim().length > 0) ?? false);
+
+  const handleConfirm = () => {
+    if (!draft) return;
+    onConfirmReceipt(draft);
+    onClose();
+  };
+
+  const renderQuantityAndPriceInputs = (line: NfceDraftItem) => (
+    <div className="grid grid-cols-12 gap-2">
+      <div className="col-span-6 flex">
+        <input
+          type="number"
+          step="any"
+          min="0.01"
+          value={line.quantity}
+          onChange={(e) =>
+            handleUpdateLine(line.id, {
+              quantity: Math.max(0.01, Number(e.target.value)),
+            })
+          }
+          aria-label="Quantidade"
+          className="w-full min-h-[38px] px-2.5 rounded-l-lg border border-r-0 border-slate-200 text-xs font-mono tabular-nums text-slate-900"
+        />
+        <select
+          value={line.unit}
+          onChange={(e) =>
+            handleUpdateLine(line.id, { unit: e.target.value as Unit })
+          }
+          aria-label="Unidade"
+          className="min-h-[38px] px-2 rounded-r-lg border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700"
+        >
+          {UNITS.map((u) => (
+            <option key={u} value={u}>
+              {u}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="col-span-6 relative">
+        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
+          R$
+        </span>
+        <input
+          type="number"
+          step="0.01"
+          min="0"
+          value={line.unitPrice}
+          onChange={(e) =>
+            handleUpdateLine(line.id, {
+              unitPrice: Math.max(0, Number(e.target.value)),
+            })
+          }
+          aria-label="Valor unitário"
+          className="w-full min-h-[38px] pl-8 pr-2.5 rounded-lg border border-slate-200 text-xs font-mono tabular-nums text-slate-900"
+        />
+      </div>
+    </div>
+  );
+
+  const renderTriageSelector = (line: NfceDraftItem) => {
+    const options: Array<{
+      value: NfceTriageAction;
+      label: string;
+      activeClass: string;
+    }> = [
+      {
+        value: 'casual',
+        label: 'Compra Avulsa',
+        activeClass: 'bg-slate-900 text-white border-slate-900',
+      },
+      {
+        value: 'add_routine',
+        label: 'Incluir na Rotina',
+        activeClass: 'bg-[#059669] text-white border-[#059669]',
+      },
+      {
+        value: 'ignore',
+        label: 'Sempre Ignorar',
+        activeClass: 'bg-[#EF4444] text-white border-[#EF4444]',
+      },
+    ];
+
+    return (
+      <div
+        className="grid grid-cols-3 gap-1.5"
+        role="group"
+        aria-label={`Classificar ${line.rawName}`}
+      >
+        {options.map((opt) => {
+          const isSelected = line.triageAction === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() =>
+                handleUpdateLine(line.id, { triageAction: opt.value })
+              }
+              className={`min-h-[38px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-all text-center leading-tight ${
+                isSelected
+                  ? opt.activeClass
+                  : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={
+        step === 'capture'
+          ? 'Escanear Nota Fiscal (NFC-e)'
+          : 'Conferência Rápida da Nota'
+      }
+      subtitle={
+        step === 'capture'
+          ? 'Leia o QR Code do cupom fiscal para repor a despensa e salvar preços'
+          : 'Itens da despensa repõem estoque; itens novos seguem sua triagem'
+      }
+      footer={
+        step === 'review' && draft ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between text-xs text-slate-600 px-0.5">
+              <span className="truncate">
+                <strong>{restockOrAddCount}</strong> p/ estoque
+                {casualCount > 0 && (
+                  <>
+                    {' · '}
+                    <strong>{casualCount}</strong> avulso
+                    {casualCount > 1 ? 's' : ''}
+                  </>
+                )}
+              </span>
+              <span className="font-mono font-bold text-sm text-slate-900 tabular-nums shrink-0">
+                Total: {formatCurrencyBR(receiptTotal)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setStep('capture')}
+                className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
+              >
+                Voltar
+              </button>
+              <button
+                type="button"
+                disabled={!hasAnyActionable}
+                onClick={handleConfirm}
+                className="flex-[1.8] min-h-[48px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all disabled:opacity-50"
+              >
+                <Check className="w-4 h-4" />
+                <span>Confirmar Nota</span>
+              </button>
+            </div>
+          </div>
+        ) : undefined
+      }
+    >
+      {step === 'capture' ? (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
+            <button
+              type="button"
+              onClick={() => setCaptureMode('camera')}
+              className={`min-h-[42px] rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-all ${
+                captureMode === 'camera'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-4 h-4" />
+              <span>Câmera ao vivo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCaptureMode('url')}
+              className={`min-h-[42px] rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-all ${
+                captureMode === 'url'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Link2 className="w-4 h-4" />
+              <span>Colar URL / Simular</span>
+            </button>
+          </div>
+
+          {captureMode === 'camera' ? (
+            <div className="space-y-3">
+              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[240px] flex flex-col items-center justify-center relative">
+                <div id={scannerContainerId} className="w-full" />
+                {cameraError && (
+                  <div className="p-5 text-center space-y-2">
+                    <QrCode className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-xs text-slate-200 leading-relaxed">
+                      {cameraError}
+                    </p>
+                  </div>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 text-center">
+                Aponte a câmera para o QR Code impresso no final do cupom fiscal (NFC-e).
+              </p>
+            </div>
+          ) : (
+            <form onSubmit={handleParseUrl} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="nfce-url-input"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  URL da Nota Fiscal (QR Code SEFAZ)
+                </label>
+                <input
+                  id="nfce-url-input"
+                  type="url"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://www.nfce.fazenda.sp.gov.br/..."
+                  className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLoadingUrl || !urlInput.trim()}
+                className="w-full min-h-[46px] px-4 rounded-xl bg-slate-900 text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-slate-800 disabled:opacity-50 transition-all"
+              >
+                <ReceiptText className="w-4 h-4" />
+                <span>
+                  {isLoadingUrl ? 'Consultando nota...' : 'Ler URL da Nota'}
+                </span>
+              </button>
+            </form>
+          )}
+
+          <div className="pt-3 border-t border-slate-200 space-y-2">
+            <button
+              type="button"
+              onClick={handleSimulateReceipt}
+              className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-50 border border-emerald-300 text-[#059669] text-sm font-bold flex items-center justify-center gap-2 hover:bg-emerald-100 active:scale-[0.98] transition-all"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Simular Cupom Fiscal Realista</span>
+            </button>
+            <p className="text-[11px] text-slate-500 text-center">
+              Demonstra itens reconhecidos da despensa + itens novos fora da rotina para triagem inteligente.
+            </p>
+          </div>
+        </div>
+      ) : (
+        draft && (
+          <div className="space-y-5">
+            {draft.sourceNote && (
+              <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                {draft.sourceNote}
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="nfce-market-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Nome do Mercado
+                </label>
+                <input
+                  id="nfce-market-name"
+                  type="text"
+                  required
+                  value={draft.marketName}
+                  onChange={(e) =>
+                    setDraft({ ...draft, marketName: e.target.value })
+                  }
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="nfce-date"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Data da Compra
+                </label>
+                <input
+                  id="nfce-date"
+                  type="date"
+                  max={getTodayISO()}
+                  value={draft.date}
+                  onChange={(e) => setDraft({ ...draft, date: e.target.value })}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
+            </div>
+
+            {/* Group 1: Recognized Pantry Items */}
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#059669]" />
+                  <h3 className="text-xs font-bold text-slate-900">
+                    Itens Reconhecidos da Despensa ({recognizedLines.length})
+                  </h3>
+                </div>
+                <span className="text-[11px] font-semibold text-[#059669]">
+                  Repor Estoque
+                </span>
+              </div>
+
+              {recognizedLines.length === 0 ? (
+                <p className="text-xs text-slate-500 py-1">
+                  Nenhum item desta nota corresponde a itens já cadastrados na despensa.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {recognizedLines.map((line) => {
+                    const isRestock = line.triageAction === 'restock';
+                    return (
+                      <div
+                        key={line.id}
+                        className={`p-3 rounded-xl border space-y-2.5 transition-colors ${
+                          isRestock
+                            ? 'bg-emerald-50/40 border-emerald-200'
+                            : 'bg-slate-50 border-slate-200 opacity-75'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={isRestock}
+                            onChange={(e) =>
+                              handleUpdateLine(line.id, {
+                                triageAction: e.target.checked
+                                  ? 'restock'
+                                  : 'casual',
+                              })
+                            }
+                            aria-label={`Repor ${line.rawName}`}
+                            className="w-5 h-5 accent-[#059669] rounded shrink-0"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <span className="block text-xs sm:text-sm font-bold text-slate-900 truncate">
+                              {line.rawName}
+                            </span>
+                            <select
+                              value={line.matchedItemId ?? ''}
+                              onChange={(e) => {
+                                const found = pantryItems.find(
+                                  (p) => p.id === e.target.value
+                                );
+                                handleUpdateLine(line.id, {
+                                  matchedItemId: e.target.value || null,
+                                  category: found
+                                    ? found.category
+                                    : line.category,
+                                  unit: found ? found.unit : line.unit,
+                                  triageAction: found ? 'restock' : 'casual',
+                                });
+                              }}
+                              aria-label="Item vinculado na despensa"
+                              className="mt-1 w-full min-h-[34px] px-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-[#059669]"
+                            >
+                              {pantryItems.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  Repor Estoque: {p.name}
+                                </option>
+                              ))}
+                              <option value="">
+                                Desvincular (mover para fora da rotina)
+                              </option>
+                            </select>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveLine(line.id)}
+                            aria-label="Remover linha"
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-[#EF4444] hover:bg-red-50 shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {renderQuantityAndPriceInputs(line)}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Group 2: New / Out-of-Routine Items */}
+            <section className="space-y-2.5 pt-2 border-t border-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShoppingBag className="w-4 h-4 text-[#F59E0B]" />
+                  <h3 className="text-xs font-bold text-slate-900">
+                    Itens Novos / Fora da Rotina ({outOfRoutineLines.length})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddEmptyLine}
+                  className="min-h-[34px] px-2.5 rounded-lg text-xs font-semibold text-[#059669] hover:bg-emerald-50 flex items-center gap-1 shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Adicionar linha</span>
+                </button>
+              </div>
+
+              {outOfRoutineLines.length === 0 ? (
+                <p className="text-xs text-slate-500 py-1">
+                  Nenhum item novo fora da rotina nesta nota.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {outOfRoutineLines.map((line) => (
+                    <div
+                      key={line.id}
+                      className={`p-3 rounded-xl border space-y-2.5 transition-colors ${
+                        line.triageAction === 'ignore'
+                          ? 'bg-red-50/40 border-red-200/70'
+                          : line.triageAction === 'add_routine'
+                          ? 'bg-emerald-50/40 border-emerald-200'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={line.rawName}
+                          onChange={(e) =>
+                            handleUpdateLine(line.id, {
+                              rawName: e.target.value,
+                            })
+                          }
+                          placeholder="Descrição do produto na nota"
+                          className="flex-1 min-h-[38px] px-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm font-semibold text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveLine(line.id)}
+                          aria-label="Remover linha"
+                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-[#EF4444] hover:bg-red-50 shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {renderTriageSelector(line)}
+
+                      <p className="text-[11px] text-slate-500">
+                        {line.triageAction === 'casual' &&
+                          'Compra avulsa: contabiliza o gasto no mercado sem ir para a despensa.'}
+                        {line.triageAction === 'add_routine' &&
+                          'Incluir na rotina: cria o item na despensa e passa a prever reposição.'}
+                        {line.triageAction === 'ignore' &&
+                          'Sempre ignorar: entra na lista de exclusão permanente nas próximas notas.'}
+                      </p>
+
+                      {line.triageAction === 'add_routine' && (
+                        <select
+                          value={line.category}
+                          onChange={(e) =>
+                            handleUpdateLine(line.id, {
+                              category: e.target.value as Category,
+                            })
+                          }
+                          aria-label="Categoria para incluir na despensa"
+                          className="w-full min-h-[38px] px-2.5 rounded-lg border border-emerald-200 bg-white text-xs font-medium text-slate-800"
+                        >
+                          {CATEGORIES.map((c) => (
+                            <option key={c} value={c}>
+                              Categoria na despensa: {c}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      {line.triageAction !== 'ignore' &&
+                        renderQuantityAndPriceInputs(line)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Auto-Ignored Items */}
+            {autoIgnoredLines.length > 0 && (
+              <section className="pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowAutoIgnored((prev) => !prev)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-slate-100 text-xs font-semibold text-slate-700 flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-2">
+                    <Ban className="w-3.5 h-3.5 text-slate-500" />
+                    <span>
+                      Ignorados automaticamente ({autoIgnoredLines.length})
+                    </span>
+                  </span>
+                  {showAutoIgnored ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+
+                {showAutoIgnored && (
+                  <div className="mt-2 space-y-2">
+                    {autoIgnoredLines.map((line) => (
+                      <div
+                        key={line.id}
+                        className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold text-slate-700 block truncate">
+                            {line.rawName}
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Na lista de exclusão permanente
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateLine(line.id, {
+                              autoIgnored: false,
+                              triageAction: 'casual',
+                            })
+                          }
+                          className="min-h-[34px] px-2.5 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold shrink-0 hover:bg-slate-100"
+                        >
+                          Reclassificar
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        )
+      )}
+    </BottomSheet>
+  );
+}

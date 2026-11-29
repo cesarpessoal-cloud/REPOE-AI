@@ -1,0 +1,241 @@
+import { useEffect, useState } from 'react';
+import { Check } from 'lucide-react';
+import { CATEGORIES, Category, PantryItem, UNITS, Unit } from '../types';
+import { getTodayISO } from '../utils/dates';
+import { BottomSheet } from './BottomSheet';
+
+export interface ItemFormValues {
+  name: string;
+  category: Category;
+  currentQuantity: number;
+  unit: Unit;
+  lastPurchaseDate: string;
+  warningMarginDays: number;
+  initialEstimatedDays: number;
+}
+
+interface ItemFormModalProps {
+  open: boolean;
+  editingItem: PantryItem | null;
+  onClose: () => void;
+  onSave: (values: ItemFormValues, editingId?: string) => void;
+}
+
+export function ItemFormModal({
+  open,
+  editingItem,
+  onClose,
+  onSave,
+}: ItemFormModalProps) {
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState<Category>('Mercearia');
+  const [currentQuantity, setCurrentQuantity] = useState<number>(1);
+  const [unit, setUnit] = useState<Unit>('un');
+  const [lastPurchaseDate, setLastPurchaseDate] = useState<string>(getTodayISO());
+  const [warningMarginDays, setWarningMarginDays] = useState<number>(3);
+  const [initialEstimatedDays, setInitialEstimatedDays] = useState<number>(15);
+
+  useEffect(() => {
+    if (!open) return;
+    if (editingItem) {
+      setName(editingItem.name);
+      setCategory(editingItem.category);
+      setCurrentQuantity(editingItem.currentQuantity || editingItem.lastPurchaseQuantity || 1);
+      setUnit(editingItem.unit);
+      setLastPurchaseDate(editingItem.lastPurchaseDate);
+      setWarningMarginDays(editingItem.warningMarginDays);
+      setInitialEstimatedDays(editingItem.initialEstimatedDays || 15);
+    } else {
+      setName('');
+      setCategory('Mercearia');
+      setCurrentQuantity(1);
+      setUnit('un');
+      setLastPurchaseDate(getTodayISO());
+      setWarningMarginDays(3);
+      setInitialEstimatedDays(15);
+    }
+  }, [open, editingItem]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    onSave(
+      {
+        name: trimmed,
+        category,
+        currentQuantity: Math.max(0, Number(currentQuantity) || 0),
+        unit,
+        lastPurchaseDate,
+        warningMarginDays: Math.max(1, Math.round(Number(warningMarginDays) || 3)),
+        initialEstimatedDays: Math.max(1, Math.round(Number(initialEstimatedDays) || 15)),
+      },
+      editingItem?.id
+    );
+    onClose();
+  };
+
+  const hasMultipleRecords = (editingItem?.history.filter((h) => h.type === 'purchase').length ?? 0) >= 2;
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={editingItem ? 'Editar item' : 'Novo item na despensa'}
+      subtitle={
+        editingItem
+          ? 'Ajuste os dados e parâmetros de aviso deste item'
+          : 'Cadastre um item para acompanhar e prever a reposição'
+      }
+      footer={
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl border border-zinc-300 bg-white text-zinc-700 font-semibold text-sm hover:bg-zinc-50 active:scale-[0.98] transition-all"
+          >
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            form="item-form"
+            className="flex-[1.6] min-h-[48px] px-4 py-2.5 rounded-xl bg-[#059669] text-white font-semibold text-sm flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all shadow-sm"
+          >
+            <Check className="w-4 h-4" />
+            <span>{editingItem ? 'Salvar alterações' : 'Adicionar à despensa'}</span>
+          </button>
+        </div>
+      }
+    >
+      <form id="item-form" onSubmit={handleSubmit} className="space-y-4">
+        <div>
+          <label htmlFor="item-name" className="block text-sm font-medium text-zinc-700 mb-1.5">
+            Nome do item
+          </label>
+          <input
+            id="item-name"
+            type="text"
+            required
+            placeholder="Ex.: Sabão em pó, Azeite, Queijo..."
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="w-full min-h-[46px] px-3.5 rounded-xl border border-zinc-300 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+          />
+        </div>
+
+        <div>
+          <span className="block text-sm font-medium text-zinc-700 mb-1.5">Categoria</span>
+          <div className="grid grid-cols-3 gap-2">
+            {CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategory(cat)}
+                className={`min-h-[42px] px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all whitespace-nowrap ${
+                  category === cat
+                    ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                    : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="item-qty" className="block text-sm font-medium text-zinc-700 mb-1.5">
+              Quantidade {editingItem ? 'atual' : 'comprada'}
+            </label>
+            <input
+              id="item-qty"
+              type="number"
+              step="any"
+              min="0"
+              required
+              value={currentQuantity}
+              onChange={(e) => setCurrentQuantity(Number(e.target.value))}
+              className="w-full min-h-[46px] px-3.5 rounded-xl border border-zinc-300 text-sm font-mono tabular-nums text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="item-unit" className="block text-sm font-medium text-zinc-700 mb-1.5">
+              Unidade
+            </label>
+            <select
+              id="item-unit"
+              value={unit}
+              onChange={(e) => setUnit(e.target.value as Unit)}
+              className="w-full min-h-[46px] px-3 rounded-xl border border-zinc-300 bg-white text-sm font-medium text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+            >
+              {UNITS.map((u) => (
+                <option key={u} value={u}>
+                  {u}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="item-date" className="block text-sm font-medium text-zinc-700 mb-1.5">
+              Última compra
+            </label>
+            <input
+              id="item-date"
+              type="date"
+              required
+              max={getTodayISO()}
+              value={lastPurchaseDate}
+              onChange={(e) => setLastPurchaseDate(e.target.value)}
+              className="w-full min-h-[46px] px-3 rounded-xl border border-zinc-300 text-sm text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="item-margin" className="block text-sm font-medium text-zinc-700 mb-1.5">
+              Avisar antes (dias)
+            </label>
+            <input
+              id="item-margin"
+              type="number"
+              min="1"
+              max="30"
+              required
+              value={warningMarginDays}
+              onChange={(e) => setWarningMarginDays(Number(e.target.value))}
+              className="w-full min-h-[46px] px-3.5 rounded-xl border border-zinc-300 text-sm font-mono tabular-nums text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label
+            htmlFor="item-initial-days"
+            className="block text-sm font-medium text-zinc-700 mb-1.5"
+          >
+            Duração estimada inicial (dias)
+          </label>
+          <input
+            id="item-initial-days"
+            type="number"
+            min="1"
+            max="365"
+            required
+            value={initialEstimatedDays}
+            onChange={(e) => setInitialEstimatedDays(Number(e.target.value))}
+            className="w-full min-h-[46px] px-3.5 rounded-xl border border-zinc-300 text-sm font-mono tabular-nums text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+          />
+          <p className="text-xs text-zinc-500 mt-1.5">
+            {hasMultipleRecords
+              ? 'Este item já possui 2+ registros: o cálculo automático usa o histórico real de consumo.'
+              : 'Usado para gerar a previsão inicial; recalibrado automaticamente nas próximas reposições.'}
+          </p>
+        </div>
+      </form>
+    </BottomSheet>
+  );
+}

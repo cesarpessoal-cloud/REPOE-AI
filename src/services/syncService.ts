@@ -1,0 +1,581 @@
+import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
+import {
+  CasualExpense,
+  Category,
+  ExtraShoppingItem,
+  HistoryRecord,
+  IgnoredItem,
+  PantryItem,
+  PriceRecord,
+  Unit,
+} from '../types';
+
+const DEFAULT_SUPABASE_URL = 'https://afaisnzcutrhwtbdvwtv.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY =
+  'sb_publishable_JlpyjfYIOajeWXEvAx7WnQ_FAZbmN31';
+
+function sanitizeEnvValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  // Remove repeated leading/trailing single or double quotes
+  cleaned = cleaned.replace(/^["']+|["']+$/g, '').trim();
+  if (
+    !cleaned ||
+    cleaned.toLowerCase() === 'undefined' ||
+    cleaned.toLowerCase() === 'null'
+  ) {
+    return '';
+  }
+  return cleaned;
+}
+
+function normalizeSupabaseUrl(raw: unknown): string {
+  return sanitizeEnvValue(raw).replace(/\/+$/, '');
+}
+
+function validateHttpsSupabaseUrl(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveSupabaseCredentials(): {
+  url: string;
+  anonKey: string;
+} | null {
+  const envUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
+  const candidateUrl = envUrl.startsWith('https://')
+    ? envUrl
+    : normalizeSupabaseUrl(DEFAULT_SUPABASE_URL);
+
+  const validatedUrl =
+    validateHttpsSupabaseUrl(candidateUrl) ??
+    validateHttpsSupabaseUrl(normalizeSupabaseUrl(DEFAULT_SUPABASE_URL));
+
+  if (!validatedUrl) return null;
+
+  const envKey = sanitizeEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY);
+  const resolvedKey = envKey || sanitizeEnvValue(DEFAULT_SUPABASE_ANON_KEY);
+  if (!resolvedKey) return null;
+
+  return {
+    url: validatedUrl,
+    anonKey: resolvedKey,
+  };
+}
+
+let cachedClient: SupabaseClient | null = null;
+let cachedSignature: string | null = null;
+
+export function isSupabaseConfigured(): boolean {
+  return Boolean(resolveSupabaseCredentials());
+}
+
+export function getSupabaseClient(): SupabaseClient | null {
+  const creds = resolveSupabaseCredentials();
+  if (!creds) return null;
+
+  const safeUrl = validateHttpsSupabaseUrl(creds.url);
+  if (!safeUrl) return null;
+
+  const signature = `${safeUrl}|${creds.anonKey}`;
+  if (!cachedClient || cachedSignature !== signature) {
+    try {
+      cachedClient = createClient(safeUrl, creds.anonKey, {
+        realtime: {
+          params: {
+            eventsPerSecond: 10,
+          },
+        },
+      });
+      cachedSignature = signature;
+    } catch {
+      cachedClient = null;
+      cachedSignature = null;
+      return null;
+    }
+  }
+  return cachedClient;
+}
+
+export function generateInviteCode(): string {
+  const num = Math.floor(1000 + Math.random() * 9000);
+  return `CASA-${num}`;
+}
+
+export function normalizeInviteCode(raw: string): string {
+  return raw
+    .toUpperCase()
+    .trim()
+    .replace(/\s+/g, '-');
+}
+
+export const SUPABASE_SQL_SCHEMA = `-- Repõe Aí — Estrutura SQL para Sincronização em Tempo Real (Supabase)
+-- Cole e execute no SQL Editor do seu projeto Supabase.
+
+create extension if not exists "pgcrypto";
+
+create table if not exists public.households (
+  id uuid primary key default gen_random_uuid(),
+  invite_code text unique not null,
+  last_updated_by text,
+  last_updated_at timestamptz default now(),
+  extra_items jsonb not null default '[]'::jsonb,
+  casual_expenses jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.items (
+  id text primary key,
+  household_id uuid not null references public.households(id) on delete cascade,
+  name text not null,
+  category text not null,
+  current_quantity numeric not null default 0,
+  last_purchase_quantity numeric not null default 1,
+  unit text not null default 'un',
+  last_purchase_date date not null,
+  warning_margin_days integer not null default 3,
+  initial_estimated_days integer not null default 15,
+  manually_out_of_stock boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.purchase_history (
+  id text primary key,
+  household_id uuid not null references public.households(id) on delete cascade,
+  item_id text not null references public.items(id) on delete cascade,
+  event_date date not null,
+  quantity numeric not null default 0,
+  event_type text not null check (event_type in ('purchase', 'finished')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.price_records (
+  id text primary key,
+  household_id uuid not null references public.households(id) on delete cascade,
+  item_id text not null references public.items(id) on delete cascade,
+  market_name text not null,
+  unit_price numeric not null,
+  quantity numeric not null default 1,
+  recorded_date date not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.ignored_items (
+  id text primary key,
+  household_id uuid not null references public.households(id) on delete cascade,
+  name text not null,
+  normalized_name text not null,
+  category text not null default 'Outros',
+  unit text not null default 'un',
+  ignored_at date not null default current_date,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_items_household on public.items(household_id);
+create index if not exists idx_history_household on public.purchase_history(household_id);
+create index if not exists idx_prices_household on public.price_records(household_id);
+create index if not exists idx_ignored_household on public.ignored_items(household_id);
+
+-- Habilita Realtime nas tabelas compartilhadas
+alter publication supabase_realtime add table public.households;
+alter publication supabase_realtime add table public.items;
+alter publication supabase_realtime add table public.purchase_history;
+alter publication supabase_realtime add table public.price_records;
+alter publication supabase_realtime add table public.ignored_items;
+
+-- Políticas de acesso por código de convite (para uso rápido com anon key)
+alter table public.households enable row level security;
+alter table public.items enable row level security;
+alter table public.purchase_history enable row level security;
+alter table public.price_records enable row level security;
+alter table public.ignored_items enable row level security;
+
+create policy "Allow household access" on public.households for all using (true) with check (true);
+create policy "Allow items access" on public.items for all using (true) with check (true);
+create policy "Allow history access" on public.purchase_history for all using (true) with check (true);
+create policy "Allow prices access" on public.price_records for all using (true) with check (true);
+create policy "Allow ignored access" on public.ignored_items for all using (true) with check (true);`;
+
+interface RemoteSnapshot {
+  householdId: string;
+  inviteCode: string;
+  lastUpdatedBy: string | null;
+  lastUpdatedAt: string | null;
+  items: PantryItem[];
+  extraItems: ExtraShoppingItem[];
+  priceRecords: PriceRecord[];
+  ignoredItems: IgnoredItem[];
+  casualExpenses: CasualExpense[];
+}
+
+export async function fetchHouseholdSnapshot(
+  householdId: string
+): Promise<RemoteSnapshot | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const { data: household, error: hErr } = await client
+    .from('households')
+    .select('id, invite_code, last_updated_by, last_updated_at, extra_items, casual_expenses')
+    .eq('id', householdId)
+    .single();
+
+  if (hErr || !household) return null;
+
+  const [itemsRes, historyRes, pricesRes, ignoredRes] = await Promise.all([
+    client.from('items').select('*').eq('household_id', householdId),
+    client.from('purchase_history').select('*').eq('household_id', householdId),
+    client.from('price_records').select('*').eq('household_id', householdId),
+    client.from('ignored_items').select('*').eq('household_id', householdId),
+  ]);
+
+  if (itemsRes.error || historyRes.error || pricesRes.error || ignoredRes.error) {
+    throw new Error('Erro ao carregar dados sincronizados do Supabase.');
+  }
+
+  const historyByItem = new Map<string, HistoryRecord[]>();
+  for (const row of historyRes.data || []) {
+    const list = historyByItem.get(row.item_id) || [];
+    list.push({
+      id: String(row.id),
+      date: String(row.event_date),
+      quantity: Number(row.quantity) || 0,
+      type: row.event_type === 'finished' ? 'finished' : 'purchase',
+    });
+    historyByItem.set(row.item_id, list);
+  }
+
+  const items: PantryItem[] = (itemsRes.data || []).map((row) => ({
+    id: String(row.id),
+    name: String(row.name),
+    category: row.category as Category,
+    currentQuantity: Number(row.current_quantity) || 0,
+    lastPurchaseQuantity: Number(row.last_purchase_quantity) || 1,
+    unit: (row.unit as Unit) || 'un',
+    lastPurchaseDate: String(row.last_purchase_date),
+    warningMarginDays: Number(row.warning_margin_days) || 3,
+    initialEstimatedDays: Number(row.initial_estimated_days) || 15,
+    manuallyOutOfStock: Boolean(row.manually_out_of_stock),
+    history: (historyByItem.get(String(row.id)) || []).sort((a, b) =>
+      a.date.localeCompare(b.date)
+    ),
+  }));
+
+  const priceRecords: PriceRecord[] = (pricesRes.data || []).map((row) => ({
+    id: String(row.id),
+    itemId: String(row.item_id),
+    marketName: String(row.market_name),
+    unitPrice: Number(row.unit_price) || 0,
+    quantity: Number(row.quantity) || 1,
+    date: String(row.recorded_date),
+  }));
+
+  const ignoredItems: IgnoredItem[] = (ignoredRes.data || []).map((row) => ({
+    id: String(row.id),
+    name: String(row.name),
+    normalizedName: String(row.normalized_name),
+    category: (row.category as Category) || 'Outros',
+    unit: (row.unit as Unit) || 'un',
+    ignoredAt: String(row.ignored_at),
+  }));
+
+  const extraItems: ExtraShoppingItem[] = Array.isArray(household.extra_items)
+    ? household.extra_items
+    : [];
+
+  const casualExpenses: CasualExpense[] = Array.isArray(household.casual_expenses)
+    ? household.casual_expenses
+    : [];
+
+  return {
+    householdId: String(household.id),
+    inviteCode: String(household.invite_code),
+    lastUpdatedBy: household.last_updated_by || null,
+    lastUpdatedAt: household.last_updated_at || null,
+    items,
+    extraItems,
+    priceRecords,
+    ignoredItems,
+    casualExpenses,
+  };
+}
+
+export async function joinOrCreateSupabaseHousehold(params: {
+  inviteCode: string;
+  memberName: string;
+  localItems: PantryItem[];
+  localExtraItems: ExtraShoppingItem[];
+  localPriceRecords: PriceRecord[];
+  localIgnoredItems: IgnoredItem[];
+  localCasualExpenses: CasualExpense[];
+}): Promise<RemoteSnapshot | null> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return null;
+  }
+
+  const code = normalizeInviteCode(params.inviteCode);
+
+  const { data: existing } = await client
+    .from('households')
+    .select('id')
+    .eq('invite_code', code)
+    .maybeSingle();
+
+  if (existing?.id) {
+    const snapshot = await fetchHouseholdSnapshot(String(existing.id));
+    if (snapshot) return snapshot;
+  }
+
+  const nowISO = new Date().toISOString();
+  const { data: created, error: createErr } = await client
+    .from('households')
+    .insert({
+      invite_code: code,
+      last_updated_by: params.memberName,
+      last_updated_at: nowISO,
+      extra_items: params.localExtraItems,
+      casual_expenses: params.localCasualExpenses,
+    })
+    .select('id')
+    .single();
+
+  if (createErr || !created?.id) {
+    throw new Error(
+      createErr?.message || 'Não foi possível criar a casa no Supabase.'
+    );
+  }
+
+  const householdId = String(created.id);
+  await pushFullStateToSupabase({
+    householdId,
+    memberName: params.memberName,
+    items: params.localItems,
+    extraItems: params.localExtraItems,
+    priceRecords: params.localPriceRecords,
+    ignoredItems: params.localIgnoredItems,
+    casualExpenses: params.localCasualExpenses,
+  });
+
+  const snapshot = await fetchHouseholdSnapshot(householdId);
+  if (!snapshot) {
+    throw new Error('Falha ao confirmar sincronização inicial.');
+  }
+  return snapshot;
+}
+
+export async function pushFullStateToSupabase(params: {
+  householdId: string;
+  memberName: string;
+  items: PantryItem[];
+  extraItems: ExtraShoppingItem[];
+  priceRecords: PriceRecord[];
+  ignoredItems: IgnoredItem[];
+  casualExpenses: CasualExpense[];
+}): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  const {
+    householdId,
+    memberName,
+    items,
+    extraItems,
+    priceRecords,
+    ignoredItems,
+    casualExpenses,
+  } = params;
+  const nowISO = new Date().toISOString();
+
+  await client
+    .from('households')
+    .update({
+      last_updated_by: memberName,
+      last_updated_at: nowISO,
+      extra_items: extraItems,
+      casual_expenses: casualExpenses,
+    })
+    .eq('id', householdId);
+
+  if (items.length > 0) {
+    const itemRows = items.map((item) => ({
+      id: item.id,
+      household_id: householdId,
+      name: item.name,
+      category: item.category,
+      current_quantity: item.currentQuantity,
+      last_purchase_quantity: item.lastPurchaseQuantity,
+      unit: item.unit,
+      last_purchase_date: item.lastPurchaseDate,
+      warning_margin_days: item.warningMarginDays,
+      initial_estimated_days: item.initialEstimatedDays,
+      manually_out_of_stock: item.manuallyOutOfStock,
+      updated_at: nowISO,
+    }));
+
+    await client.from('items').upsert(itemRows, { onConflict: 'id' });
+
+    const historyRows = items.flatMap((item) =>
+      item.history.map((h) => ({
+        id: h.id,
+        household_id: householdId,
+        item_id: item.id,
+        event_date: h.date,
+        quantity: h.quantity,
+        event_type: h.type,
+      }))
+    );
+
+    if (historyRows.length > 0) {
+      await client
+        .from('purchase_history')
+        .upsert(historyRows, { onConflict: 'id' });
+    }
+  }
+
+  if (priceRecords.length > 0) {
+    const priceRows = priceRecords.map((p) => ({
+      id: p.id,
+      household_id: householdId,
+      item_id: p.itemId,
+      market_name: p.marketName,
+      unit_price: p.unitPrice,
+      quantity: p.quantity,
+      recorded_date: p.date,
+    }));
+
+    await client.from('price_records').upsert(priceRows, { onConflict: 'id' });
+  }
+
+  if (ignoredItems.length > 0) {
+    const ignoredRows = ignoredItems.map((ig) => ({
+      id: ig.id,
+      household_id: householdId,
+      name: ig.name,
+      normalized_name: ig.normalizedName,
+      category: ig.category,
+      unit: ig.unit,
+      ignored_at: ig.ignoredAt,
+    }));
+
+    await client.from('ignored_items').upsert(ignoredRows, { onConflict: 'id' });
+  }
+}
+
+export async function deleteRemoteItem(
+  householdId: string,
+  itemId: string,
+  memberName: string
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  await client
+    .from('items')
+    .delete()
+    .eq('household_id', householdId)
+    .eq('id', itemId);
+
+  await client
+    .from('households')
+    .update({
+      last_updated_by: memberName,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', householdId);
+}
+
+export async function deleteRemoteIgnoredItem(
+  householdId: string,
+  ignoredId: string,
+  memberName: string
+): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  await client
+    .from('ignored_items')
+    .delete()
+    .eq('household_id', householdId)
+    .eq('id', ignoredId);
+
+  await client
+    .from('households')
+    .update({
+      last_updated_by: memberName,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', householdId);
+}
+
+export function subscribeHouseholdRealtime(
+  householdId: string,
+  onUpdate: () => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) return () => {};
+
+  const channel: RealtimeChannel = client
+    .channel(`household-${householdId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'households',
+        filter: `id=eq.${householdId}`,
+      },
+      onUpdate
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'items',
+        filter: `household_id=eq.${householdId}`,
+      },
+      onUpdate
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'purchase_history',
+        filter: `household_id=eq.${householdId}`,
+      },
+      onUpdate
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'price_records',
+        filter: `household_id=eq.${householdId}`,
+      },
+      onUpdate
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'ignored_items',
+        filter: `household_id=eq.${householdId}`,
+      },
+      onUpdate
+    )
+    .subscribe();
+
+  return () => {
+    client.removeChannel(channel);
+  };
+}

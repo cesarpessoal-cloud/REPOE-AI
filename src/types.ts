@@ -1,0 +1,134 @@
+export const CATEGORIES = [
+  'Mercearia',
+  'Bebidas',
+  'Limpeza',
+  'Higiene',
+  'Hortifrúti',
+  'Outros',
+] as const;
+
+export type Category = (typeof CATEGORIES)[number];
+
+export const UNITS = ['un', 'kg', 'g', 'L', 'ml', 'pct'] as const;
+
+export type Unit = (typeof UNITS)[number];
+
+export type StockStatus = 'critical' | 'warning' | 'ok';
+
+export type HistoryEventType = 'purchase' | 'finished';
+
+export interface HistoryRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  quantity: number;
+  type: HistoryEventType;
+}
+
+export interface PantryItem {
+  id: string;
+  name: string;
+  category: Category;
+  currentQuantity: number;
+  lastPurchaseQuantity: number;
+  unit: Unit;
+  lastPurchaseDate: string; // YYYY-MM-DD
+  history: HistoryRecord[];
+  warningMarginDays: number; // default 3
+  initialEstimatedDays: number; // default 15
+  manuallyOutOfStock: boolean;
+}
+
+export interface PriceRecord {
+  id: string;
+  itemId: string;
+  marketName: string;
+  unitPrice: number;
+  quantity: number;
+  date: string; // YYYY-MM-DD
+}
+
+export interface IgnoredItem {
+  id: string;
+  name: string;
+  normalizedName: string;
+  category: Category;
+  unit: Unit;
+  ignoredAt: string; // YYYY-MM-DD
+}
+
+export interface CasualExpense {
+  id: string;
+  name: string;
+  category: Category;
+  marketName: string;
+  quantity: number;
+  unit: Unit;
+  unitPrice: number;
+  totalPrice: number;
+  date: string; // YYYY-MM-DD
+}
+
+export interface ExtraShoppingItem {
+  id: string;
+  name: string;
+  category: Category;
+  quantity: number;
+  unit: Unit;
+  checked: boolean;
+  addedAt: string; // YYYY-MM-DD
+}
+
+export interface ItemForecast {
+  status: StockStatus;
+  daysRemaining: number;
+  expectedCycleDays: number;
+  averageIntervalDays: number | null;
+  dailyConsumption: number;
+  estimatedEndDate: string; // YYYY-MM-DD
+  progressPercent: number;
+  daysSinceLastPurchase: number;
+  purchaseCount: number;
+  isEstimatedFromSingleRecord: boolean;
+}
+
+export type AppTab = 'painel' | 'compras' | 'despensa' | 'metricas';
+
+export interface HouseholdSyncState {
+  inviteCode: string | null;
+  householdId: string | null;
+  memberName: string;
+  lastUpdatedBy: string | null;
+  lastUpdatedAt: string | null;
+}
+
+export interface BackupPayload {
+  version: number;
+  exportedAt: string;
+  items: PantryItem[];
+  extraItems: ExtraShoppingItem[];
+  priceRecords?: PriceRecord[];
+  ignoredItems?: IgnoredItem[];
+  casualExpenses?: CasualExpense[];
+}
+
+export type NfceTriageAction = 'restock' | 'casual' | 'add_routine' | 'ignore';
+
+export interface NfceDraftItem {
+  id: string;
+  rawName: string;
+  matchedItemId: string | null;
+  autoIgnored: boolean;
+  triageAction: NfceTriageAction;
+  category: Category;
+  quantity: number;
+  unit: Unit;
+  unitPrice: number;
+}
+
+export interface NfceReceiptDraft {
+  marketName: string;
+  date: string;
+  accessKey?: string | null;
+  sourceNote?: string;
+  items: NfceDraftItem[];
+}

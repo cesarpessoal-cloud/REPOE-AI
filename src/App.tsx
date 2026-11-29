@@ -1,0 +1,1324 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArchiveRestore,
+  BarChart3,
+  Cloud,
+  HardDrive,
+  LayoutGrid,
+  Package,
+  Plus,
+  ShoppingCart,
+  Undo2,
+  Users,
+} from 'lucide-react';
+import {
+  AppTab,
+  BackupPayload,
+  CasualExpense,
+  Category,
+  ExtraShoppingItem,
+  HouseholdSyncState,
+  IgnoredItem,
+  NfceReceiptDraft,
+  PantryItem,
+  PriceRecord,
+  Unit,
+} from './types';
+import { getTodayISO } from './utils/dates';
+import { calculateForecast } from './utils/forecast';
+import { normalizeProductName } from './utils/nfce';
+import { createSeedItems, createSeedPriceRecords } from './data/seedData';
+import {
+  deleteRemoteIgnoredItem,
+  deleteRemoteItem,
+  fetchHouseholdSnapshot,
+  isSupabaseConfigured,
+  joinOrCreateSupabaseHousehold,
+  normalizeInviteCode,
+  pushFullStateToSupabase,
+  subscribeHouseholdRealtime,
+} from './services/syncService';
+import { DashboardView } from './views/DashboardView';
+import { ShoppingListView } from './views/ShoppingListView';
+import { PantryView } from './views/PantryView';
+import { MetricsView } from './views/MetricsView';
+import { RestockModal } from './components/RestockModal';
+import { ItemFormModal, ItemFormValues } from './components/ItemFormModal';
+import { ItemDetailModal } from './components/ItemDetailModal';
+import { BackupModal } from './components/BackupModal';
+import { HouseholdSyncModal } from './components/HouseholdSyncModal';
+import { NfceScannerModal } from './components/NfceScannerModal';
+
+const STORAGE_KEY = 'repoe-ai:state:v1';
+const LEGACY_STORAGE_KEY = 'despensa-viva:state:v1';
+
+interface StoredState {
+  items: PantryItem[];
+  extraItems: ExtraShoppingItem[];
+  priceRecords: PriceRecord[];
+  ignoredItems: IgnoredItem[];
+  casualExpenses: CasualExpense[];
+  checkedPantryIds: string[];
+  pantryQuantities: Record<string, number>;
+  sync: HouseholdSyncState;
+}
+
+interface ToastState {
+  id: number;
+  message: string;
+  undoSnapshot?: StoredState;
+}
+
+function loadInitialState(): StoredState {
+  const todayISO = getTodayISO();
+  const defaultSync: HouseholdSyncState = {
+    inviteCode: null,
+    householdId: null,
+    memberName: 'Você',
+    lastUpdatedBy: null,
+    lastUpdatedAt: null,
+  };
+
+  try {
+    const raw =
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StoredState>;
+      if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+        return {
+          items: parsed.items,
+          extraItems: Array.isArray(parsed.extraItems) ? parsed.extraItems : [],
+          priceRecords:
+            Array.isArray(parsed.priceRecords) && parsed.priceRecords.length > 0
+              ? parsed.priceRecords
+              : createSeedPriceRecords(todayISO),
+          ignoredItems: Array.isArray(parsed.ignoredItems)
+            ? parsed.ignoredItems
+            : [],
+          casualExpenses: Array.isArray(parsed.casualExpenses)
+            ? parsed.casualExpenses
+            : [],
+          checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
+            ? parsed.checkedPantryIds
+            : [],
+          pantryQuantities:
+            parsed.pantryQuantities && typeof parsed.pantryQuantities === 'object'
+              ? parsed.pantryQuantities
+              : {},
+          sync:
+            parsed.sync && typeof parsed.sync === 'object'
+              ? { ...defaultSync, ...parsed.sync }
+              : defaultSync,
+        };
+      }
+    }
+  } catch {
+    // Fallback to seed data
+  }
+
+  return {
+    items: createSeedItems(todayISO),
+    extraItems: [],
+    priceRecords: createSeedPriceRecords(todayISO),
+    ignoredItems: [],
+    casualExpenses: [],
+    checkedPantryIds: [],
+    pantryQuantities: {},
+    sync: defaultSync,
+  };
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 7)}`;
+}
+
+export default function App() {
+  const [state, setState] = useState<StoredState>(() => loadInitialState());
+  const [activeTab, setActiveTab] = useState<AppTab>('painel');
+
+  // Modals
+  const [restockTarget, setRestockTarget] = useState<PantryItem | null>(null);
+  const [detailTarget, setDetailTarget] = useState<PantryItem | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<PantryItem | null>(null);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  // Toast feedback
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const supabaseEnabled = isSupabaseConfigured();
+  const isRealtimeConnected = Boolean(
+    supabaseEnabled && state.sync.householdId
+  );
+
+  // Persist to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [state]);
+
+  // Toast auto-dismiss
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => {
+      setToast(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const showToast = (message: string, undoSnapshot?: StoredState) => {
+    setToast({ id: Date.now(), message, undoSnapshot });
+  };
+
+  // Helper to commit state + sync to Supabase when connected
+  const commitState = useCallback(
+    (updater: (prev: StoredState) => StoredState, skipRemotePush = false) => {
+      setState((prev) => {
+        const next = updater(prev);
+        const nowISO = new Date().toISOString();
+        const enriched: StoredState = {
+          ...next,
+          sync: {
+            ...next.sync,
+            lastUpdatedBy: next.sync.memberName || 'Você',
+            lastUpdatedAt: nowISO,
+          },
+        };
+
+        if (
+          !skipRemotePush &&
+          isSupabaseConfigured() &&
+          enriched.sync.householdId
+        ) {
+          pushFullStateToSupabase({
+            householdId: enriched.sync.householdId,
+            memberName: enriched.sync.memberName || 'Você',
+            items: enriched.items,
+            extraItems: enriched.extraItems,
+            priceRecords: enriched.priceRecords,
+            ignoredItems: enriched.ignoredItems,
+            casualExpenses: enriched.casualExpenses,
+          }).catch(() => {
+            // Silent background sync error; local state remains intact
+          });
+        }
+        return enriched;
+      });
+    },
+    []
+  );
+
+  const refreshFromRemote = useCallback(async () => {
+    if (!supabaseEnabled || !state.sync.householdId) return;
+    setIsSyncing(true);
+    try {
+      const snapshot = await fetchHouseholdSnapshot(state.sync.householdId);
+      if (snapshot) {
+        setState((prev) => ({
+          ...prev,
+          items: snapshot.items,
+          extraItems: snapshot.extraItems,
+          priceRecords: snapshot.priceRecords,
+          ignoredItems: snapshot.ignoredItems,
+          casualExpenses: snapshot.casualExpenses,
+          sync: {
+            ...prev.sync,
+            householdId: snapshot.householdId,
+            inviteCode: snapshot.inviteCode,
+            lastUpdatedBy: snapshot.lastUpdatedBy,
+            lastUpdatedAt: snapshot.lastUpdatedAt,
+          },
+        }));
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [supabaseEnabled, state.sync.householdId]);
+
+  // Subscribe to Supabase Realtime when household is linked
+  useEffect(() => {
+    if (!supabaseEnabled || !state.sync.householdId) return;
+    const unsubscribe = subscribeHouseholdRealtime(
+      state.sync.householdId,
+      () => {
+        refreshFromRemote();
+      }
+    );
+    return unsubscribe;
+  }, [supabaseEnabled, state.sync.householdId, refreshFromRemote]);
+
+  const todayISO = getTodayISO();
+
+  // Compute shopping list count for badge
+  const autoShoppingItems = state.items.filter((item) => {
+    const f = calculateForecast(item, todayISO);
+    return f.status === 'critical' || f.status === 'warning';
+  });
+  const shoppingCount = autoShoppingItems.length + state.extraItems.length;
+
+  // Household sync actions
+  const handleConnectHousehold = async (
+    rawCode: string,
+    memberName: string
+  ) => {
+    const code = normalizeInviteCode(rawCode);
+    if (!supabaseEnabled) {
+      setState((prev) => ({
+        ...prev,
+        sync: {
+          inviteCode: code,
+          householdId: null,
+          memberName,
+          lastUpdatedBy: memberName,
+          lastUpdatedAt: new Date().toISOString(),
+        },
+      }));
+      showToast(`Casa "${code}" configurada em modo local.`);
+      return;
+    }
+
+    setIsSyncing(true);
+    try {
+      const snapshot = await joinOrCreateSupabaseHousehold({
+        inviteCode: code,
+        memberName,
+        localItems: state.items,
+        localExtraItems: state.extraItems,
+        localPriceRecords: state.priceRecords,
+        localIgnoredItems: state.ignoredItems,
+        localCasualExpenses: state.casualExpenses,
+      });
+
+      if (!snapshot) {
+        setState((prev) => ({
+          ...prev,
+          sync: {
+            inviteCode: code,
+            householdId: null,
+            memberName,
+            lastUpdatedBy: memberName,
+            lastUpdatedAt: new Date().toISOString(),
+          },
+        }));
+        showToast(`Casa "${code}" configurada em modo local.`);
+        return;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        items: snapshot.items,
+        extraItems: snapshot.extraItems,
+        priceRecords: snapshot.priceRecords,
+        ignoredItems: snapshot.ignoredItems,
+        casualExpenses: snapshot.casualExpenses,
+        sync: {
+          inviteCode: snapshot.inviteCode,
+          householdId: snapshot.householdId,
+          memberName,
+          lastUpdatedBy: snapshot.lastUpdatedBy,
+          lastUpdatedAt: snapshot.lastUpdatedAt,
+        },
+      }));
+      showToast(`Conectado à casa ${snapshot.inviteCode} em tempo real!`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleDisconnectHousehold = () => {
+    setState((prev) => ({
+      ...prev,
+      sync: {
+        ...prev.sync,
+        inviteCode: null,
+        householdId: null,
+      },
+    }));
+    showToast('Casa compartilhada desvinculada.');
+  };
+
+  // Pantry & Shopping Handlers
+  const handleMarkFinished = (itemId: string) => {
+    const previousSnapshot = state;
+    const target = state.items.find((i) => i.id === itemId);
+    if (!target) return;
+
+    commitState((prev) => ({
+      ...prev,
+      items: prev.items.map((item) => {
+        if (item.id !== itemId) return item;
+        const alreadyFinishedToday = item.history.some(
+          (h) => h.type === 'finished' && h.date === todayISO
+        );
+        return {
+          ...item,
+          currentQuantity: 0,
+          manuallyOutOfStock: true,
+          history: alreadyFinishedToday
+            ? item.history
+            : [
+                ...item.history,
+                {
+                  id: generateId('fin'),
+                  date: todayISO,
+                  quantity: 0,
+                  type: 'finished',
+                },
+              ],
+        };
+      }),
+    }));
+
+    showToast(
+      `"${target.name}" marcado como acabou e enviado para a Lista de Compras.`,
+      previousSnapshot
+    );
+  };
+
+  const handleConfirmRestock = (
+    itemId: string,
+    quantity: number,
+    dateISO: string
+  ) => {
+    const target = state.items.find((i) => i.id === itemId);
+    commitState((prev) => {
+      const nextQuantities = { ...prev.pantryQuantities };
+      delete nextQuantities[itemId];
+
+      return {
+        ...prev,
+        items: prev.items.map((item) => {
+          if (item.id !== itemId) return item;
+          const nextLastDate =
+            dateISO >= item.lastPurchaseDate ? dateISO : item.lastPurchaseDate;
+          return {
+            ...item,
+            currentQuantity: quantity,
+            lastPurchaseQuantity: quantity,
+            lastPurchaseDate: nextLastDate,
+            manuallyOutOfStock: false,
+            history: [
+              ...item.history,
+              {
+                id: generateId('pur'),
+                date: dateISO,
+                quantity,
+                type: 'purchase',
+              },
+            ],
+          };
+        }),
+        checkedPantryIds: prev.checkedPantryIds.filter((id) => id !== itemId),
+        pantryQuantities: nextQuantities,
+      };
+    });
+
+    if (target) {
+      showToast(`"${target.name}" reposto no estoque.`);
+    }
+  };
+
+  const handleSaveItem = (values: ItemFormValues, editingId?: string) => {
+    if (editingId) {
+      commitState((prev) => ({
+        ...prev,
+        items: prev.items.map((item) => {
+          if (item.id !== editingId) return item;
+          const isRestored = values.currentQuantity > 0;
+          return {
+            ...item,
+            name: values.name,
+            category: values.category,
+            currentQuantity: values.currentQuantity,
+            lastPurchaseQuantity:
+              values.currentQuantity > 0
+                ? values.currentQuantity
+                : item.lastPurchaseQuantity,
+            unit: values.unit,
+            lastPurchaseDate: values.lastPurchaseDate,
+            warningMarginDays: values.warningMarginDays,
+            initialEstimatedDays: values.initialEstimatedDays,
+            manuallyOutOfStock: isRestored ? false : item.manuallyOutOfStock,
+          };
+        }),
+      }));
+      showToast(`"${values.name}" atualizado.`);
+    } else {
+      const newItem: PantryItem = {
+        id: generateId('item'),
+        name: values.name,
+        category: values.category,
+        currentQuantity: values.currentQuantity,
+        lastPurchaseQuantity:
+          values.currentQuantity > 0 ? values.currentQuantity : 1,
+        unit: values.unit,
+        lastPurchaseDate: values.lastPurchaseDate,
+        warningMarginDays: values.warningMarginDays,
+        initialEstimatedDays: values.initialEstimatedDays,
+        manuallyOutOfStock: values.currentQuantity <= 0,
+        history: [
+          {
+            id: generateId('pur'),
+            date: values.lastPurchaseDate,
+            quantity: values.currentQuantity > 0 ? values.currentQuantity : 1,
+            type: 'purchase',
+          },
+        ],
+      };
+
+      commitState((prev) => ({
+        ...prev,
+        items: [newItem, ...prev.items],
+      }));
+      showToast(`"${values.name}" adicionado à despensa.`);
+    }
+  };
+
+  const handleDeleteItem = (itemId: string) => {
+    const target = state.items.find((i) => i.id === itemId);
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+
+    commitState((prev) => {
+      const nextQuantities = { ...prev.pantryQuantities };
+      delete nextQuantities[itemId];
+      return {
+        ...prev,
+        items: prev.items.filter((i) => i.id !== itemId),
+        priceRecords: prev.priceRecords.filter((p) => p.itemId !== itemId),
+        checkedPantryIds: prev.checkedPantryIds.filter((id) => id !== itemId),
+        pantryQuantities: nextQuantities,
+      };
+    });
+
+    if (supabaseEnabled && householdId) {
+      deleteRemoteItem(householdId, itemId, memberName).catch(() => {});
+    }
+
+    if (target) {
+      showToast(`"${target.name}" removido da despensa.`);
+    }
+  };
+
+  // Move registered pantry item out of routine into ignored_items
+  const handleMoveToIgnored = (item: PantryItem) => {
+    const previousSnapshot = state;
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+    const norm = normalizeProductName(item.name);
+
+    commitState((prev) => {
+      const nextQuantities = { ...prev.pantryQuantities };
+      delete nextQuantities[item.id];
+
+      const alreadyIgnored = prev.ignoredItems.some(
+        (ig) => ig.normalizedName === norm
+      );
+
+      const nextIgnored: IgnoredItem[] = alreadyIgnored
+        ? prev.ignoredItems
+        : [
+            {
+              id: generateId('ign'),
+              name: item.name,
+              normalizedName: norm,
+              category: item.category,
+              unit: item.unit,
+              ignoredAt: todayISO,
+            },
+            ...prev.ignoredItems,
+          ];
+
+      return {
+        ...prev,
+        items: prev.items.filter((i) => i.id !== item.id),
+        priceRecords: prev.priceRecords.filter((p) => p.itemId !== item.id),
+        checkedPantryIds: prev.checkedPantryIds.filter((id) => id !== item.id),
+        pantryQuantities: nextQuantities,
+        ignoredItems: nextIgnored,
+      };
+    });
+
+    if (supabaseEnabled && householdId) {
+      deleteRemoteItem(householdId, item.id, memberName).catch(() => {});
+    }
+
+    showToast(
+      `"${item.name}" movido para Itens Ignorados (fora da rotina).`,
+      previousSnapshot
+    );
+  };
+
+  // Restore an ignored item back into active pantry routine
+  const handleRestoreIgnoredItem = (ignoredId: string) => {
+    const target = state.ignoredItems.find((ig) => ig.id === ignoredId);
+    if (!target) return;
+
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+
+    const restoredItem: PantryItem = {
+      id: generateId('item'),
+      name: target.name,
+      category: target.category,
+      currentQuantity: 1,
+      lastPurchaseQuantity: 1,
+      unit: target.unit,
+      lastPurchaseDate: todayISO,
+      warningMarginDays: 3,
+      initialEstimatedDays: 15,
+      manuallyOutOfStock: false,
+      history: [
+        {
+          id: generateId('pur'),
+          date: todayISO,
+          quantity: 1,
+          type: 'purchase',
+        },
+      ],
+    };
+
+    commitState((prev) => ({
+      ...prev,
+      ignoredItems: prev.ignoredItems.filter((ig) => ig.id !== ignoredId),
+      items: [restoredItem, ...prev.items],
+    }));
+
+    if (supabaseEnabled && householdId) {
+      deleteRemoteIgnoredItem(householdId, ignoredId, memberName).catch(() => {});
+    }
+
+    showToast(`"${target.name}" restaurado para a Despensa.`);
+  };
+
+  // Shopping list handlers
+  const handleTogglePantryCheck = (itemId: string) => {
+    setState((prev) => {
+      const exists = prev.checkedPantryIds.includes(itemId);
+      return {
+        ...prev,
+        checkedPantryIds: exists
+          ? prev.checkedPantryIds.filter((id) => id !== itemId)
+          : [...prev.checkedPantryIds, itemId],
+      };
+    });
+  };
+
+  const handleChangePantryQty = (itemId: string, qty: number) => {
+    setState((prev) => ({
+      ...prev,
+      pantryQuantities: {
+        ...prev.pantryQuantities,
+        [itemId]: qty,
+      },
+    }));
+  };
+
+  const handleAddExtraItem = (payload: {
+    name: string;
+    category: Category;
+    quantity: number;
+    unit: Unit;
+  }) => {
+    const extra: ExtraShoppingItem = {
+      id: generateId('extra'),
+      name: payload.name,
+      category: payload.category,
+      quantity: payload.quantity,
+      unit: payload.unit,
+      checked: false,
+      addedAt: todayISO,
+    };
+    commitState((prev) => ({
+      ...prev,
+      extraItems: [...prev.extraItems, extra],
+    }));
+    showToast(`"${payload.name}" incluído na lista.`);
+  };
+
+  const handleToggleExtraCheck = (extraId: string) => {
+    commitState((prev) => ({
+      ...prev,
+      extraItems: prev.extraItems.map((e) =>
+        e.id === extraId ? { ...e, checked: !e.checked } : e
+      ),
+    }));
+  };
+
+  const handleChangeExtraQty = (extraId: string, qty: number) => {
+    commitState((prev) => ({
+      ...prev,
+      extraItems: prev.extraItems.map((e) =>
+        e.id === extraId ? { ...e, quantity: qty } : e
+      ),
+    }));
+  };
+
+  const handleRemoveExtraItem = (extraId: string) => {
+    commitState((prev) => ({
+      ...prev,
+      extraItems: prev.extraItems.filter((e) => e.id !== extraId),
+    }));
+  };
+
+  const handleFinalizePurchase = () => {
+    const autoIds = new Set(autoShoppingItems.map((i) => i.id));
+    const checkedAutoIds = state.checkedPantryIds.filter((id) =>
+      autoIds.has(id)
+    );
+    const checkedExtrasCount = state.extraItems.filter((e) => e.checked).length;
+    const totalFinalized = checkedAutoIds.length + checkedExtrasCount;
+
+    if (totalFinalized === 0) return;
+
+    commitState((prev) => {
+      const checkedSet = new Set(checkedAutoIds);
+      const nextQuantities = { ...prev.pantryQuantities };
+      checkedAutoIds.forEach((id) => delete nextQuantities[id]);
+
+      return {
+        ...prev,
+        items: prev.items.map((item) => {
+          if (!checkedSet.has(item.id)) return item;
+          const boughtQty =
+            prev.pantryQuantities[item.id] ??
+            (item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1);
+
+          return {
+            ...item,
+            currentQuantity: boughtQty,
+            lastPurchaseQuantity: boughtQty,
+            lastPurchaseDate: todayISO,
+            manuallyOutOfStock: false,
+            history: [
+              ...item.history,
+              {
+                id: generateId('pur'),
+                date: todayISO,
+                quantity: boughtQty,
+                type: 'purchase',
+              },
+            ],
+          };
+        }),
+        extraItems: prev.extraItems.filter((e) => !e.checked),
+        checkedPantryIds: prev.checkedPantryIds.filter(
+          (id) => !checkedSet.has(id)
+        ),
+        pantryQuantities: nextQuantities,
+      };
+    });
+
+    showToast(
+      `Compra finalizada! ${totalFinalized} ${
+        totalFinalized === 1 ? 'item reposto' : 'itens repostos'
+      } no estoque.`
+    );
+  };
+
+  // NFC-e Receipt Confirmation with 3-way Triage (restock, add_routine, casual, ignore)
+  const handleConfirmNfceReceipt = (draft: NfceReceiptDraft) => {
+    const validLines = draft.items.filter((line) => line.rawName.trim());
+    if (validLines.length === 0) return;
+
+    const marketName = draft.marketName.trim() || 'Supermercado';
+    const purchaseDate = draft.date || todayISO;
+
+    let restockedCount = 0;
+    let addedRoutineCount = 0;
+    let casualCount = 0;
+    let newlyIgnoredCount = 0;
+
+    commitState((prev) => {
+      let nextItems = [...prev.items];
+      const newPriceRecords: PriceRecord[] = [];
+      const newCasualExpenses: CasualExpense[] = [];
+      const nextIgnored = [...prev.ignoredItems];
+      const restockedIds = new Set<string>();
+      const nextQuantities = { ...prev.pantryQuantities };
+
+      for (const line of validLines) {
+        const qty = Math.max(0.01, Number(line.quantity) || 1);
+        const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+
+        if (line.triageAction === 'restock' && line.matchedItemId) {
+          const targetId = line.matchedItemId;
+          restockedIds.add(targetId);
+          delete nextQuantities[targetId];
+          restockedCount++;
+
+          nextItems = nextItems.map((item) => {
+            if (item.id !== targetId) return item;
+            const nextDate =
+              purchaseDate >= item.lastPurchaseDate
+                ? purchaseDate
+                : item.lastPurchaseDate;
+
+            return {
+              ...item,
+              currentQuantity: qty,
+              lastPurchaseQuantity: qty,
+              lastPurchaseDate: nextDate,
+              manuallyOutOfStock: false,
+              history: [
+                ...item.history,
+                {
+                  id: generateId('nfce'),
+                  date: purchaseDate,
+                  quantity: qty,
+                  type: 'purchase',
+                },
+              ],
+            };
+          });
+
+          if (unitPrice > 0) {
+            newPriceRecords.push({
+              id: generateId('pr'),
+              itemId: targetId,
+              marketName,
+              unitPrice,
+              quantity: qty,
+              date: purchaseDate,
+            });
+          }
+        } else if (line.triageAction === 'add_routine') {
+          const newId = generateId('item');
+          restockedIds.add(newId);
+          addedRoutineCount++;
+
+          const formattedName =
+            line.rawName.charAt(0).toUpperCase() +
+            line.rawName.slice(1).toLowerCase();
+
+          nextItems.unshift({
+            id: newId,
+            name: formattedName,
+            category: line.category,
+            currentQuantity: qty,
+            lastPurchaseQuantity: qty,
+            unit: line.unit,
+            lastPurchaseDate: purchaseDate,
+            warningMarginDays: 3,
+            initialEstimatedDays: 15,
+            manuallyOutOfStock: false,
+            history: [
+              {
+                id: generateId('nfce'),
+                date: purchaseDate,
+                quantity: qty,
+                type: 'purchase',
+              },
+            ],
+          });
+
+          if (unitPrice > 0) {
+            newPriceRecords.push({
+              id: generateId('pr'),
+              itemId: newId,
+              marketName,
+              unitPrice,
+              quantity: qty,
+              date: purchaseDate,
+            });
+          }
+        } else if (line.triageAction === 'casual') {
+          casualCount++;
+          const formattedName =
+            line.rawName.charAt(0).toUpperCase() +
+            line.rawName.slice(1).toLowerCase();
+
+          newCasualExpenses.push({
+            id: generateId('cas'),
+            name: formattedName,
+            category: line.category,
+            marketName,
+            quantity: qty,
+            unit: line.unit,
+            unitPrice,
+            totalPrice: Math.round(qty * unitPrice * 100) / 100,
+            date: purchaseDate,
+          });
+        } else if (line.triageAction === 'ignore') {
+          const norm = normalizeProductName(line.rawName);
+          const exists = nextIgnored.some((ig) => ig.normalizedName === norm);
+          if (!exists && norm) {
+            newlyIgnoredCount++;
+            const formattedName =
+              line.rawName.charAt(0).toUpperCase() +
+              line.rawName.slice(1).toLowerCase();
+            nextIgnored.unshift({
+              id: generateId('ign'),
+              name: formattedName,
+              normalizedName: norm,
+              category: line.category,
+              unit: line.unit,
+              ignoredAt: todayISO,
+            });
+          }
+        }
+      }
+
+      // Remove matching extra shopping list items only for restocked/routine lines
+      const stockedNamesLower = validLines
+        .filter(
+          (l) => l.triageAction === 'restock' || l.triageAction === 'add_routine'
+        )
+        .map((l) => l.rawName.toLowerCase());
+
+      const nextExtras = prev.extraItems.filter(
+        (ex) =>
+          !stockedNamesLower.some((ln) => ln.includes(ex.name.toLowerCase()))
+      );
+
+      return {
+        ...prev,
+        items: nextItems,
+        extraItems: nextExtras,
+        priceRecords: [...prev.priceRecords, ...newPriceRecords],
+        casualExpenses: [...prev.casualExpenses, ...newCasualExpenses],
+        ignoredItems: nextIgnored,
+        checkedPantryIds: prev.checkedPantryIds.filter(
+          (id) => !restockedIds.has(id)
+        ),
+        pantryQuantities: nextQuantities,
+      };
+    });
+
+    const summaryParts: string[] = [];
+    if (restockedCount > 0) summaryParts.push(`${restockedCount} reposto(s)`);
+    if (addedRoutineCount > 0)
+      summaryParts.push(`${addedRoutineCount} na rotina`);
+    if (casualCount > 0) summaryParts.push(`${casualCount} avulso(s)`);
+    if (newlyIgnoredCount > 0)
+      summaryParts.push(`${newlyIgnoredCount} ignorado(s)`);
+
+    showToast(
+      `Nota "${marketName}" salva: ${
+        summaryParts.join(', ') || 'concluída'
+      }.`
+    );
+  };
+
+  // Backup handlers
+  const handleExportBackup = (): BackupPayload => ({
+    version: 3,
+    exportedAt: new Date().toISOString(),
+    items: state.items,
+    extraItems: state.extraItems,
+    priceRecords: state.priceRecords,
+    ignoredItems: state.ignoredItems,
+    casualExpenses: state.casualExpenses,
+  });
+
+  const handleImportBackup = (payload: BackupPayload) => {
+    commitState((prev) => ({
+      ...prev,
+      items: payload.items,
+      extraItems: Array.isArray(payload.extraItems) ? payload.extraItems : [],
+      priceRecords: Array.isArray(payload.priceRecords)
+        ? payload.priceRecords
+        : prev.priceRecords,
+      ignoredItems: Array.isArray(payload.ignoredItems)
+        ? payload.ignoredItems
+        : prev.ignoredItems,
+      casualExpenses: Array.isArray(payload.casualExpenses)
+        ? payload.casualExpenses
+        : prev.casualExpenses,
+      checkedPantryIds: [],
+      pantryQuantities: {},
+    }));
+    showToast(`Backup restaurado (${payload.items.length} itens).`);
+  };
+
+  const handleResetDemo = () => {
+    const today = getTodayISO();
+    commitState((prev) => ({
+      ...prev,
+      items: createSeedItems(today),
+      extraItems: [],
+      priceRecords: createSeedPriceRecords(today),
+      ignoredItems: [],
+      casualExpenses: [],
+      checkedPantryIds: [],
+      pantryQuantities: {},
+    }));
+    showToast('Itens iniciais e comparativo de preços restaurados.');
+  };
+
+  const navItems: Array<{
+    id: AppTab;
+    label: string;
+    shortLabel: string;
+    icon: typeof LayoutGrid;
+    badge?: number;
+  }> = [
+    { id: 'painel', label: 'Painel', shortLabel: 'Painel', icon: LayoutGrid },
+    {
+      id: 'compras',
+      label: 'Lista de Compras',
+      shortLabel: 'Compras',
+      icon: ShoppingCart,
+      badge: shoppingCount,
+    },
+    { id: 'despensa', label: 'Despensa', shortLabel: 'Despensa', icon: Package },
+    { id: 'metricas', label: 'Métricas', shortLabel: 'Métricas', icon: BarChart3 },
+  ];
+
+  return (
+    <div className="min-h-dvh flex flex-col bg-[#F8FAFC] text-slate-900">
+      {/* Mobile Header */}
+      <header className="md:hidden flex items-center justify-between px-4 h-14 bg-white border-b border-slate-200/80">
+        <span className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+          Repõe Aí
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setSyncOpen(true)}
+            className="min-h-[40px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200/70 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            {isRealtimeConnected ? (
+              <Cloud className="w-3.5 h-3.5 text-[#059669]" />
+            ) : (
+              <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+            )}
+            <span>{state.sync.inviteCode || 'Sincronizar'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setBackupOpen(true)}
+            aria-label="Configurações e backup"
+            className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+          >
+            <ArchiveRestore className="w-5 h-5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Desktop Top Bar */}
+      <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={() => setActiveTab('painel')}
+            className="font-display text-xl font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#10B981] rounded-md"
+          >
+            Repõe Aí
+          </button>
+
+          <nav
+            aria-label="Navegação principal"
+            className="flex items-center gap-7"
+          >
+            {navItems.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative py-2 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    isActive
+                      ? 'text-[#059669]'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {typeof tab.badge === 'number' && tab.badge > 0 && (
+                    <span className="ml-1.5 font-mono text-xs tabular-nums text-[#059669]">
+                      ({tab.badge})
+                    </span>
+                  )}
+                  {isActive && (
+                    <span className="absolute left-0 right-0 -bottom-[17px] h-0.5 bg-[#059669] rounded-full" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingItem(null);
+                setFormOpen(true);
+              }}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#059669] text-white text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Novo Item</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Household Sync Status Strip */}
+      <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-white border border-slate-200/80 text-xs">
+          <div className="flex items-center gap-2 text-slate-600 min-w-0">
+            {isRealtimeConnected ? (
+              <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+            ) : (
+              <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+            <span className="font-semibold text-slate-800 whitespace-nowrap">
+              {isRealtimeConnected
+                ? 'Sincronizado em tempo real'
+                : 'Modo local'}
+            </span>
+            {state.sync.inviteCode && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono font-semibold text-slate-700">
+                  {state.sync.inviteCode}
+                </span>
+              </>
+            )}
+            {state.sync.lastUpdatedBy && (
+              <>
+                <span aria-hidden="true" className="hidden sm:inline">
+                  ·
+                </span>
+                <span className="hidden sm:inline text-slate-500 truncate">
+                  Última alteração por {state.sync.lastUpdatedBy}
+                </span>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSyncOpen(true)}
+            className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Casa Compartilhada / Sincronizar</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content Canvas */}
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-24 md:pb-10">
+        {activeTab === 'painel' && (
+          <DashboardView
+            items={state.items}
+            onMarkFinished={handleMarkFinished}
+            onOpenRestock={(item) => setRestockTarget(item)}
+            onSelectItem={(item) => setDetailTarget(item)}
+            onOpenNewItem={() => {
+              setEditingItem(null);
+              setFormOpen(true);
+            }}
+            onOpenScanner={() => setScannerOpen(true)}
+          />
+        )}
+
+        {activeTab === 'compras' && (
+          <ShoppingListView
+            items={state.items}
+            extraItems={state.extraItems}
+            priceRecords={state.priceRecords}
+            checkedPantryIds={state.checkedPantryIds}
+            pantryQuantities={state.pantryQuantities}
+            onTogglePantryCheck={handleTogglePantryCheck}
+            onChangePantryQty={handleChangePantryQty}
+            onAddExtraItem={handleAddExtraItem}
+            onToggleExtraCheck={handleToggleExtraCheck}
+            onChangeExtraQty={handleChangeExtraQty}
+            onRemoveExtraItem={handleRemoveExtraItem}
+            onFinalizePurchase={handleFinalizePurchase}
+            onOpenScanner={() => setScannerOpen(true)}
+          />
+        )}
+
+        {activeTab === 'despensa' && (
+          <PantryView
+            items={state.items}
+            ignoredItems={state.ignoredItems}
+            onSelectItem={(item) => setDetailTarget(item)}
+            onOpenNewItem={() => {
+              setEditingItem(null);
+              setFormOpen(true);
+            }}
+            onRestoreIgnoredItem={handleRestoreIgnoredItem}
+          />
+        )}
+
+        {activeTab === 'metricas' && (
+          <MetricsView
+            items={state.items}
+            priceRecords={state.priceRecords}
+            casualExpenses={state.casualExpenses}
+            onSelectItem={(item) => setDetailTarget(item)}
+          />
+        )}
+      </main>
+
+      {/* Quiet Desktop Footer */}
+      <footer className="hidden md:block border-t border-slate-200/70 bg-white/60">
+        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between text-xs text-slate-500">
+          <span>
+            Repõe Aí ·{' '}
+            {isRealtimeConnected
+              ? `Sincronização ativa (${state.sync.inviteCode})`
+              : 'Armazenamento local no navegador'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setBackupOpen(true)}
+            className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-[#059669] transition-colors"
+          >
+            <ArchiveRestore className="w-3.5 h-3.5" />
+            <span>Configurações, Ignorados e Backup (JSON)</span>
+          </button>
+        </div>
+      </footer>
+
+      {/* Mobile Fixed Bottom Navigation Bar */}
+      <nav
+        aria-label="Navegação inferior"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+      >
+        <div className="grid grid-cols-4 h-[60px] items-center">
+          {navItems.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  isActive
+                    ? 'text-[#059669]'
+                    : 'text-slate-500 hover:text-slate-900'
+                }`}
+                aria-current={isActive ? 'page' : undefined}
+              >
+                <div className="relative">
+                  <Icon
+                    className={`w-[22px] h-[22px] ${
+                      isActive ? 'stroke-[2.3]' : 'stroke-[1.8]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  {typeof tab.badge === 'number' && tab.badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-mono font-bold tabular-nums flex items-center justify-center leading-none">
+                      {tab.badge}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`text-[11px] tracking-tight ${
+                    isActive ? 'font-bold' : 'font-medium'
+                  }`}
+                >
+                  {tab.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Instant visual toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 md:top-auto md:bottom-6 left-4 right-4 md:left-auto md:right-6 md:max-w-md z-50"
+        >
+          <div className="px-4 py-3 rounded-2xl bg-slate-900 text-white shadow-xl flex items-center justify-between gap-3">
+            <span className="text-xs sm:text-sm font-medium leading-snug">
+              {toast.message}
+            </span>
+            {toast.undoSnapshot && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (toast.undoSnapshot) {
+                    setState(toast.undoSnapshot);
+                    setToast(null);
+                  }
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>Desfazer</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modals & Bottom Sheets */}
+      <RestockModal
+        item={restockTarget}
+        onClose={() => setRestockTarget(null)}
+        onConfirm={handleConfirmRestock}
+      />
+
+      <ItemFormModal
+        open={formOpen}
+        editingItem={editingItem}
+        onClose={() => {
+          setFormOpen(false);
+          setEditingItem(null);
+        }}
+        onSave={handleSaveItem}
+      />
+
+      <ItemDetailModal
+        item={detailTarget}
+        priceRecords={state.priceRecords}
+        onClose={() => setDetailTarget(null)}
+        onEdit={(item) => {
+          setEditingItem(item);
+          setFormOpen(true);
+        }}
+        onDelete={handleDeleteItem}
+        onMoveToIgnored={handleMoveToIgnored}
+        onRestock={(item) => setRestockTarget(item)}
+      />
+
+      <BackupModal
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
+        ignoredItems={state.ignoredItems}
+        onRestoreIgnoredItem={handleRestoreIgnoredItem}
+        onExport={handleExportBackup}
+        onImport={handleImportBackup}
+        onResetDemo={handleResetDemo}
+      />
+
+      <HouseholdSyncModal
+        open={syncOpen}
+        onClose={() => setSyncOpen(false)}
+        syncState={state.sync}
+        isSyncing={isSyncing}
+        onConnectHousehold={handleConnectHousehold}
+        onDisconnectHousehold={handleDisconnectHousehold}
+        onForceRefresh={refreshFromRemote}
+      />
+
+      <NfceScannerModal
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        pantryItems={state.items}
+        ignoredItems={state.ignoredItems}
+        onConfirmReceipt={handleConfirmNfceReceipt}
+      />
+    </div>
+  );
+}
