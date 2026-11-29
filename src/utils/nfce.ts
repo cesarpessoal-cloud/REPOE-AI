@@ -295,7 +295,7 @@ export function buildSimulatedReceiptDraft(
       rawName: 'LEITE INTEGRAL UHT 1L',
       quantity: 6,
       unit: 'L',
-      unitPrice: 4.59,
+      unitPrice: 4.49,
       category: 'Bebidas',
     },
     {
@@ -309,14 +309,14 @@ export function buildSimulatedReceiptDraft(
       rawName: 'PAPEL HIGIENICO FOLHA DUPLA 12UN',
       quantity: 1,
       unit: 'pct',
-      unitPrice: 18.5,
+      unitPrice: 22.9,
       category: 'Higiene',
     },
     {
       rawName: 'DETERGENTE LIQUIDO NEUTRO 500ML',
       quantity: 2,
       unit: 'un',
-      unitPrice: 2.39,
+      unitPrice: 2.85,
       category: 'Limpeza',
     },
     {

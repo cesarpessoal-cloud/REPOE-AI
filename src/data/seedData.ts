@@ -16,6 +16,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 2,
       initialEstimatedDays: 10,
       manuallyOutOfStock: true,
+      referencePrice: 4.59,
+      lastPaidPrice: 5.89,
       history: [
         { id: 'h-leite-1', date: d(-30), quantity: 6, type: 'purchase' },
         { id: 'h-leite-2', date: d(-20), quantity: 6, type: 'purchase' },
@@ -34,6 +36,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 14,
       manuallyOutOfStock: false,
+      referencePrice: 17.9,
+      lastPaidPrice: 21.5,
       history: [
         { id: 'h-cafe-1', date: d(-42), quantity: 1, type: 'purchase' },
         { id: 'h-cafe-2', date: d(-28), quantity: 1, type: 'purchase' },
@@ -51,6 +55,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 19,
       manuallyOutOfStock: false,
+      referencePrice: 18.5,
+      lastPaidPrice: 19.9,
       history: [
         { id: 'h-papel-1', date: d(-56), quantity: 1, type: 'purchase' },
         { id: 'h-papel-2', date: d(-37), quantity: 1, type: 'purchase' },
@@ -68,6 +74,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 18,
       manuallyOutOfStock: false,
+      referencePrice: 2.59,
+      lastPaidPrice: 2.39,
       history: [
         { id: 'h-det-1', date: d(-34), quantity: 2, type: 'purchase' },
         { id: 'h-det-2', date: d(-16), quantity: 2, type: 'purchase' },
@@ -84,6 +92,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 20,
       manuallyOutOfStock: false,
+      referencePrice: 6.79,
+      lastPaidPrice: 6.79,
       history: [
         { id: 'h-fei-1', date: d(-37), quantity: 2, type: 'purchase' },
         { id: 'h-fei-2', date: d(-17), quantity: 2, type: 'purchase' },
@@ -100,6 +110,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 24,
       manuallyOutOfStock: false,
+      referencePrice: 4.49,
+      lastPaidPrice: 4.89,
       history: [
         { id: 'h-acu-1', date: d(-32), quantity: 1, type: 'purchase' },
         { id: 'h-acu-2', date: d(-8), quantity: 1, type: 'purchase' },
@@ -116,6 +128,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 5,
       initialEstimatedDays: 35,
       manuallyOutOfStock: false,
+      referencePrice: 26.9,
+      lastPaidPrice: 31.4,
       history: [
         { id: 'h-arr-1', date: d(-45), quantity: 1, type: 'purchase' },
         { id: 'h-arr-2', date: d(-10), quantity: 1, type: 'purchase' },
@@ -132,6 +146,8 @@ export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] 
       warningMarginDays: 3,
       initialEstimatedDays: 30,
       manuallyOutOfStock: false,
+      referencePrice: 6.29,
+      lastPaidPrice: 6.29,
       history: [{ id: 'h-oleo-1', date: d(-5), quantity: 2, type: 'purchase' }],
     },
   ];

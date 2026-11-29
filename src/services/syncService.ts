@@ -144,8 +144,14 @@ create table if not exists public.items (
   warning_margin_days integer not null default 3,
   initial_estimated_days integer not null default 15,
   manually_out_of_stock boolean not null default false,
+  reference_price numeric,
+  last_paid_price numeric,
   updated_at timestamptz not null default now()
 );
+
+-- Migração segura caso a tabela items já exista no projeto
+alter table public.items add column if not exists reference_price numeric;
+alter table public.items add column if not exists last_paid_price numeric;
 
 create table if not exists public.purchase_history (
   id text primary key,
@@ -264,6 +270,10 @@ export async function fetchHouseholdSnapshot(
     warningMarginDays: Number(row.warning_margin_days) || 3,
     initialEstimatedDays: Number(row.initial_estimated_days) || 15,
     manuallyOutOfStock: Boolean(row.manually_out_of_stock),
+    referencePrice:
+      row.reference_price != null ? Number(row.reference_price) : null,
+    lastPaidPrice:
+      row.last_paid_price != null ? Number(row.last_paid_price) : null,
     history: (historyByItem.get(String(row.id)) || []).sort((a, b) =>
       a.date.localeCompare(b.date)
     ),
@@ -418,6 +428,8 @@ export async function pushFullStateToSupabase(params: {
       warning_margin_days: item.warningMarginDays,
       initial_estimated_days: item.initialEstimatedDays,
       manually_out_of_stock: item.manuallyOutOfStock,
+      reference_price: item.referencePrice ?? null,
+      last_paid_price: item.lastPaidPrice ?? null,
       updated_at: nowISO,
     }));
 

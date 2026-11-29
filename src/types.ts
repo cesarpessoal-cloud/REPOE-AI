@@ -36,6 +36,8 @@ export interface PantryItem {
   warningMarginDays: number; // default 3
   initialEstimatedDays: number; // default 15
   manuallyOutOfStock: boolean;
+  referencePrice?: number | null;
+  lastPaidPrice?: number | null;
 }
 
 export interface PriceRecord {

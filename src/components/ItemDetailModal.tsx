@@ -18,6 +18,7 @@ import {
 import { calculateForecast, getForecastPhrase } from '../utils/forecast';
 import { formatCurrencyBR, getLatestPricesByMarket } from '../utils/pricing';
 import { BottomSheet } from './BottomSheet';
+import { PriceComparisonTag } from './PriceComparisonTag';
 import { StatusIndicator } from './StatusIndicator';
 
 interface ItemDetailModalProps {
@@ -183,6 +184,39 @@ export function ItemDetailModal({
             </span>
           </div>
         </div>
+
+        {/* Reference vs Last Paid Price summary */}
+        {((item.referencePrice != null && item.referencePrice > 0) ||
+          (item.lastPaidPrice != null && item.lastPaidPrice > 0)) && (
+          <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="block text-xs text-slate-500">
+                Último preço pago
+              </span>
+              <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                <span className="text-base font-bold font-mono tabular-nums text-slate-900">
+                  {item.lastPaidPrice != null && item.lastPaidPrice > 0
+                    ? `${formatCurrencyBR(item.lastPaidPrice)}/${item.unit}`
+                    : 'Não informado'}
+                </span>
+                <PriceComparisonTag
+                  currentPrice={item.lastPaidPrice}
+                  referencePrice={item.referencePrice}
+                />
+              </div>
+            </div>
+            {item.referencePrice != null && item.referencePrice > 0 && (
+              <div className="text-right">
+                <span className="block text-xs text-slate-500">
+                  Referência (menor preço)
+                </span>
+                <span className="text-sm font-bold font-mono tabular-nums text-[#059669]">
+                  {formatCurrencyBR(item.referencePrice)}/{item.unit}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Market prices recorded */}
         {marketPrices.length > 0 && (

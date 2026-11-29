@@ -23,6 +23,7 @@ import {
   NfceReceiptDraft,
   NfceTriageAction,
   PantryItem,
+  PriceRecord,
   UNITS,
   Unit,
 } from '../types';
@@ -33,12 +34,14 @@ import {
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
 import { BottomSheet } from './BottomSheet';
+import { PriceComparisonTag } from './PriceComparisonTag';
 
 interface NfceScannerModalProps {
   open: boolean;
   onClose: () => void;
   pantryItems: PantryItem[];
   ignoredItems: IgnoredItem[];
+  priceRecords?: PriceRecord[];
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
 }
 
@@ -49,6 +52,7 @@ export function NfceScannerModal({
   onClose,
   pantryItems,
   ignoredItems,
+  priceRecords = [],
   onConfirmReceipt,
 }: NfceScannerModalProps) {
   const [step, setStep] = useState<'capture' | 'review'>('capture');
@@ -244,58 +248,96 @@ export function NfceScannerModal({
     onClose();
   };
 
-  const renderQuantityAndPriceInputs = (line: NfceDraftItem) => (
-    <div className="grid grid-cols-12 gap-2">
-      <div className="col-span-6 flex">
-        <input
-          type="number"
-          step="any"
-          min="0.01"
-          value={line.quantity}
-          onChange={(e) =>
-            handleUpdateLine(line.id, {
-              quantity: Math.max(0.01, Number(e.target.value)),
-            })
-          }
-          aria-label="Quantidade"
-          className="w-full min-h-[38px] px-2.5 rounded-l-lg border border-r-0 border-slate-200 text-xs font-mono tabular-nums text-slate-900"
-        />
-        <select
-          value={line.unit}
-          onChange={(e) =>
-            handleUpdateLine(line.id, { unit: e.target.value as Unit })
-          }
-          aria-label="Unidade"
-          className="min-h-[38px] px-2 rounded-r-lg border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700"
-        >
-          {UNITS.map((u) => (
-            <option key={u} value={u}>
-              {u}
-            </option>
-          ))}
-        </select>
-      </div>
+  const getReferencePriceForItem = (item?: PantryItem | null): number | null => {
+    if (!item) return null;
+    if (item.referencePrice != null && item.referencePrice > 0) {
+      return item.referencePrice;
+    }
+    const itemPrices = priceRecords
+      .filter((r) => r.itemId === item.id && r.unitPrice > 0)
+      .map((r) => r.unitPrice);
+    if (itemPrices.length > 0) {
+      return Math.min(...itemPrices);
+    }
+    if (item.lastPaidPrice != null && item.lastPaidPrice > 0) {
+      return item.lastPaidPrice;
+    }
+    return null;
+  };
 
-      <div className="col-span-6 relative">
-        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
-          R$
-        </span>
-        <input
-          type="number"
-          step="0.01"
-          min="0"
-          value={line.unitPrice}
-          onChange={(e) =>
-            handleUpdateLine(line.id, {
-              unitPrice: Math.max(0, Number(e.target.value)),
-            })
-          }
-          aria-label="Valor unitário"
-          className="w-full min-h-[38px] pl-8 pr-2.5 rounded-lg border border-slate-200 text-xs font-mono tabular-nums text-slate-900"
-        />
+  const renderQuantityAndPriceInputs = (
+    line: NfceDraftItem,
+    matchedItem?: PantryItem | null
+  ) => {
+    const refPrice = getReferencePriceForItem(matchedItem);
+
+    return (
+      <div className="space-y-2">
+        <div className="grid grid-cols-12 gap-2">
+          <div className="col-span-6 flex">
+            <input
+              type="number"
+              step="any"
+              min="0.01"
+              value={line.quantity}
+              onChange={(e) =>
+                handleUpdateLine(line.id, {
+                  quantity: Math.max(0.01, Number(e.target.value)),
+                })
+              }
+              aria-label="Quantidade"
+              className="w-full min-h-[38px] px-2.5 rounded-l-lg border border-r-0 border-slate-200 text-xs font-mono tabular-nums text-slate-900"
+            />
+            <select
+              value={line.unit}
+              onChange={(e) =>
+                handleUpdateLine(line.id, { unit: e.target.value as Unit })
+              }
+              aria-label="Unidade"
+              className="min-h-[38px] px-2 rounded-r-lg border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700"
+            >
+              {UNITS.map((u) => (
+                <option key={u} value={u}>
+                  {u}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="col-span-6 relative">
+            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
+              R$
+            </span>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={line.unitPrice}
+              onChange={(e) =>
+                handleUpdateLine(line.id, {
+                  unitPrice: Math.max(0, Number(e.target.value)),
+                })
+              }
+              aria-label="Valor unitário"
+              className="w-full min-h-[38px] pl-8 pr-2.5 rounded-lg border border-slate-200 text-xs font-mono tabular-nums text-slate-900"
+            />
+          </div>
+        </div>
+
+        {refPrice != null && refPrice > 0 && line.unitPrice > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+            <span className="text-slate-500 font-mono tabular-nums">
+              Ref. (menor): {formatCurrencyBR(refPrice)}/{line.unit}
+            </span>
+            <PriceComparisonTag
+              currentPrice={line.unitPrice}
+              referencePrice={refPrice}
+            />
+          </div>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderTriageSelector = (line: NfceDraftItem) => {
     const options: Array<{
@@ -628,7 +670,11 @@ export function NfceScannerModal({
                           </button>
                         </div>
 
-                        {renderQuantityAndPriceInputs(line)}
+                        {renderQuantityAndPriceInputs(
+                          line,
+                          pantryItems.find((p) => p.id === line.matchedItemId) ??
+                            null
+                        )}
                       </div>
                     );
                   })}

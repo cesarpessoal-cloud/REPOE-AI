@@ -4,12 +4,14 @@ import {
   ChevronDown,
   ChevronUp,
   Minus,
+  Pencil,
   PiggyBank,
   Plus,
   QrCode,
   ShoppingBag,
   ShoppingCart,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   CATEGORIES,
@@ -23,6 +25,7 @@ import {
 import { formatQuantityBR, getTodayISO } from '../utils/dates';
 import { calculateForecast } from '../utils/forecast';
 import { analyzeShoppingListSavings, formatCurrencyBR } from '../utils/pricing';
+import { PriceComparisonTag } from '../components/PriceComparisonTag';
 
 interface ShoppingListViewProps {
   items: PantryItem[];
@@ -32,6 +35,7 @@ interface ShoppingListViewProps {
   pantryQuantities: Record<string, number>;
   onTogglePantryCheck: (itemId: string) => void;
   onChangePantryQty: (itemId: string, qty: number) => void;
+  onUpdateItemPrice: (itemId: string, lastPaidPrice: number | null) => void;
   onAddExtraItem: (item: {
     name: string;
     category: Category;
@@ -53,6 +57,7 @@ export function ShoppingListView({
   pantryQuantities,
   onTogglePantryCheck,
   onChangePantryQty,
+  onUpdateItemPrice,
   onAddExtraItem,
   onToggleExtraCheck,
   onChangeExtraQty,
@@ -66,6 +71,8 @@ export function ShoppingListView({
   const [newCategory, setNewCategory] = useState<Category>('Mercearia');
   const [newQty, setNewQty] = useState<number>(1);
   const [newUnit, setNewUnit] = useState<Unit>('un');
+  const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
+  const [editingPriceInput, setEditingPriceInput] = useState<string>('');
 
   const todayISO = getTodayISO();
 
@@ -396,99 +403,216 @@ export function ShoppingListView({
                     (d) => d.item.id === item.id
                   );
 
+                  const isEditingPrice = editingPriceId === item.id;
+                  const effectiveRefPrice =
+                    item.referencePrice != null && item.referencePrice > 0
+                      ? item.referencePrice
+                      : savingMatch?.cheapestUnitPrice ?? null;
+
+                  const handleStartPriceEdit = () => {
+                    setEditingPriceId(item.id);
+                    setEditingPriceInput(
+                      item.lastPaidPrice != null && item.lastPaidPrice > 0
+                        ? String(item.lastPaidPrice)
+                        : ''
+                    );
+                  };
+
+                  const handleSaveInlinePrice = (e: React.FormEvent) => {
+                    e.preventDefault();
+                    const cleaned = editingPriceInput.replace(',', '.').trim();
+                    if (!cleaned) {
+                      onUpdateItemPrice(item.id, null);
+                    } else {
+                      const num = Number(cleaned);
+                      if (Number.isFinite(num) && num > 0) {
+                        onUpdateItemPrice(
+                          item.id,
+                          Math.round(num * 100) / 100
+                        );
+                      }
+                    }
+                    setEditingPriceId(null);
+                  };
+
                   return (
                     <li
                       key={item.id}
-                      className={`flex items-center justify-between gap-2 px-3 py-2.5 transition-colors ${
+                      className={`px-3 py-2.5 transition-colors space-y-1.5 ${
                         isChecked ? 'bg-emerald-50/40' : 'bg-white'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onTogglePantryCheck(item.id)}
-                        className="flex items-center gap-3 min-w-0 flex-1 text-left min-h-[44px] py-1 focus-visible:outline-2 focus-visible:outline-[#10B981] rounded-lg"
-                        aria-pressed={isChecked}
-                      >
-                        <span
-                          className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 transition-colors ${
-                            isChecked
-                              ? 'bg-[#059669] border-[#059669] text-white'
-                              : 'border-slate-300 bg-white'
-                          }`}
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onTogglePantryCheck(item.id)}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left min-h-[44px] py-1 focus-visible:outline-2 focus-visible:outline-[#10B981] rounded-lg"
+                          aria-pressed={isChecked}
                         >
-                          {isChecked && <Check className="w-4 h-4 stroke-[2.5]" />}
-                        </span>
-                        <div className="min-w-0">
                           <span
-                            className={`block text-sm font-semibold truncate ${
+                            className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 transition-colors ${
                               isChecked
-                                ? 'line-through text-slate-400'
-                                : 'text-slate-900'
+                                ? 'bg-[#059669] border-[#059669] text-white'
+                                : 'border-slate-300 bg-white'
                             }`}
                           >
-                            {item.name}
-                          </span>
-                          <span className="block text-xs text-slate-500 truncate">
-                            <span
-                              className={
-                                forecast.status === 'critical'
-                                  ? 'text-[#DC2626] font-medium'
-                                  : 'text-amber-700 font-medium'
-                              }
-                            >
-                              {item.manuallyOutOfStock || item.currentQuantity <= 0
-                                ? 'Em falta'
-                                : forecast.daysRemaining === 0
-                                ? 'Acaba hoje'
-                                : `Acaba em ~${forecast.daysRemaining} dias`}
-                            </span>
-                            {savingMatch && (
-                              <>
-                                {' · '}
-                                <span className="text-[#059669] font-medium">
-                                  Menor preço: {savingMatch.cheapestMarket} (
-                                  {formatCurrencyBR(savingMatch.cheapestUnitPrice)})
-                                </span>
-                              </>
+                            {isChecked && (
+                              <Check className="w-4 h-4 stroke-[2.5]" />
                             )}
                           </span>
-                        </div>
-                      </button>
+                          <div className="min-w-0">
+                            <span
+                              className={`block text-sm font-semibold truncate ${
+                                isChecked
+                                  ? 'line-through text-slate-400'
+                                  : 'text-slate-900'
+                              }`}
+                            >
+                              {item.name}
+                            </span>
+                            <span className="block text-xs text-slate-500 truncate">
+                              <span
+                                className={
+                                  forecast.status === 'critical'
+                                    ? 'text-[#DC2626] font-medium'
+                                    : 'text-amber-700 font-medium'
+                                }
+                              >
+                                {item.manuallyOutOfStock ||
+                                item.currentQuantity <= 0
+                                  ? 'Em falta'
+                                  : forecast.daysRemaining === 0
+                                  ? 'Acaba hoje'
+                                  : `Acaba em ~${forecast.daysRemaining} dias`}
+                              </span>
+                              {savingMatch && (
+                                <>
+                                  {' · '}
+                                  <span className="text-[#059669] font-medium">
+                                    Melhor: {savingMatch.cheapestMarket}
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        </button>
 
-                      {/* Inline quantity stepper */}
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          aria-label={`Diminuir quantidade de ${item.name}`}
-                          onClick={() =>
-                            onChangePantryQty(
-                              item.id,
-                              Math.max(
-                                step === 50 ? 50 : 0.5,
-                                Math.round((qty - step) * 100) / 100
+                        {/* Inline quantity stepper */}
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            aria-label={`Diminuir quantidade de ${item.name}`}
+                            onClick={() =>
+                              onChangePantryQty(
+                                item.id,
+                                Math.max(
+                                  step === 50 ? 50 : 0.5,
+                                  Math.round((qty - step) * 100) / 100
+                                )
                               )
-                            )
-                          }
-                          className="min-h-[40px] min-w-[36px] rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-50 active:scale-95"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="min-w-[54px] text-center text-xs font-mono font-semibold tabular-nums text-slate-900">
-                          {formatQuantityBR(qty)} {item.unit}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Aumentar quantidade de ${item.name}`}
-                          onClick={() =>
-                            onChangePantryQty(
-                              item.id,
-                              Math.round((qty + step) * 100) / 100
-                            )
-                          }
-                          className="min-h-[40px] min-w-[36px] rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-50 active:scale-95"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
+                            }
+                            className="min-h-[40px] min-w-[36px] rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-50 active:scale-95"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="min-w-[54px] text-center text-xs font-mono font-semibold tabular-nums text-slate-900">
+                            {formatQuantityBR(qty)} {item.unit}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Aumentar quantidade de ${item.name}`}
+                            onClick={() =>
+                              onChangePantryQty(
+                                item.id,
+                                Math.round((qty + step) * 100) / 100
+                              )
+                            }
+                            className="min-h-[40px] min-w-[36px] rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-700 hover:bg-slate-50 active:scale-95"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Price & discrete comparison tag row */}
+                      <div className="pl-9 flex flex-wrap items-center gap-2">
+                        {isEditingPrice ? (
+                          <form
+                            onSubmit={handleSaveInlinePrice}
+                            className="flex items-center gap-1.5"
+                          >
+                            <div className="relative">
+                              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400">
+                                R$
+                              </span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                autoFocus
+                                placeholder="0,00"
+                                value={editingPriceInput}
+                                onChange={(e) =>
+                                  setEditingPriceInput(e.target.value)
+                                }
+                                aria-label={`Preço atual de ${item.name}`}
+                                className="w-24 min-h-[34px] pl-7 pr-2 rounded-lg border border-emerald-400 text-xs font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                              />
+                            </div>
+                            <button
+                              type="submit"
+                              aria-label="Salvar preço"
+                              className="min-h-[34px] min-w-[34px] rounded-lg bg-[#059669] text-white flex items-center justify-center hover:bg-emerald-700"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingPriceId(null)}
+                              aria-label="Cancelar edição de preço"
+                              className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-200 bg-white text-slate-600 flex items-center justify-center hover:bg-slate-50"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleStartPriceEdit}
+                              className="inline-flex items-center gap-1.5 min-h-[30px] px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50/80 hover:bg-slate-100 text-xs text-slate-700 transition-colors"
+                              title="Toque para atualizar o preço atual ou último preço pago"
+                            >
+                              {item.lastPaidPrice != null &&
+                              item.lastPaidPrice > 0 ? (
+                                <span className="font-mono font-semibold tabular-nums text-slate-900">
+                                  {formatCurrencyBR(item.lastPaidPrice)}/
+                                  {item.unit}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500 font-medium">
+                                  Informar preço
+                                </span>
+                              )}
+                              <Pencil
+                                className="w-3 h-3 text-slate-400"
+                                aria-hidden="true"
+                              />
+                            </button>
+
+                            <PriceComparisonTag
+                              currentPrice={item.lastPaidPrice}
+                              referencePrice={effectiveRefPrice}
+                            />
+
+                            {effectiveRefPrice != null &&
+                              effectiveRefPrice > 0 && (
+                                <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                  Menor: {formatCurrencyBR(effectiveRefPrice)}
+                                </span>
+                              )}
+                          </>
+                        )}
                       </div>
                     </li>
                   );

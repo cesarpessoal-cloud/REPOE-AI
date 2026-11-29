@@ -3,6 +3,7 @@ import { Check } from 'lucide-react';
 import { CATEGORIES, Category, PantryItem, UNITS, Unit } from '../types';
 import { getTodayISO } from '../utils/dates';
 import { BottomSheet } from './BottomSheet';
+import { PriceComparisonTag } from './PriceComparisonTag';
 
 export interface ItemFormValues {
   name: string;
@@ -12,6 +13,8 @@ export interface ItemFormValues {
   lastPurchaseDate: string;
   warningMarginDays: number;
   initialEstimatedDays: number;
+  referencePrice: number | null;
+  lastPaidPrice: number | null;
 }
 
 interface ItemFormModalProps {
@@ -34,6 +37,8 @@ export function ItemFormModal({
   const [lastPurchaseDate, setLastPurchaseDate] = useState<string>(getTodayISO());
   const [warningMarginDays, setWarningMarginDays] = useState<number>(3);
   const [initialEstimatedDays, setInitialEstimatedDays] = useState<number>(15);
+  const [referencePriceInput, setReferencePriceInput] = useState<string>('');
+  const [lastPaidPriceInput, setLastPaidPriceInput] = useState<string>('');
 
   useEffect(() => {
     if (!open) return;
@@ -45,6 +50,16 @@ export function ItemFormModal({
       setLastPurchaseDate(editingItem.lastPurchaseDate);
       setWarningMarginDays(editingItem.warningMarginDays);
       setInitialEstimatedDays(editingItem.initialEstimatedDays || 15);
+      setReferencePriceInput(
+        editingItem.referencePrice != null && editingItem.referencePrice > 0
+          ? String(editingItem.referencePrice)
+          : ''
+      );
+      setLastPaidPriceInput(
+        editingItem.lastPaidPrice != null && editingItem.lastPaidPrice > 0
+          ? String(editingItem.lastPaidPrice)
+          : ''
+      );
     } else {
       setName('');
       setCategory('Mercearia');
@@ -53,8 +68,18 @@ export function ItemFormModal({
       setLastPurchaseDate(getTodayISO());
       setWarningMarginDays(3);
       setInitialEstimatedDays(15);
+      setReferencePriceInput('');
+      setLastPaidPriceInput('');
     }
   }, [open, editingItem]);
+
+  const parseOptionalPrice = (raw: string): number | null => {
+    const cleaned = raw.replace(',', '.').trim();
+    if (!cleaned) return null;
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return Math.round(num * 100) / 100;
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -69,11 +94,16 @@ export function ItemFormModal({
         lastPurchaseDate,
         warningMarginDays: Math.max(1, Math.round(Number(warningMarginDays) || 3)),
         initialEstimatedDays: Math.max(1, Math.round(Number(initialEstimatedDays) || 15)),
+        referencePrice: parseOptionalPrice(referencePriceInput),
+        lastPaidPrice: parseOptionalPrice(lastPaidPriceInput),
       },
       editingItem?.id
     );
     onClose();
   };
+
+  const parsedRefPreview = parseOptionalPrice(referencePriceInput);
+  const parsedLastPreview = parseOptionalPrice(lastPaidPriceInput);
 
   const hasMultipleRecords = (editingItem?.history.filter((h) => h.type === 'purchase').length ?? 0) >= 2;
 
@@ -233,6 +263,72 @@ export function ItemFormModal({
             {hasMultipleRecords
               ? 'Este item já possui 2+ registros: o cálculo automático usa o histórico real de consumo.'
               : 'Usado para gerar a previsão inicial; recalibrado automaticamente nas próximas reposições.'}
+          </p>
+        </div>
+
+        <div className="pt-2 border-t border-zinc-200/80 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-700">
+              Comparativo de preço (opcional)
+            </span>
+            <PriceComparisonTag
+              currentPrice={parsedLastPreview}
+              referencePrice={parsedRefPreview}
+              compact
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="item-ref-price"
+                className="block text-xs font-medium text-zinc-700 mb-1.5"
+              >
+                Preço de Referência (Menor Preço)
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                  R$
+                </span>
+                <input
+                  id="item-ref-price"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="0,00"
+                  value={referencePriceInput}
+                  onChange={(e) => setReferencePriceInput(e.target.value)}
+                  className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-zinc-300 text-sm font-mono tabular-nums text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="item-last-price"
+                className="block text-xs font-medium text-zinc-700 mb-1.5"
+              >
+                Último Preço Pago
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-zinc-400">
+                  R$
+                </span>
+                <input
+                  id="item-last-price"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="0,00"
+                  value={lastPaidPriceInput}
+                  onChange={(e) => setLastPaidPriceInput(e.target.value)}
+                  className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-zinc-300 text-sm font-mono tabular-nums text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+                />
+              </div>
+            </div>
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            Preenchidos automaticamente ao ler uma nota fiscal NFC-e ou ajustados manualmente.
           </p>
         </div>
       </form>

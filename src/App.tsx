@@ -86,13 +86,35 @@ function loadInitialState(): StoredState {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<StoredState>;
       if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+        const resolvedPrices =
+          Array.isArray(parsed.priceRecords) && parsed.priceRecords.length > 0
+            ? parsed.priceRecords
+            : createSeedPriceRecords(todayISO);
+
+        const hydratedItems = parsed.items.map((item) => {
+          if (
+            item.referencePrice !== undefined ||
+            item.lastPaidPrice !== undefined
+          ) {
+            return item;
+          }
+          const recs = resolvedPrices
+            .filter((r) => r.itemId === item.id && r.unitPrice > 0)
+            .sort((a, b) => a.date.localeCompare(b.date));
+          if (recs.length === 0) return item;
+          const minPrice = Math.min(...recs.map((r) => r.unitPrice));
+          const latestPrice = recs[recs.length - 1].unitPrice;
+          return {
+            ...item,
+            referencePrice: minPrice,
+            lastPaidPrice: latestPrice,
+          };
+        });
+
         return {
-          items: parsed.items,
+          items: hydratedItems,
           extraItems: Array.isArray(parsed.extraItems) ? parsed.extraItems : [],
-          priceRecords:
-            Array.isArray(parsed.priceRecords) && parsed.priceRecords.length > 0
-              ? parsed.priceRecords
-              : createSeedPriceRecords(todayISO),
+          priceRecords: resolvedPrices,
           ignoredItems: Array.isArray(parsed.ignoredItems)
             ? parsed.ignoredItems
             : [],
@@ -448,6 +470,8 @@ export default function App() {
             warningMarginDays: values.warningMarginDays,
             initialEstimatedDays: values.initialEstimatedDays,
             manuallyOutOfStock: isRestored ? false : item.manuallyOutOfStock,
+            referencePrice: values.referencePrice,
+            lastPaidPrice: values.lastPaidPrice,
           };
         }),
       }));
@@ -465,6 +489,8 @@ export default function App() {
         warningMarginDays: values.warningMarginDays,
         initialEstimatedDays: values.initialEstimatedDays,
         manuallyOutOfStock: values.currentQuantity <= 0,
+        referencePrice: values.referencePrice,
+        lastPaidPrice: values.lastPaidPrice,
         history: [
           {
             id: generateId('pur'),
@@ -623,6 +649,18 @@ export default function App() {
     }));
   };
 
+  const handleUpdateItemPrice = (
+    itemId: string,
+    lastPaidPrice: number | null
+  ) => {
+    commitState((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.id === itemId ? { ...item, lastPaidPrice } : item
+      ),
+    }));
+  };
+
   const handleAddExtraItem = (payload: {
     name: string;
     category: Category;
@@ -693,12 +731,20 @@ export default function App() {
             prev.pantryQuantities[item.id] ??
             (item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1);
 
+          const nextRefPrice =
+            item.lastPaidPrice != null && item.lastPaidPrice > 0
+              ? item.referencePrice != null && item.referencePrice > 0
+                ? Math.min(item.referencePrice, item.lastPaidPrice)
+                : item.lastPaidPrice
+              : item.referencePrice ?? null;
+
           return {
             ...item,
             currentQuantity: boughtQty,
             lastPurchaseQuantity: boughtQty,
             lastPurchaseDate: todayISO,
             manuallyOutOfStock: false,
+            referencePrice: nextRefPrice,
             history: [
               ...item.history,
               {
@@ -763,12 +809,23 @@ export default function App() {
                 ? purchaseDate
                 : item.lastPurchaseDate;
 
+            const updatedLastPaid =
+              unitPrice > 0 ? unitPrice : item.lastPaidPrice ?? null;
+            const updatedRef =
+              unitPrice > 0
+                ? item.referencePrice != null && item.referencePrice > 0
+                  ? Math.min(item.referencePrice, unitPrice)
+                  : unitPrice
+                : item.referencePrice ?? null;
+
             return {
               ...item,
               currentQuantity: qty,
               lastPurchaseQuantity: qty,
               lastPurchaseDate: nextDate,
               manuallyOutOfStock: false,
+              lastPaidPrice: updatedLastPaid,
+              referencePrice: updatedRef,
               history: [
                 ...item.history,
                 {
@@ -811,6 +868,8 @@ export default function App() {
             warningMarginDays: 3,
             initialEstimatedDays: 15,
             manuallyOutOfStock: false,
+            referencePrice: unitPrice > 0 ? unitPrice : null,
+            lastPaidPrice: unitPrice > 0 ? unitPrice : null,
             history: [
               {
                 id: generateId('nfce'),
@@ -1133,6 +1192,7 @@ export default function App() {
             pantryQuantities={state.pantryQuantities}
             onTogglePantryCheck={handleTogglePantryCheck}
             onChangePantryQty={handleChangePantryQty}
+            onUpdateItemPrice={handleUpdateItemPrice}
             onAddExtraItem={handleAddExtraItem}
             onToggleExtraCheck={handleToggleExtraCheck}
             onChangeExtraQty={handleChangeExtraQty}
@@ -1317,6 +1377,7 @@ export default function App() {
         onClose={() => setScannerOpen(false)}
         pantryItems={state.items}
         ignoredItems={state.ignoredItems}
+        priceRecords={state.priceRecords}
         onConfirmReceipt={handleConfirmNfceReceipt}
       />
     </div>
