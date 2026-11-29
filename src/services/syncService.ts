@@ -10,7 +10,7 @@ import {
   Unit,
 } from '../types';
 
-const DEFAULT_SUPABASE_URL = 'https://afaisnzcutrhwtbdvwtv.supabase.co';
+const DEFAULT_SUPABASE_URL = 'https://aiaisnzcutrhwtbdvwtv.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY =
   'sb_publishable_JlpyjfYIOajeWXEvAx7WnQ_FAZbmN31';
 
@@ -48,19 +48,21 @@ export function resolveSupabaseCredentials(): {
   url: string;
   anonKey: string;
 } | null {
+  // Prioriza sempre a URL e a chave exatas do projeto Supabase
+  const primaryUrl = normalizeSupabaseUrl(DEFAULT_SUPABASE_URL);
   const envUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
-  const candidateUrl = envUrl.startsWith('https://')
+  const candidateUrl = primaryUrl.startsWith('https://')
+    ? primaryUrl
+    : envUrl.startsWith('https://')
     ? envUrl
-    : normalizeSupabaseUrl(DEFAULT_SUPABASE_URL);
+    : '';
 
-  const validatedUrl =
-    validateHttpsSupabaseUrl(candidateUrl) ??
-    validateHttpsSupabaseUrl(normalizeSupabaseUrl(DEFAULT_SUPABASE_URL));
-
+  const validatedUrl = validateHttpsSupabaseUrl(candidateUrl);
   if (!validatedUrl) return null;
 
+  const primaryKey = sanitizeEnvValue(DEFAULT_SUPABASE_ANON_KEY);
   const envKey = sanitizeEnvValue(import.meta.env.VITE_SUPABASE_ANON_KEY);
-  const resolvedKey = envKey || sanitizeEnvValue(DEFAULT_SUPABASE_ANON_KEY);
+  const resolvedKey = primaryKey || envKey;
   if (!resolvedKey) return null;
 
   return {
