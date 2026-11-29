@@ -12,7 +12,7 @@ import {
 
 const DEFAULT_SUPABASE_URL = 'https://aiaisnzcutrhwtbdvwtv.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY =
-  'sb_publishable_JlpyjfYIOajeWXEvAx7WnQ_FAZbmN31';
+  'sb_publishable_JIpyjfYIOajeWXEvAx7WnQ_FAZbmN31';
 
 function sanitizeEnvValue(raw: unknown): string {
   if (typeof raw !== 'string') return '';
