@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Check } from 'lucide-react';
-import { CATEGORIES, Category, PantryItem, UNITS, Unit } from '../types';
+import { Check, Plus } from 'lucide-react';
+import { Category, PantryItem, UNITS, Unit } from '../types';
+import {
+  canonicalizeCategory,
+  inferCategoryFromName,
+  mergeAvailableCategories,
+  normalizeCategoryKey,
+} from '../utils/categories';
 import { getTodayISO } from '../utils/dates';
 import { BottomSheet } from './BottomSheet';
 import { PriceComparisonTag } from './PriceComparisonTag';
@@ -20,6 +26,7 @@ export interface ItemFormValues {
 interface ItemFormModalProps {
   open: boolean;
   editingItem: PantryItem | null;
+  availableCategories?: string[];
   onClose: () => void;
   onSave: (values: ItemFormValues, editingId?: string) => void;
 }
@@ -27,11 +34,15 @@ interface ItemFormModalProps {
 export function ItemFormModal({
   open,
   editingItem,
+  availableCategories = [],
   onClose,
   onSave,
 }: ItemFormModalProps) {
   const [name, setName] = useState('');
   const [category, setCategory] = useState<Category>('Mercearia');
+  const [categoryManuallyPicked, setCategoryManuallyPicked] = useState(false);
+  const [customCategoryOpen, setCustomCategoryOpen] = useState(false);
+  const [customCategoryInput, setCustomCategoryInput] = useState('');
   const [currentQuantity, setCurrentQuantity] = useState<number>(1);
   const [unit, setUnit] = useState<Unit>('un');
   const [lastPurchaseDate, setLastPurchaseDate] = useState<string>(getTodayISO());
@@ -42,9 +53,12 @@ export function ItemFormModal({
 
   useEffect(() => {
     if (!open) return;
+    setCustomCategoryOpen(false);
+    setCustomCategoryInput('');
     if (editingItem) {
       setName(editingItem.name);
-      setCategory(editingItem.category);
+      setCategory(canonicalizeCategory(editingItem.category, availableCategories));
+      setCategoryManuallyPicked(true);
       setCurrentQuantity(editingItem.currentQuantity || editingItem.lastPurchaseQuantity || 1);
       setUnit(editingItem.unit);
       setLastPurchaseDate(editingItem.lastPurchaseDate);
@@ -63,6 +77,7 @@ export function ItemFormModal({
     } else {
       setName('');
       setCategory('Mercearia');
+      setCategoryManuallyPicked(false);
       setCurrentQuantity(1);
       setUnit('un');
       setLastPurchaseDate(getTodayISO());
@@ -107,6 +122,23 @@ export function ItemFormModal({
 
   const hasMultipleRecords = (editingItem?.history.filter((h) => h.type === 'purchase').length ?? 0) >= 2;
 
+  const mergedCategories = mergeAvailableCategories(availableCategories, [
+    category,
+  ]);
+
+  const handleApplyCustomCategory = () => {
+    const trimmed = customCategoryInput.trim();
+    if (!trimmed) {
+      setCustomCategoryOpen(false);
+      return;
+    }
+    const canonical = canonicalizeCategory(trimmed, mergedCategories);
+    setCategory(canonical);
+    setCategoryManuallyPicked(true);
+    setCustomCategoryOpen(false);
+    setCustomCategoryInput('');
+  };
+
   return (
     <BottomSheet
       open={open}
@@ -148,28 +180,82 @@ export function ItemFormModal({
             required
             placeholder="Ex.: Sabão em pó, Azeite, Queijo..."
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              const nextName = e.target.value;
+              setName(nextName);
+              if (!editingItem && !categoryManuallyPicked && nextName.trim()) {
+                setCategory(
+                  inferCategoryFromName(nextName, '', mergedCategories)
+                );
+              }
+            }}
             className="w-full min-h-[46px] px-3.5 rounded-xl border border-zinc-300 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
           />
         </div>
 
-        <div>
-          <span className="block text-sm font-medium text-zinc-700 mb-1.5">Categoria</span>
-          <div className="grid grid-cols-3 gap-2">
-            {CATEGORIES.map((cat) => (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="block text-sm font-medium text-zinc-700">
+              Categoria
+            </span>
+            <button
+              type="button"
+              onClick={() => setCustomCategoryOpen((prev) => !prev)}
+              className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova categoria</span>
+            </button>
+          </div>
+
+          {customCategoryOpen && (
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                autoFocus
+                value={customCategoryInput}
+                onChange={(e) => setCustomCategoryInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyCustomCategory();
+                  }
+                }}
+                placeholder="Ex.: Pet, Bebê, Suplementos..."
+                className="flex-1 min-h-[40px] px-3 rounded-xl border border-emerald-300 text-xs sm:text-sm text-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+              />
               <button
-                key={cat}
                 type="button"
-                onClick={() => setCategory(cat)}
-                className={`min-h-[42px] px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all whitespace-nowrap ${
-                  category === cat
-                    ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
-                    : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300'
-                }`}
+                onClick={handleApplyCustomCategory}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-emerald-700 shrink-0"
               >
-                {cat}
+                Usar
               </button>
-            ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-1.5">
+            {mergedCategories.map((cat) => {
+              const active =
+                normalizeCategoryKey(category) === normalizeCategoryKey(cat);
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => {
+                    setCategory(cat);
+                    setCategoryManuallyPicked(true);
+                  }}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all whitespace-nowrap ${
+                    active
+                      ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                      : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300'
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
           </div>
         </div>
 

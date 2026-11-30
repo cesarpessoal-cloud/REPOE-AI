@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CalendarClock,
   Check,
@@ -19,7 +19,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  CATEGORIES,
   CasualExpense,
   Category,
   ExtraShoppingItem,
@@ -29,6 +28,12 @@ import {
   UNITS,
   Unit,
 } from '../types';
+import {
+  canonicalizeCategory,
+  inferCategoryFromName,
+  mergeAvailableCategories,
+  normalizeCategoryKey,
+} from '../utils/categories';
 import {
   formatFullDateBR,
   formatQuantityBR,
@@ -55,6 +60,7 @@ interface MetricsViewProps {
   casualExpenses: CasualExpense[];
   extraItems: ExtraShoppingItem[];
   fuelRecords: FuelRecord[];
+  availableCategories?: string[];
   lastUpdatedBy?: string | null;
   onSelectItem: (item: PantryItem) => void;
   onAddCasualExpense: (payload: Omit<CasualExpense, 'id' | 'addedBy'>) => void;
@@ -169,6 +175,7 @@ export function MetricsView({
   casualExpenses,
   extraItems,
   fuelRecords,
+  availableCategories = [],
   lastUpdatedBy,
   onSelectItem,
   onAddCasualExpense,
@@ -186,6 +193,7 @@ export function MetricsView({
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
   const [selectedEstablishment, setSelectedEstablishment] =
     useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState<string>('Todas');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [historyFilter, setHistoryFilter] = useState<HistoryFilterTab>('all');
   const [expandedGroupIds, setExpandedGroupIds] = useState<
@@ -196,6 +204,9 @@ export function MetricsView({
   const [editTarget, setEditTarget] = useState<EditModalTarget | null>(null);
   const [formName, setFormName] = useState('');
   const [formCategory, setFormCategory] = useState<Category>('Outros');
+  const [formCategoryManual, setFormCategoryManual] = useState(false);
+  const [customCategoryMode, setCustomCategoryMode] = useState(false);
+  const [customCategoryInput, setCustomCategoryInput] = useState('');
   const [formMarket, setFormMarket] = useState('');
   const [formDate, setFormDate] = useState(todayISO);
   const [formQty, setFormQty] = useState('1');
@@ -231,6 +242,17 @@ export function MetricsView({
     [items]
   );
 
+  const mergedCategories = useMemo(
+    () =>
+      mergeAvailableCategories(
+        availableCategories,
+        items.map((i) => i.category),
+        casualExpenses.map((c) => c.category),
+        extraItems.map((e) => e.category)
+      ),
+    [availableCategories, items, casualExpenses, extraItems]
+  );
+
   // Build unified normalized spending lines across all household synced sources
   const allSpendingLines = useMemo<SpendingLineItem[]>(() => {
     const lines: SpendingLineItem[] = [];
@@ -238,7 +260,10 @@ export function MetricsView({
     for (const pr of priceRecords) {
       const pantryItem = itemsById.get(pr.itemId);
       const itemName = pantryItem?.name || 'Item da despensa';
-      const itemCat = pantryItem?.category || 'Mercearia';
+      const itemCat = canonicalizeCategory(
+        pantryItem?.category || 'Mercearia',
+        mergedCategories
+      );
       const qty = pr.quantity > 0 ? pr.quantity : 1;
       const total = Math.round(pr.unitPrice * qty * 100) / 100;
       lines.push({
@@ -260,6 +285,7 @@ export function MetricsView({
     }
 
     for (const ce of casualExpenses) {
+      const cat = canonicalizeCategory(ce.category, mergedCategories);
       const qty = ce.quantity > 0 ? ce.quantity : 1;
       const total =
         ce.totalPrice > 0
@@ -270,19 +296,20 @@ export function MetricsView({
         rawId: ce.id,
         source: 'casual',
         name: ce.name,
-        categoryLabel: ce.category,
+        categoryLabel: cat,
         establishment: ce.marketName.trim() || 'Compra avulsa',
         date: ce.date,
         quantity: qty,
         unit: ce.unit,
         unitPrice: ce.unitPrice,
         totalAmount: total,
-        bucket: ce.category === 'Outros' ? 'outros' : 'avulsos',
+        bucket: cat === 'Outros' ? 'outros' : 'avulsos',
         addedBy: ce.addedBy || fallbackMember,
       });
     }
 
     for (const ex of extraItems) {
+      const cat = canonicalizeCategory(ex.category, mergedCategories);
       const qty = ex.quantity > 0 ? ex.quantity : 1;
       const unitP = ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
       const total = Math.round(qty * unitP * 100) / 100;
@@ -291,14 +318,14 @@ export function MetricsView({
         rawId: ex.id,
         source: 'extra',
         name: ex.name,
-        categoryLabel: ex.category,
+        categoryLabel: cat,
         establishment: ex.marketName?.trim() || 'Lista de compras (avulso)',
         date: ex.addedAt || todayISO,
         quantity: qty,
         unit: ex.unit,
         unitPrice: unitP,
         totalAmount: total,
-        bucket: ex.category === 'Outros' ? 'outros' : 'avulsos',
+        bucket: cat === 'Outros' ? 'outros' : 'avulsos',
         addedBy: ex.addedBy || fallbackMember,
       });
     }
@@ -328,6 +355,7 @@ export function MetricsView({
     extraItems,
     fuelRecords,
     itemsById,
+    mergedCategories,
     fallbackMember,
     todayISO,
   ]);
@@ -372,7 +400,16 @@ export function MetricsView({
     return true;
   };
 
-  const filteredLines = useMemo(
+  const matchesCategoryFilter = (categoryLabel: string) => {
+    if (selectedCategory === 'Todas') return true;
+    return (
+      normalizeCategoryKey(
+        canonicalizeCategory(categoryLabel, mergedCategories)
+      ) === normalizeCategoryKey(selectedCategory)
+    );
+  };
+
+  const periodScopedLines = useMemo(
     () =>
       allSpendingLines.filter((line) => {
         if (
@@ -386,7 +423,67 @@ export function MetricsView({
     [allSpendingLines, selectedMonth, selectedEstablishment, normalizedSearch]
   );
 
-  // Previous month total for comparison (respecting establishment/search filters when a specific month is selected)
+  // Dynamic categories with spending in the selected period + subtotals
+  const dynamicPeriodCategories = useMemo(() => {
+    const map = new Map<
+      string,
+      { label: string; amount: number; count: number }
+    >();
+    let totalAmount = 0;
+
+    for (const line of periodScopedLines) {
+      const canonical = canonicalizeCategory(
+        line.categoryLabel,
+        mergedCategories
+      );
+      const key = normalizeCategoryKey(canonical);
+      totalAmount += line.totalAmount;
+      const existing = map.get(key);
+      if (existing) {
+        existing.amount =
+          Math.round((existing.amount + line.totalAmount) * 100) / 100;
+        existing.count += 1;
+      } else {
+        map.set(key, {
+          label: canonical,
+          amount: Math.round(line.totalAmount * 100) / 100,
+          count: 1,
+        });
+      }
+    }
+
+    const list = Array.from(map.values()).sort((a, b) => {
+      if (b.amount !== a.amount) return b.amount - a.amount;
+      return a.label.localeCompare(b.label, 'pt-BR');
+    });
+
+    return {
+      totalAmount: Math.round(totalAmount * 100) / 100,
+      totalCount: periodScopedLines.length,
+      list,
+    };
+  }, [periodScopedLines, mergedCategories]);
+
+  useEffect(() => {
+    if (selectedCategory === 'Todas') return;
+    const selectedKey = normalizeCategoryKey(selectedCategory);
+    const stillExists = dynamicPeriodCategories.list.some(
+      (c) => normalizeCategoryKey(c.label) === selectedKey
+    );
+    if (!stillExists) {
+      setSelectedCategory('Todas');
+    }
+  }, [selectedCategory, dynamicPeriodCategories.list]);
+
+  const filteredLines = useMemo(
+    () =>
+      periodScopedLines.filter((line) =>
+        matchesCategoryFilter(line.categoryLabel)
+      ),
+    [periodScopedLines, selectedCategory, mergedCategories]
+  );
+
+  // Previous month total for comparison (respecting establishment/search/category filters)
   const previousMonthKey =
     selectedMonth === 'all' ? null : getPreviousMonthKey(selectedMonth);
 
@@ -396,7 +493,8 @@ export function MetricsView({
       .filter(
         (line) =>
           line.date.startsWith(`${previousMonthKey}-`) &&
-          matchesNonMonthFilters(line)
+          matchesNonMonthFilters(line) &&
+          matchesCategoryFilter(line.categoryLabel)
       )
       .reduce((acc, line) => acc + line.totalAmount, 0);
   }, [
@@ -404,6 +502,8 @@ export function MetricsView({
     previousMonthKey,
     selectedEstablishment,
     normalizedSearch,
+    selectedCategory,
+    mergedCategories,
   ]);
 
   // Monthly breakdown by 4 requested categories
@@ -537,6 +637,9 @@ export function MetricsView({
           ) {
             return false;
           }
+          if (!matchesCategoryFilter(ce.category)) {
+            return false;
+          }
           if (normalizedSearch) {
             const hay = normalizeText(`${ce.name} ${ce.category} ${est}`);
             if (!hay.includes(normalizedSearch)) return false;
@@ -544,7 +647,14 @@ export function MetricsView({
           return true;
         })
         .sort((a, b) => b.date.localeCompare(a.date)),
-    [casualExpenses, selectedMonth, selectedEstablishment, normalizedSearch]
+    [
+      casualExpenses,
+      selectedMonth,
+      selectedEstablishment,
+      selectedCategory,
+      mergedCategories,
+      normalizedSearch,
+    ]
   );
 
   const filteredExtraItems = useMemo(
@@ -565,6 +675,9 @@ export function MetricsView({
           ) {
             return false;
           }
+          if (!matchesCategoryFilter(ex.category)) {
+            return false;
+          }
           if (normalizedSearch) {
             const hay = normalizeText(`${ex.name} ${ex.category} ${est}`);
             if (!hay.includes(normalizedSearch)) return false;
@@ -576,6 +689,8 @@ export function MetricsView({
       extraItems,
       selectedMonth,
       selectedEstablishment,
+      selectedCategory,
+      mergedCategories,
       normalizedSearch,
       todayISO,
     ]
@@ -716,6 +831,9 @@ export function MetricsView({
     setEditTarget({ kind: 'new_casual' });
     setFormName('');
     setFormCategory('Outros');
+    setFormCategoryManual(false);
+    setCustomCategoryMode(false);
+    setCustomCategoryInput('');
     setFormMarket('');
     setFormDate(todayISO);
     setFormQty('1');
@@ -727,7 +845,10 @@ export function MetricsView({
   const openEditCasualModal = (entry: CasualExpense) => {
     setEditTarget({ kind: 'casual', entry });
     setFormName(entry.name);
-    setFormCategory(entry.category);
+    setFormCategory(canonicalizeCategory(entry.category, mergedCategories));
+    setFormCategoryManual(true);
+    setCustomCategoryMode(false);
+    setCustomCategoryInput('');
     setFormMarket(entry.marketName);
     setFormDate(entry.date);
     setFormQty(String(entry.quantity));
@@ -742,7 +863,10 @@ export function MetricsView({
   ) => {
     setEditTarget({ kind: 'extra', entry });
     setFormName(entry.name);
-    setFormCategory(entry.category);
+    setFormCategory(canonicalizeCategory(entry.category, mergedCategories));
+    setFormCategoryManual(true);
+    setCustomCategoryMode(false);
+    setCustomCategoryInput('');
     setFormMarket(entry.marketName || '');
     setFormDate(entry.addedAt || todayISO);
     setFormQty(String(entry.quantity));
@@ -755,11 +879,34 @@ export function MetricsView({
     setMarkExtraAsPaid(defaultPaid);
   };
 
+  const modalCategoryOptions = useMemo(
+    () => mergeAvailableCategories(mergedCategories, [formCategory]),
+    [mergedCategories, formCategory]
+  );
+
+  const handleApplyCustomModalCategory = () => {
+    const trimmed = customCategoryInput.trim();
+    if (!trimmed) {
+      setCustomCategoryMode(false);
+      return;
+    }
+    const canonical = canonicalizeCategory(trimmed, modalCategoryOptions);
+    setFormCategory(canonical);
+    setFormCategoryManual(true);
+    setCustomCategoryMode(false);
+    setCustomCategoryInput('');
+  };
+
   const handleSaveModal = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editTarget) return;
     const cleanName = formName.trim();
     if (!cleanName) return;
+
+    const resolvedCategory =
+      customCategoryMode && customCategoryInput.trim()
+        ? canonicalizeCategory(customCategoryInput, modalCategoryOptions)
+        : canonicalizeCategory(formCategory, modalCategoryOptions);
 
     const qty = Math.max(0.01, Number(formQty.replace(',', '.')) || 1);
     const unitPrice = Math.max(
@@ -772,7 +919,7 @@ export function MetricsView({
     if (editTarget.kind === 'new_casual') {
       onAddCasualExpense({
         name: cleanName,
-        category: formCategory,
+        category: resolvedCategory,
         marketName,
         quantity: qty,
         unit: formUnit,
@@ -783,7 +930,7 @@ export function MetricsView({
     } else if (editTarget.kind === 'casual') {
       onUpdateCasualExpense(editTarget.entry.id, {
         name: cleanName,
-        category: formCategory,
+        category: resolvedCategory,
         marketName,
         quantity: qty,
         unit: formUnit,
@@ -795,7 +942,7 @@ export function MetricsView({
       if (markExtraAsPaid) {
         onConvertExtraToCasual(editTarget.entry.id, {
           name: cleanName,
-          category: formCategory,
+          category: resolvedCategory,
           quantity: qty,
           unit: formUnit,
           marketName,
@@ -805,7 +952,7 @@ export function MetricsView({
       } else {
         onUpdateExtraItem(editTarget.entry.id, {
           name: cleanName,
-          category: formCategory,
+          category: resolvedCategory,
           quantity: qty,
           unit: formUnit,
           unitPrice: unitPrice > 0 ? unitPrice : null,
@@ -916,6 +1063,68 @@ export function MetricsView({
             />
           </div>
         </div>
+
+        {/* Dynamic Category Filter Tabs with Period Subtotals */}
+        {dynamicPeriodCategories.list.length > 0 && (
+          <div
+            role="tablist"
+            aria-label="Filtrar gastos por categoria"
+            className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedCategory === 'Todas'}
+              onClick={() => setSelectedCategory('Todas')}
+              className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
+                selectedCategory === 'Todas'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
+              }`}
+            >
+              <span>Todas</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  selectedCategory === 'Todas'
+                    ? 'text-emerald-300'
+                    : 'text-slate-500'
+                }`}
+              >
+                {formatCurrencyBR(dynamicPeriodCategories.totalAmount)}
+              </span>
+            </button>
+
+            {dynamicPeriodCategories.list.map((cat) => {
+              const isSelected =
+                selectedCategory !== 'Todas' &&
+                normalizeCategoryKey(selectedCategory) ===
+                  normalizeCategoryKey(cat.label);
+              return (
+                <button
+                  key={cat.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSelectedCategory(cat.label)}
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200/80'
+                  }`}
+                >
+                  <span>{cat.label}</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      isSelected ? 'text-emerald-300' : 'text-slate-500'
+                    }`}
+                  >
+                    {formatCurrencyBR(cat.amount)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Search period total banner */}
         {searchSummary && (
@@ -1745,7 +1954,24 @@ export function MetricsView({
               type="text"
               required
               value={formName}
-              onChange={(e) => setFormName(e.target.value)}
+              onChange={(e) => {
+                const nextName = e.target.value;
+                setFormName(nextName);
+                if (
+                  editTarget?.kind === 'new_casual' &&
+                  !formCategoryManual &&
+                  !customCategoryMode &&
+                  nextName.trim()
+                ) {
+                  setFormCategory(
+                    inferCategoryFromName(
+                      nextName,
+                      formMarket,
+                      modalCategoryOptions
+                    )
+                  );
+                }
+              }}
               placeholder="Ex.: Galão de 20L de água"
               className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
             />
@@ -1753,24 +1979,81 @@ export function MetricsView({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label
-                htmlFor="fin-edit-cat"
-                className="block text-xs font-semibold text-slate-700 mb-1"
-              >
-                Categoria
-              </label>
-              <select
-                id="fin-edit-cat"
-                value={formCategory}
-                onChange={(e) => setFormCategory(e.target.value as Category)}
-                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-              >
-                {CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="fin-edit-cat"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Categoria
+                </label>
+                {editTarget?.kind === 'new_casual' &&
+                  !formCategoryManual &&
+                  formName.trim() && (
+                    <span className="text-[11px] font-medium text-[#059669]">
+                      Auto
+                    </span>
+                  )}
+              </div>
+
+              {customCategoryMode ? (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="fin-edit-cat"
+                    type="text"
+                    value={customCategoryInput}
+                    onChange={(e) => setCustomCategoryInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleApplyCustomModalCategory();
+                      }
+                    }}
+                    placeholder="Ex.: Pet, Lazer..."
+                    className="min-w-0 flex-1 min-h-[44px] px-3 rounded-xl border border-[#10B981] bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyCustomModalCategory}
+                    className="min-h-[44px] px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 shrink-0"
+                  >
+                    Ok
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomCategoryMode(false);
+                      setCustomCategoryInput('');
+                    }}
+                    aria-label="Cancelar nova categoria"
+                    className="min-h-[44px] min-w-[40px] rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 flex items-center justify-center shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  id="fin-edit-cat"
+                  value={formCategory}
+                  onChange={(e) => {
+                    if (e.target.value === '__NEW__') {
+                      setCustomCategoryMode(true);
+                      setCustomCategoryInput('');
+                    } else {
+                      setFormCategory(e.target.value as Category);
+                      setFormCategoryManual(true);
+                    }
+                  }}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                >
+                  {modalCategoryOptions.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                  <option value="__NEW__">+ Nova categoria...</option>
+                </select>
+              )}
             </div>
 
             <div>
@@ -1802,7 +2085,24 @@ export function MetricsView({
               id="fin-edit-market"
               type="text"
               value={formMarket}
-              onChange={(e) => setFormMarket(e.target.value)}
+              onChange={(e) => {
+                const nextMarket = e.target.value;
+                setFormMarket(nextMarket);
+                if (
+                  editTarget?.kind === 'new_casual' &&
+                  !formCategoryManual &&
+                  !customCategoryMode &&
+                  (formName.trim() || nextMarket.trim())
+                ) {
+                  setFormCategory(
+                    inferCategoryFromName(
+                      formName,
+                      nextMarket,
+                      modalCategoryOptions
+                    )
+                  );
+                }
+              }}
               placeholder="Ex.: Distribuidora de Água / Mercado"
               className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
             />

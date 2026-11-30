@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   Cloud,
@@ -28,6 +28,11 @@ import {
   PriceRecord,
   Unit,
 } from './types';
+import {
+  canonicalizeCategory,
+  inferCategoryFromName,
+  mergeAvailableCategories,
+} from './utils/categories';
 import { getTodayISO } from './utils/dates';
 import { calculateForecast } from './utils/forecast';
 import { normalizeProductName } from './utils/nfce';
@@ -72,6 +77,7 @@ interface StoredState {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
+  categories: string[];
   checkedPantryIds: string[];
   pantryQuantities: Record<string, number>;
   sync: HouseholdSyncState;
@@ -132,20 +138,33 @@ function loadInitialState(): StoredState {
             ? { ...defaultFuelRefs, ...parsed.fuelReferencePrices }
             : defaultFuelRefs;
 
+        const parsedExtras = Array.isArray(parsed.extraItems)
+          ? parsed.extraItems
+          : [];
+        const parsedIgnored = Array.isArray(parsed.ignoredItems)
+          ? parsed.ignoredItems
+          : [];
+        const parsedCasual = Array.isArray(parsed.casualExpenses)
+          ? parsed.casualExpenses
+          : [];
+
         return {
           items: hydratedItems,
-          extraItems: Array.isArray(parsed.extraItems) ? parsed.extraItems : [],
+          extraItems: parsedExtras,
           priceRecords: resolvedPrices,
-          ignoredItems: Array.isArray(parsed.ignoredItems)
-            ? parsed.ignoredItems
-            : [],
-          casualExpenses: Array.isArray(parsed.casualExpenses)
-            ? parsed.casualExpenses
-            : [],
+          ignoredItems: parsedIgnored,
+          casualExpenses: parsedCasual,
           fuelRecords: Array.isArray(parsed.fuelRecords)
             ? parsed.fuelRecords
             : createSeedFuelRecords(todayISO),
           fuelReferencePrices: parsedFuelRefs,
+          categories: mergeAvailableCategories(
+            Array.isArray(parsed.categories) ? parsed.categories : [],
+            hydratedItems.map((i) => i.category),
+            parsedExtras.map((e) => e.category),
+            parsedCasual.map((c) => c.category),
+            parsedIgnored.map((ig) => ig.category)
+          ),
           checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
             ? parsed.checkedPantryIds
             : [],
@@ -164,14 +183,17 @@ function loadInitialState(): StoredState {
     // Fallback to seed data
   }
 
+  const seedItems = createSeedItems(todayISO);
+
   return {
-    items: createSeedItems(todayISO),
+    items: seedItems,
     extraItems: [],
     priceRecords: createSeedPriceRecords(todayISO),
     ignoredItems: [],
     casualExpenses: [],
     fuelRecords: createSeedFuelRecords(todayISO),
     fuelReferencePrices: createSeedFuelReferencePrices(),
+    categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
     checkedPantryIds: [],
     pantryQuantities: {},
     sync: defaultSync,
@@ -246,13 +268,39 @@ export default function App() {
     []
   );
 
+  const availableCategories = useMemo(
+    () =>
+      mergeAvailableCategories(
+        state.categories,
+        state.items.map((i) => i.category),
+        state.extraItems.map((e) => e.category),
+        state.casualExpenses.map((c) => c.category),
+        state.ignoredItems.map((ig) => ig.category)
+      ),
+    [
+      state.categories,
+      state.items,
+      state.extraItems,
+      state.casualExpenses,
+      state.ignoredItems,
+    ]
+  );
+
   // Helper to commit state + serialized Supabase push outside React's setState updater
   const commitState = useCallback(
     (updater: (prev: StoredState) => StoredState, skipRemotePush = false) => {
       const next = updater(latestStateRef.current);
       const nowISO = new Date().toISOString();
+      const mergedCategories = mergeAvailableCategories(
+        next.categories,
+        next.items.map((i) => i.category),
+        next.extraItems.map((e) => e.category),
+        next.casualExpenses.map((c) => c.category),
+        next.ignoredItems.map((ig) => ig.category)
+      );
       const enriched: StoredState = {
         ...next,
+        categories: mergedCategories,
         sync: {
           ...next.sync,
           lastUpdatedBy: next.sync.memberName || 'Você',
@@ -284,6 +332,7 @@ export default function App() {
                 casualExpenses: snapshotToPush.casualExpenses,
                 fuelRecords: snapshotToPush.fuelRecords,
                 fuelReferencePrices: snapshotToPush.fuelReferencePrices,
+                categories: snapshotToPush.categories,
               });
               if (!result.ok) {
                 const msg =
@@ -339,6 +388,13 @@ export default function App() {
             snapshot.fuelReferencePrices !== null
               ? snapshot.fuelReferencePrices
               : prev.fuelReferencePrices,
+          categories: mergeAvailableCategories(
+            snapshot.categories,
+            snapshot.items.map((i) => i.category),
+            snapshot.extraItems.map((e) => e.category),
+            snapshot.casualExpenses.map((c) => c.category),
+            snapshot.ignoredItems.map((ig) => ig.category)
+          ),
           sync: {
             ...prev.sync,
             householdId: snapshot.householdId,
@@ -417,6 +473,7 @@ export default function App() {
         localCasualExpenses: current.casualExpenses,
         localFuelRecords: current.fuelRecords,
         localFuelReferencePrices: current.fuelReferencePrices,
+        localCategories: availableCategories,
       });
 
       if (!snapshot) {
@@ -449,6 +506,13 @@ export default function App() {
           snapshot.fuelReferencePrices !== null
             ? snapshot.fuelReferencePrices
             : prev.fuelReferencePrices,
+        categories: mergeAvailableCategories(
+          snapshot.categories,
+          snapshot.items.map((i) => i.category),
+          snapshot.extraItems.map((e) => e.category),
+          snapshot.casualExpenses.map((c) => c.category),
+          snapshot.ignoredItems.map((ig) => ig.category)
+        ),
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
@@ -575,60 +639,74 @@ export default function App() {
 
   const handleSaveItem = (values: ItemFormValues, editingId?: string) => {
     if (editingId) {
-      commitState((prev) => ({
-        ...prev,
-        items: prev.items.map((item) => {
-          if (item.id !== editingId) return item;
-          const isRestored = values.currentQuantity > 0;
-          return {
-            ...item,
-            name: values.name,
-            category: values.category,
-            currentQuantity: values.currentQuantity,
-            lastPurchaseQuantity:
-              values.currentQuantity > 0
-                ? values.currentQuantity
-                : item.lastPurchaseQuantity,
-            unit: values.unit,
-            lastPurchaseDate: values.lastPurchaseDate,
-            warningMarginDays: values.warningMarginDays,
-            initialEstimatedDays: values.initialEstimatedDays,
-            manuallyOutOfStock: isRestored ? false : item.manuallyOutOfStock,
-            referencePrice: values.referencePrice,
-            lastPaidPrice: values.lastPaidPrice,
-          };
-        }),
-      }));
+      commitState((prev) => {
+        const resolvedCat = canonicalizeCategory(
+          values.category || inferCategoryFromName(values.name, '', prev.categories),
+          prev.categories
+        );
+        return {
+          ...prev,
+          categories: mergeAvailableCategories(prev.categories, [resolvedCat]),
+          items: prev.items.map((item) => {
+            if (item.id !== editingId) return item;
+            const isRestored = values.currentQuantity > 0;
+            return {
+              ...item,
+              name: values.name,
+              category: resolvedCat,
+              currentQuantity: values.currentQuantity,
+              lastPurchaseQuantity:
+                values.currentQuantity > 0
+                  ? values.currentQuantity
+                  : item.lastPurchaseQuantity,
+              unit: values.unit,
+              lastPurchaseDate: values.lastPurchaseDate,
+              warningMarginDays: values.warningMarginDays,
+              initialEstimatedDays: values.initialEstimatedDays,
+              manuallyOutOfStock: isRestored ? false : item.manuallyOutOfStock,
+              referencePrice: values.referencePrice,
+              lastPaidPrice: values.lastPaidPrice,
+            };
+          }),
+        };
+      });
       showToast(`"${values.name}" atualizado.`);
     } else {
-      const newItem: PantryItem = {
-        id: generateId('item'),
-        name: values.name,
-        category: values.category,
-        currentQuantity: values.currentQuantity,
-        lastPurchaseQuantity:
-          values.currentQuantity > 0 ? values.currentQuantity : 1,
-        unit: values.unit,
-        lastPurchaseDate: values.lastPurchaseDate,
-        warningMarginDays: values.warningMarginDays,
-        initialEstimatedDays: values.initialEstimatedDays,
-        manuallyOutOfStock: values.currentQuantity <= 0,
-        referencePrice: values.referencePrice,
-        lastPaidPrice: values.lastPaidPrice,
-        history: [
-          {
-            id: generateId('pur'),
-            date: values.lastPurchaseDate,
-            quantity: values.currentQuantity > 0 ? values.currentQuantity : 1,
-            type: 'purchase',
-          },
-        ],
-      };
+      commitState((prev) => {
+        const resolvedCat = canonicalizeCategory(
+          values.category || inferCategoryFromName(values.name, '', prev.categories),
+          prev.categories
+        );
+        const newItem: PantryItem = {
+          id: generateId('item'),
+          name: values.name,
+          category: resolvedCat,
+          currentQuantity: values.currentQuantity,
+          lastPurchaseQuantity:
+            values.currentQuantity > 0 ? values.currentQuantity : 1,
+          unit: values.unit,
+          lastPurchaseDate: values.lastPurchaseDate,
+          warningMarginDays: values.warningMarginDays,
+          initialEstimatedDays: values.initialEstimatedDays,
+          manuallyOutOfStock: values.currentQuantity <= 0,
+          referencePrice: values.referencePrice,
+          lastPaidPrice: values.lastPaidPrice,
+          history: [
+            {
+              id: generateId('pur'),
+              date: values.lastPurchaseDate,
+              quantity: values.currentQuantity > 0 ? values.currentQuantity : 1,
+              type: 'purchase',
+            },
+          ],
+        };
 
-      commitState((prev) => ({
-        ...prev,
-        items: [newItem, ...prev.items],
-      }));
+        return {
+          ...prev,
+          categories: mergeAvailableCategories(prev.categories, [resolvedCat]),
+          items: [newItem, ...prev.items],
+        };
+      });
       showToast(`"${values.name}" adicionado à despensa.`);
     }
   };
@@ -793,10 +871,14 @@ export default function App() {
     unitPrice?: number | null;
   }) => {
     commitState((prev) => {
+      const resolvedCat = canonicalizeCategory(
+        payload.category || inferCategoryFromName(payload.name, '', prev.categories),
+        prev.categories
+      );
       const extra: ExtraShoppingItem = {
         id: generateId('extra'),
         name: payload.name,
-        category: payload.category,
+        category: resolvedCat,
         quantity: payload.quantity,
         unit: payload.unit,
         unitPrice:
@@ -809,6 +891,7 @@ export default function App() {
       };
       return {
         ...prev,
+        categories: mergeAvailableCategories(prev.categories, [resolvedCat]),
         extraItems: [...prev.extraItems, extra],
       };
     });
@@ -837,12 +920,25 @@ export default function App() {
     extraId: string,
     patch: Partial<Omit<ExtraShoppingItem, 'id'>>
   ) => {
-    commitState((prev) => ({
-      ...prev,
-      extraItems: prev.extraItems.map((e) =>
-        e.id === extraId ? { ...e, ...patch } : e
-      ),
-    }));
+    commitState((prev) => {
+      const normalizedPatch =
+        patch.category !== undefined
+          ? {
+              ...patch,
+              category: canonicalizeCategory(patch.category, prev.categories),
+            }
+          : patch;
+      return {
+        ...prev,
+        categories:
+          normalizedPatch.category !== undefined
+            ? mergeAvailableCategories(prev.categories, [normalizedPatch.category])
+            : prev.categories,
+        extraItems: prev.extraItems.map((e) =>
+          e.id === extraId ? { ...e, ...normalizedPatch } : e
+        ),
+      };
+    });
     showToast('Item avulso atualizado e sincronizado.');
   };
 
@@ -863,13 +959,20 @@ export default function App() {
     payload: Omit<CasualExpense, 'id' | 'addedBy'>
   ) => {
     commitState((prev) => {
+      const resolvedCat = canonicalizeCategory(
+        payload.category ||
+          inferCategoryFromName(payload.name, payload.marketName, prev.categories),
+        prev.categories
+      );
       const entry: CasualExpense = {
         ...payload,
+        category: resolvedCat,
         id: generateId('cas'),
         addedBy: prev.sync.memberName || 'Você',
       };
       return {
         ...prev,
+        categories: mergeAvailableCategories(prev.categories, [resolvedCat]),
         casualExpenses: [entry, ...prev.casualExpenses],
       };
     });
@@ -880,12 +983,25 @@ export default function App() {
     id: string,
     patch: Partial<Omit<CasualExpense, 'id'>>
   ) => {
-    commitState((prev) => ({
-      ...prev,
-      casualExpenses: prev.casualExpenses.map((ce) =>
-        ce.id === id ? { ...ce, ...patch } : ce
-      ),
-    }));
+    commitState((prev) => {
+      const normalizedPatch =
+        patch.category !== undefined
+          ? {
+              ...patch,
+              category: canonicalizeCategory(patch.category, prev.categories),
+            }
+          : patch;
+      return {
+        ...prev,
+        categories:
+          normalizedPatch.category !== undefined
+            ? mergeAvailableCategories(prev.categories, [normalizedPatch.category])
+            : prev.categories,
+        casualExpenses: prev.casualExpenses.map((ce) =>
+          ce.id === id ? { ...ce, ...normalizedPatch } : ce
+        ),
+      };
+    });
     showToast('Gasto avulso atualizado e sincronizado.');
   };
 
@@ -915,10 +1031,15 @@ export default function App() {
     }
   ) => {
     commitState((prev) => {
+      const resolvedCat = canonicalizeCategory(
+        payload.category ||
+          inferCategoryFromName(payload.name, payload.marketName, prev.categories),
+        prev.categories
+      );
       const entry: CasualExpense = {
         id: generateId('cas'),
         name: payload.name,
-        category: payload.category,
+        category: resolvedCat,
         marketName: payload.marketName,
         quantity: payload.quantity,
         unit: payload.unit,
@@ -929,6 +1050,7 @@ export default function App() {
       };
       return {
         ...prev,
+        categories: mergeAvailableCategories(prev.categories, [resolvedCat]),
         extraItems: prev.extraItems.filter((e) => e.id !== extraId),
         casualExpenses: [entry, ...prev.casualExpenses],
       };
@@ -1058,10 +1180,19 @@ export default function App() {
       const nextIgnored = [...prev.ignoredItems];
       const restockedIds = new Set<string>();
       const nextQuantities = { ...prev.pantryQuantities };
+      const batchCategories = mergeAvailableCategories(
+        prev.categories,
+        validLines.map((l) => l.category)
+      );
 
       for (const line of validLines) {
         const qty = Math.max(0.01, Number(line.quantity) || 1);
         const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+        const resolvedCat = canonicalizeCategory(
+          line.category ||
+            inferCategoryFromName(line.rawName, marketName, batchCategories),
+          batchCategories
+        );
 
         if (line.triageAction === 'restock' && line.matchedItemId) {
           const targetId = line.matchedItemId;
@@ -1087,6 +1218,7 @@ export default function App() {
 
             return {
               ...item,
+              category: resolvedCat,
               currentQuantity: qty,
               lastPurchaseQuantity: qty,
               lastPurchaseDate: nextDate,
@@ -1128,7 +1260,7 @@ export default function App() {
           nextItems.unshift({
             id: newId,
             name: formattedName,
-            category: line.category,
+            category: resolvedCat,
             currentQuantity: qty,
             lastPurchaseQuantity: qty,
             unit: line.unit,
@@ -1168,7 +1300,7 @@ export default function App() {
           newCasualExpenses.push({
             id: generateId('cas'),
             name: formattedName,
-            category: line.category,
+            category: resolvedCat,
             marketName,
             quantity: qty,
             unit: line.unit,
@@ -1189,7 +1321,7 @@ export default function App() {
               id: generateId('ign'),
               name: formattedName,
               normalizedName: norm,
-              category: line.category,
+              category: resolvedCat,
               unit: line.unit,
               ignoredAt: todayISO,
             });
@@ -1211,6 +1343,12 @@ export default function App() {
 
       return {
         ...prev,
+        categories: mergeAvailableCategories(
+          batchCategories,
+          nextItems.map((i) => i.category),
+          newCasualExpenses.map((c) => c.category),
+          nextIgnored.map((ig) => ig.category)
+        ),
         items: nextItems,
         extraItems: nextExtras,
         priceRecords: [...prev.priceRecords, ...newPriceRecords],
@@ -1461,22 +1599,29 @@ export default function App() {
     casualExpenses: state.casualExpenses,
     fuelRecords: state.fuelRecords,
     fuelReferencePrices: state.fuelReferencePrices,
+    categories: availableCategories,
   });
 
   const handleImportBackup = (payload: BackupPayload) => {
+    const nextExtras = Array.isArray(payload.extraItems)
+      ? payload.extraItems
+      : [];
+    const nextIgnored = Array.isArray(payload.ignoredItems)
+      ? payload.ignoredItems
+      : state.ignoredItems;
+    const nextCasual = Array.isArray(payload.casualExpenses)
+      ? payload.casualExpenses
+      : state.casualExpenses;
+
     commitState((prev) => ({
       ...prev,
       items: payload.items,
-      extraItems: Array.isArray(payload.extraItems) ? payload.extraItems : [],
+      extraItems: nextExtras,
       priceRecords: Array.isArray(payload.priceRecords)
         ? payload.priceRecords
         : prev.priceRecords,
-      ignoredItems: Array.isArray(payload.ignoredItems)
-        ? payload.ignoredItems
-        : prev.ignoredItems,
-      casualExpenses: Array.isArray(payload.casualExpenses)
-        ? payload.casualExpenses
-        : prev.casualExpenses,
+      ignoredItems: nextIgnored,
+      casualExpenses: nextCasual,
       fuelRecords: Array.isArray(payload.fuelRecords)
         ? payload.fuelRecords
         : prev.fuelRecords,
@@ -1485,6 +1630,13 @@ export default function App() {
         typeof payload.fuelReferencePrices === 'object'
           ? { ...prev.fuelReferencePrices, ...payload.fuelReferencePrices }
           : prev.fuelReferencePrices,
+      categories: mergeAvailableCategories(
+        Array.isArray(payload.categories) ? payload.categories : [],
+        payload.items.map((i) => i.category),
+        nextExtras.map((e) => e.category),
+        nextCasual.map((c) => c.category),
+        nextIgnored.map((ig) => ig.category)
+      ),
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -1493,15 +1645,17 @@ export default function App() {
 
   const handleResetDemo = () => {
     const today = getTodayISO();
+    const seedItems = createSeedItems(today);
     commitState((prev) => ({
       ...prev,
-      items: createSeedItems(today),
+      items: seedItems,
       extraItems: [],
       priceRecords: createSeedPriceRecords(today),
       ignoredItems: [],
       casualExpenses: [],
       fuelRecords: createSeedFuelRecords(today),
       fuelReferencePrices: createSeedFuelReferencePrices(),
+      categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -1688,6 +1842,7 @@ export default function App() {
             items={state.items}
             extraItems={state.extraItems}
             priceRecords={state.priceRecords}
+            availableCategories={availableCategories}
             checkedPantryIds={state.checkedPantryIds}
             pantryQuantities={state.pantryQuantities}
             onTogglePantryCheck={handleTogglePantryCheck}
@@ -1732,6 +1887,7 @@ export default function App() {
             casualExpenses={state.casualExpenses}
             extraItems={state.extraItems}
             fuelRecords={state.fuelRecords}
+            availableCategories={availableCategories}
             lastUpdatedBy={state.sync.lastUpdatedBy || state.sync.memberName}
             onSelectItem={(item) => setDetailTarget(item)}
             onAddCasualExpense={handleAddCasualExpense}
@@ -1854,6 +2010,7 @@ export default function App() {
       <ItemFormModal
         open={formOpen}
         editingItem={editingItem}
+        availableCategories={availableCategories}
         onClose={() => {
           setFormOpen(false);
           setEditingItem(null);
@@ -1908,6 +2065,7 @@ export default function App() {
         pantryItems={state.items}
         ignoredItems={state.ignoredItems}
         priceRecords={state.priceRecords}
+        availableCategories={availableCategories}
         onConfirmReceipt={handleConfirmNfceReceipt}
       />
     </div>

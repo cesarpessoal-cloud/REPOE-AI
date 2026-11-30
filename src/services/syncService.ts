@@ -133,6 +133,7 @@ create table if not exists public.households (
   casual_expenses jsonb not null default '[]'::jsonb,
   fuel_records jsonb not null default '[]'::jsonb,
   fuel_reference_prices jsonb not null default '{}'::jsonb,
+  categories jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
 );
 
@@ -141,6 +142,7 @@ alter table public.households add column if not exists extra_items jsonb not nul
 alter table public.households add column if not exists casual_expenses jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_records jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_reference_prices jsonb not null default '{}'::jsonb;
+alter table public.households add column if not exists categories jsonb not null default '[]'::jsonb;
 
 create table if not exists public.items (
   id text primary key,
@@ -232,6 +234,7 @@ export interface RemoteSnapshot {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[] | null;
   fuelReferencePrices: FuelReferencePrices | null;
+  categories: string[];
 }
 
 export interface SyncPushResult {
@@ -361,6 +364,10 @@ export async function fetchHouseholdSnapshot(
       ? (household.fuel_reference_prices as FuelReferencePrices)
       : {};
 
+  const categories: string[] = Array.isArray(household.categories)
+    ? household.categories.filter((c: unknown): c is string => typeof c === 'string')
+    : [];
+
   return {
     householdId: String(household.id),
     inviteCode: String(household.invite_code),
@@ -373,6 +380,7 @@ export async function fetchHouseholdSnapshot(
     casualExpenses,
     fuelRecords,
     fuelReferencePrices,
+    categories,
   };
 }
 
@@ -386,6 +394,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
   localCasualExpenses: CasualExpense[];
   localFuelRecords: FuelRecord[];
   localFuelReferencePrices: FuelReferencePrices;
+  localCategories?: string[];
 }): Promise<RemoteSnapshot | null> {
   const client = getSupabaseClient();
   if (!client) {
@@ -418,6 +427,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     casual_expenses: params.localCasualExpenses,
     fuel_records: params.localFuelRecords,
     fuel_reference_prices: params.localFuelReferencePrices,
+    categories: params.localCategories ?? [],
   };
 
   let created: { id: string } | null = null;
@@ -469,6 +479,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     casualExpenses: params.localCasualExpenses,
     fuelRecords: params.localFuelRecords,
     fuelReferencePrices: params.localFuelReferencePrices,
+    categories: params.localCategories,
   });
 
   if (!pushResult.ok) {
@@ -492,6 +503,7 @@ export async function pushFullStateToSupabase(params: {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
+  categories?: string[];
 }): Promise<SyncPushResult> {
   const client = getSupabaseClient();
   if (!client) return { ok: true };
@@ -506,11 +518,12 @@ export async function pushFullStateToSupabase(params: {
     casualExpenses,
     fuelRecords,
     fuelReferencePrices,
+    categories,
   } = params;
   const nowISO = new Date().toISOString();
   let schemaWarning: string | undefined;
 
-  // 1. Update households row (extra_items, casual_expenses, fuel_records, fuel_reference_prices)
+  // 1. Update households row (extra_items, casual_expenses, fuel_records, fuel_reference_prices, categories)
   const { error: hFullErr } = await client
     .from('households')
     .update({
@@ -520,58 +533,80 @@ export async function pushFullStateToSupabase(params: {
       casual_expenses: casualExpenses,
       fuel_records: fuelRecords,
       fuel_reference_prices: fuelReferencePrices,
+      categories: categories ?? [],
     })
     .eq('id', householdId);
 
   if (hFullErr) {
     if (isMissingColumnError(hFullErr)) {
       console.warn(
-        '[Repõe Aí / Supabase] Coluna de combustível ausente em households; salvando lançamentos avulsos no modo compatível:',
+        '[Repõe Aí / Supabase] Colunas opcionais ausentes em households; salvando no modo compatível:',
         hFullErr.message
       );
       schemaWarning =
-        'Execute o SQL atualizado no Supabase para sincronizar também os registros de Combustível entre celulares.';
+        'Execute o SQL atualizado no Supabase para sincronizar também Combustível e Categorias dinâmicas entre celulares.';
 
-      const { error: hCompatErr } = await client
+      const { error: hMidErr } = await client
         .from('households')
         .update({
           last_updated_by: memberName,
           last_updated_at: nowISO,
           extra_items: extraItems,
           casual_expenses: casualExpenses,
+          fuel_records: fuelRecords,
+          fuel_reference_prices: fuelReferencePrices,
         })
         .eq('id', householdId);
 
-      if (hCompatErr) {
-        if (isMissingColumnError(hCompatErr)) {
-          const { error: hMinErr } = await client
-            .from('households')
-            .update({
-              last_updated_by: memberName,
-              last_updated_at: nowISO,
-              extra_items: extraItems,
-            })
-            .eq('id', householdId);
+      if (hMidErr && !isMissingColumnError(hMidErr)) {
+        return {
+          ok: false,
+          error: `Falha ao sincronizar com Supabase: ${hMidErr.message}`,
+        };
+      }
 
-          if (hMinErr) {
+      if (hMidErr && isMissingColumnError(hMidErr)) {
+        const { error: hCompatErr } = await client
+          .from('households')
+          .update({
+            last_updated_by: memberName,
+            last_updated_at: nowISO,
+            extra_items: extraItems,
+            casual_expenses: casualExpenses,
+          })
+          .eq('id', householdId);
+
+        if (hCompatErr) {
+          if (isMissingColumnError(hCompatErr)) {
+            const { error: hMinErr } = await client
+              .from('households')
+              .update({
+                last_updated_by: memberName,
+                last_updated_at: nowISO,
+                extra_items: extraItems,
+              })
+              .eq('id', householdId);
+
+            if (hMinErr) {
+              console.error(
+                '[Repõe Aí / Supabase] Erro crítico ao salvar extra_items em households:',
+                hMinErr
+              );
+              return {
+                ok: false,
+                error: `Falha ao salvar lançamentos avulsos no Supabase: ${hMinErr.message}`,
+              };
+            }
+          } else {
             console.error(
-              '[Repõe Aí / Supabase] Erro crítico ao salvar extra_items em households:',
-              hMinErr
+              '[Repõe Aí / Supabase] Erro ao atualizar households:',
+              hCompatErr
             );
             return {
               ok: false,
-              error: `Falha ao salvar lançamentos avulsos no Supabase: ${hMinErr.message}`,
+              error: `Falha ao sincronizar com Supabase: ${hCompatErr.message}`,
             };
           }
-        } else {
-          console.error(
-            '[Repõe Aí / Supabase] Erro ao atualizar households:',
-            hCompatErr
-          );
-          return {
-            ok: false,
-            error: `Falha ao sincronizar com Supabase: ${hCompatErr.message}`,
-          };
         }
       }
     } else {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   ChevronDown,
@@ -9,9 +9,11 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { CATEGORIES, Category, IgnoredItem, PantryItem } from '../types';
+import { Category, IgnoredItem, PantryItem } from '../types';
+import { canonicalizeCategory, normalizeCategoryKey } from '../utils/categories';
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { calculateForecast, getForecastPhrase } from '../utils/forecast';
+import { formatCurrencyBR } from '../utils/pricing';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface PantryViewProps {
@@ -38,10 +40,67 @@ export function PantryView({
   const todayISO = getTodayISO();
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
+  // Dynamic category buttons strictly for categories that have registered items
+  const dynamicCategories = useMemo(() => {
+    const map = new Map<
+      string,
+      { label: string; count: number; subtotal: number }
+    >();
+    let totalSubtotal = 0;
+
+    for (const item of items) {
+      const label = canonicalizeCategory(item.category);
+      const key = normalizeCategoryKey(label);
+      const qtyForValue =
+        item.currentQuantity > 0
+          ? item.currentQuantity
+          : item.lastPurchaseQuantity > 0
+          ? item.lastPurchaseQuantity
+          : 1;
+      const itemVal =
+        item.lastPaidPrice != null && item.lastPaidPrice > 0
+          ? Math.round(item.lastPaidPrice * qtyForValue * 100) / 100
+          : 0;
+      totalSubtotal += itemVal;
+
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+        existing.subtotal = Math.round((existing.subtotal + itemVal) * 100) / 100;
+      } else {
+        map.set(key, { label, count: 1, subtotal: itemVal });
+      }
+    }
+
+    const list = Array.from(map.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.label.localeCompare(b.label, 'pt-BR');
+    });
+
+    return {
+      totalCount: items.length,
+      totalSubtotal: Math.round(totalSubtotal * 100) / 100,
+      list,
+    };
+  }, [items]);
+
+  useEffect(() => {
+    if (selectedCategory === 'Todas') return;
+    const activeKey = normalizeCategoryKey(selectedCategory);
+    const stillExists = dynamicCategories.list.some(
+      (c) => normalizeCategoryKey(c.label) === activeKey
+    );
+    if (!stillExists) {
+      setSelectedCategory('Todas');
+    }
+  }, [selectedCategory, dynamicCategories.list]);
+
   const filteredItems = items
     .filter((item) => {
       const matchesCat =
-        selectedCategory === 'Todas' || item.category === selectedCategory;
+        selectedCategory === 'Todas' ||
+        normalizeCategoryKey(item.category) ===
+          normalizeCategoryKey(selectedCategory);
       const matchesQuery =
         !normalizedQuery ||
         item.name.toLowerCase().includes(normalizedQuery) ||
@@ -89,28 +148,55 @@ export function PantryView({
         </button>
       </div>
 
-      {/* Category filter bar */}
+      {/* Dynamic category filter bar */}
       <div
         className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1"
         role="tablist"
         aria-label="Filtrar por categoria"
       >
-        {(['Todas', ...CATEGORIES] as const).map((cat) => {
-          const active = selectedCategory === cat;
+        <button
+          type="button"
+          role="tab"
+          aria-selected={selectedCategory === 'Todas'}
+          onClick={() => setSelectedCategory('Todas')}
+          className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+            selectedCategory === 'Todas'
+              ? 'bg-slate-900 text-white'
+              : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900'
+          }`}
+        >
+          <span>Todas</span>
+          <span className="font-mono tabular-nums opacity-80">
+            · {dynamicCategories.totalCount}
+            {dynamicCategories.totalSubtotal > 0
+              ? ` · ${formatCurrencyBR(dynamicCategories.totalSubtotal)}`
+              : ''}
+          </span>
+        </button>
+
+        {dynamicCategories.list.map((cat) => {
+          const active =
+            selectedCategory !== 'Todas' &&
+            normalizeCategoryKey(selectedCategory) ===
+              normalizeCategoryKey(cat.label);
           return (
             <button
-              key={cat}
+              key={cat.label}
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setSelectedCategory(cat)}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              onClick={() => setSelectedCategory(cat.label)}
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 active
                   ? 'bg-slate-900 text-white'
                   : 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900'
               }`}
             >
-              {cat}
+              <span>{cat.label}</span>
+              <span className="font-mono tabular-nums opacity-80">
+                · {cat.count}
+                {cat.subtotal > 0 ? ` · ${formatCurrencyBR(cat.subtotal)}` : ''}
+              </span>
             </button>
           );
         })}

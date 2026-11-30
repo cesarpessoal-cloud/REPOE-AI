@@ -6,7 +6,10 @@ import {
   PantryItem,
   Unit,
 } from '../types';
+import { inferCategoryFromName } from './categories';
 import { getTodayISO } from './dates';
+
+export { inferCategoryFromName };
 
 export function normalizeProductName(value: string): string {
   return value
@@ -121,26 +124,6 @@ export function matchReceiptItemToPantry(
   return bestItem;
 }
 
-export function inferCategoryFromName(rawName: string): Category {
-  const norm = normalizeProductName(rawName);
-  if (/(leite|suco|agua|refrigerante|cerveja|cafe)/.test(norm)) {
-    return norm.includes('cafe') ? 'Mercearia' : 'Bebidas';
-  }
-  if (/(detergente|sabao|amaciante|agua sanitaria|desinfetante|esponja)/.test(norm)) {
-    return 'Limpeza';
-  }
-  if (/(papel higienico|shampoo|sabonete|pasta|creme dental|escova)/.test(norm)) {
-    return 'Higiene';
-  }
-  if (/(banana|maca|tomate|cebola|batata|alface|laranja|limao)/.test(norm)) {
-    return 'Hortifrúti';
-  }
-  if (/(arroz|feijao|acucar|oleo|macarrao|sal|farinha|cafe|chocolate)/.test(norm)) {
-    return 'Mercearia';
-  }
-  return 'Outros';
-}
-
 function classifyReceiptLine(
   rawName: string,
   fallbackCategory: Category,
@@ -228,7 +211,8 @@ interface RawParsedNfceResponse {
 export async function parseNfceUrlWithFallback(
   urlOrKey: string,
   pantryItems: PantryItem[],
-  ignoredItems: IgnoredItem[]
+  ignoredItems: IgnoredItem[],
+  existingCategories: string[] = []
 ): Promise<NfceReceiptDraft> {
   const todayISO = getTodayISO();
 
@@ -256,10 +240,11 @@ export async function parseNfceUrlWithFallback(
     }
 
     if (data.success && Array.isArray(data.items) && data.items.length > 0) {
+      const marketLabel = data.marketName || 'Estabelecimento (NFC-e)';
       const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
         classifyReceiptLine(
           it.name,
-          inferCategoryFromName(it.name),
+          inferCategoryFromName(it.name, marketLabel, existingCategories),
           it.quantity || 1,
           it.unit || 'un',
           it.unitPrice || 0,
@@ -271,7 +256,7 @@ export async function parseNfceUrlWithFallback(
       );
 
       return {
-        marketName: data.marketName || 'Estabelecimento (NFC-e)',
+        marketName: marketLabel,
         date: data.date || todayISO,
         accessKey: data.accessKey || null,
         totalAmount: data.totalAmount ?? null,
@@ -375,7 +360,8 @@ async function compressReceiptImage(file: File): Promise<{
 export async function parseNfcePhotoWithGemini(
   file: File,
   pantryItems: PantryItem[],
-  ignoredItems: IgnoredItem[]
+  ignoredItems: IgnoredItem[],
+  existingCategories: string[] = []
 ): Promise<{ draft: NfceReceiptDraft; error?: string }> {
   const todayISO = getTodayISO();
 
@@ -390,10 +376,11 @@ export async function parseNfcePhotoWithGemini(
     const data = (await resp.json()) as RawParsedNfceResponse;
 
     if (resp.ok && data.success && Array.isArray(data.items) && data.items.length > 0) {
+      const marketLabel = data.marketName || 'Estabelecimento (Foto)';
       const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
         classifyReceiptLine(
           it.name,
-          inferCategoryFromName(it.name),
+          inferCategoryFromName(it.name, marketLabel, existingCategories),
           it.quantity || 1,
           it.unit || 'un',
           it.unitPrice || 0,
@@ -405,7 +392,7 @@ export async function parseNfcePhotoWithGemini(
 
       return {
         draft: {
-          marketName: data.marketName || 'Estabelecimento (Foto)',
+          marketName: marketLabel,
           date: data.date || todayISO,
           accessKey: null,
           totalAmount: data.totalAmount ?? null,

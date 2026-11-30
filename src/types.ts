@@ -1,13 +1,17 @@
 export const CATEGORIES = [
   'Mercearia',
+  'Hortifruti',
+  'Açougue e Frios',
+  'Padaria',
   'Bebidas',
   'Limpeza',
   'Higiene',
-  'Hortifrúti',
+  'Saúde/Farmácia',
+  'Combustível',
   'Outros',
 ] as const;
 
-export type Category = (typeof CATEGORIES)[number];
+export type Category = string;
 
 export const UNITS = ['un', 'kg', 'g', 'L', 'ml', 'pct'] as const;
 
@@ -146,6 +150,7 @@ export interface BackupPayload {
   casualExpenses?: CasualExpense[];
   fuelRecords?: FuelRecord[];
   fuelReferencePrices?: FuelReferencePrices;
+  categories?: string[];
 }
 
 export type NfceTriageAction = 'restock' | 'casual' | 'add_routine' | 'ignore';

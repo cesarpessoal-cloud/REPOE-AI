@@ -14,7 +14,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  CATEGORIES,
   Category,
   ExtraShoppingItem,
   PantryItem,
@@ -22,6 +21,12 @@ import {
   UNITS,
   Unit,
 } from '../types';
+import {
+  canonicalizeCategory,
+  inferCategoryFromName,
+  mergeAvailableCategories,
+  normalizeCategoryKey,
+} from '../utils/categories';
 import { formatQuantityBR, getTodayISO } from '../utils/dates';
 import { calculateForecast } from '../utils/forecast';
 import { analyzeShoppingListSavings, formatCurrencyBR } from '../utils/pricing';
@@ -35,6 +40,7 @@ interface ShoppingListViewProps {
   items: PantryItem[];
   extraItems: ExtraShoppingItem[];
   priceRecords: PriceRecord[];
+  availableCategories?: string[];
   checkedPantryIds: string[];
   pantryQuantities: Record<string, number>;
   onTogglePantryCheck: (itemId: string) => void;
@@ -58,6 +64,7 @@ export function ShoppingListView({
   items,
   extraItems,
   priceRecords,
+  availableCategories = [],
   checkedPantryIds,
   pantryQuantities,
   onTogglePantryCheck,
@@ -74,6 +81,9 @@ export function ShoppingListView({
   const [showBreakdown, setShowBreakdown] = useState(false);
   const [newName, setNewName] = useState('');
   const [newCategory, setNewCategory] = useState<Category>('Mercearia');
+  const [categoryManual, setCategoryManual] = useState(false);
+  const [customCatMode, setCustomCatMode] = useState(false);
+  const [customCatInput, setCustomCatInput] = useState('');
   const [newQty, setNewQty] = useState<number>(1);
   const [newUnit, setNewUnit] = useState<Unit>('un');
   const [newExtraPrice, setNewExtraPrice] = useState<string>('');
@@ -114,28 +124,45 @@ export function ShoppingListView({
     priceRecords
   );
 
-  // Group by category
-  const grouped = CATEGORIES.map((category) => {
-    const pantryInCat = autoItems.filter(
-      ({ item }) => item.category === category
-    );
-    const extrasInCat = extraItems.filter((e) => e.category === category);
-    return {
-      category,
-      pantryInCat,
-      extrasInCat,
-      count: pantryInCat.length + extrasInCat.length,
-    };
-  }).filter((group) => group.count > 0);
+  const mergedCategories = mergeAvailableCategories(
+    availableCategories,
+    items.map((i) => i.category),
+    extraItems.map((e) => e.category),
+    [newCategory]
+  );
+
+  // Group dynamically by category
+  const grouped = mergedCategories
+    .map((category) => {
+      const catKey = normalizeCategoryKey(category);
+      const pantryInCat = autoItems.filter(
+        ({ item }) => normalizeCategoryKey(item.category) === catKey
+      );
+      const extrasInCat = extraItems.filter(
+        (e) => normalizeCategoryKey(e.category) === catKey
+      );
+      return {
+        category,
+        pantryInCat,
+        extrasInCat,
+        count: pantryInCat.length + extrasInCat.length,
+      };
+    })
+    .filter((group) => group.count > 0);
 
   const handleAddExtra = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) return;
     const parsedPrice = Number(newExtraPrice.replace(',', '.').trim());
+    const resolvedCategory =
+      customCatMode && customCatInput.trim()
+        ? canonicalizeCategory(customCatInput.trim(), mergedCategories)
+        : canonicalizeCategory(newCategory, mergedCategories);
+
     onAddExtraItem({
       name: trimmed,
-      category: newCategory,
+      category: resolvedCategory,
       quantity: Math.max(0.1, Number(newQty) || 1),
       unit: newUnit,
       unitPrice:
@@ -146,6 +173,9 @@ export function ShoppingListView({
     setNewName('');
     setNewQty(1);
     setNewExtraPrice('');
+    setCategoryManual(false);
+    setCustomCatMode(false);
+    setCustomCatInput('');
     setShowAddForm(false);
   };
 
@@ -285,23 +315,64 @@ export function ShoppingListView({
             <input
               type="text"
               required
-              placeholder="Nome do item (ex.: Galão de 20L de água)"
+              placeholder="Nome do item (ex.: Batata, Galão de 20L de água)"
               value={newName}
-              onChange={(e) => setNewName(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setNewName(next);
+                if (!categoryManual && !customCatMode && next.trim()) {
+                  setNewCategory(
+                    inferCategoryFromName(next, '', mergedCategories)
+                  );
+                }
+              }}
               className="sm:col-span-4 min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
             />
-            <select
-              value={newCategory}
-              onChange={(e) => setNewCategory(e.target.value as Category)}
-              aria-label="Categoria do item avulso"
-              className="sm:col-span-2 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-            >
-              {CATEGORIES.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
+            {customCatMode ? (
+              <div className="sm:col-span-2 flex">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Nova categoria..."
+                  value={customCatInput}
+                  onChange={(e) => setCustomCatInput(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-l-xl border border-r-0 border-emerald-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomCatMode(false);
+                    setCustomCatInput('');
+                  }}
+                  aria-label="Voltar para categorias existentes"
+                  className="min-h-[44px] px-2.5 rounded-r-xl border border-slate-300 bg-slate-50 text-xs text-slate-600"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <select
+                value={newCategory}
+                onChange={(e) => {
+                  if (e.target.value === '__new__') {
+                    setCustomCatMode(true);
+                    setCategoryManual(true);
+                  } else {
+                    setNewCategory(e.target.value);
+                    setCategoryManual(true);
+                  }
+                }}
+                aria-label="Categoria do item avulso"
+                className="sm:col-span-2 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              >
+                {mergedCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+                <option value="__new__">+ Nova categoria...</option>
+              </select>
+            )}
             <div className="sm:col-span-2 flex">
               <input
                 type="number"

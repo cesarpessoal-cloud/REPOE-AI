@@ -18,7 +18,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  CATEGORIES,
   Category,
   IgnoredItem,
   NfceDraftItem,
@@ -29,6 +28,12 @@ import {
   UNITS,
   Unit,
 } from '../types';
+import {
+  canonicalizeCategory,
+  inferCategoryFromName,
+  mergeAvailableCategories,
+  normalizeCategoryKey,
+} from '../utils/categories';
 import { getTodayISO } from '../utils/dates';
 import {
   buildSimulatedReceiptDraft,
@@ -45,6 +50,7 @@ interface NfceScannerModalProps {
   pantryItems: PantryItem[];
   ignoredItems: IgnoredItem[];
   priceRecords?: PriceRecord[];
+  availableCategories?: string[];
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
 }
 
@@ -56,6 +62,7 @@ export function NfceScannerModal({
   pantryItems,
   ignoredItems,
   priceRecords = [],
+  availableCategories = [],
   onConfirmReceipt,
 }: NfceScannerModalProps) {
   const [step, setStep] = useState<'capture' | 'review'>('capture');
@@ -67,11 +74,23 @@ export function NfceScannerModal({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
+  const [sessionCategories, setSessionCategories] = useState<string[]>([]);
+  const [customCatLineId, setCustomCatLineId] = useState<string | null>(null);
+  const [customCatInput, setCustomCatInput] = useState('');
+  const [manualCategoryLineIds, setManualCategoryLineIds] = useState<
+    Record<string, boolean>
+  >({});
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const scannerContainerId = 'repoe-ai-qr-reader';
+
+  const mergedCategories = mergeAvailableCategories(
+    availableCategories,
+    sessionCategories,
+    draft?.items.map((i) => i.category) ?? []
+  );
 
   const stopCamera = async () => {
     if (scannerRef.current) {
@@ -98,6 +117,10 @@ export function NfceScannerModal({
       setIsLoadingUrl(false);
       setIsLoadingPhoto(false);
       setShowAutoIgnored(false);
+      setSessionCategories([]);
+      setCustomCatLineId(null);
+      setCustomCatInput('');
+      setManualCategoryLineIds({});
     }
   }, [open]);
 
@@ -129,7 +152,8 @@ export function NfceScannerModal({
             const parsed = await parseNfceUrlWithFallback(
               decodedText,
               pantryItems,
-              ignoredItems
+              ignoredItems,
+              availableCategories
             );
             setDraft(parsed);
             setIsLoadingUrl(false);
@@ -154,7 +178,7 @@ export function NfceScannerModal({
       cancelled = true;
       stopCamera();
     };
-  }, [open, step, captureMode, pantryItems, ignoredItems]);
+  }, [open, step, captureMode, pantryItems, ignoredItems, availableCategories]);
 
   const handleConsultUrl = async (rawUrl: string) => {
     const trimmed = rawUrl.trim();
@@ -165,7 +189,8 @@ export function NfceScannerModal({
     const parsed = await parseNfceUrlWithFallback(
       trimmed,
       pantryItems,
-      ignoredItems
+      ignoredItems,
+      availableCategories
     );
     setDraft(parsed);
     setIsLoadingUrl(false);
@@ -190,7 +215,8 @@ export function NfceScannerModal({
     const { draft: photoDraft, error } = await parseNfcePhotoWithGemini(
       file,
       pantryItems,
-      ignoredItems
+      ignoredItems,
+      availableCategories
     );
     setIsLoadingPhoto(false);
     if (error && photoDraft.items.length === 0) {
@@ -372,6 +398,104 @@ export function NfceScannerModal({
               currentPrice={line.unitPrice}
               referencePrice={refPrice}
             />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const handleSelectLineCategory = (lineId: string, rawCategory: string) => {
+    const canonical = canonicalizeCategory(rawCategory, mergedCategories);
+    setManualCategoryLineIds((prev) => ({ ...prev, [lineId]: true }));
+    setSessionCategories((prev) =>
+      mergeAvailableCategories(prev, [canonical])
+    );
+    handleUpdateLine(lineId, { category: canonical });
+  };
+
+  const handleSaveCustomCategory = (lineId: string) => {
+    const trimmed = customCatInput.trim();
+    if (!trimmed) {
+      setCustomCatLineId(null);
+      return;
+    }
+    handleSelectLineCategory(lineId, trimmed);
+    setCustomCatInput('');
+    setCustomCatLineId(null);
+  };
+
+  const renderCategoryQuickPicker = (line: NfceDraftItem) => {
+    const currentCat = canonicalizeCategory(line.category, mergedCategories);
+    const currentKey = normalizeCategoryKey(currentCat);
+    const otherCats = mergedCategories.filter(
+      (cat) => normalizeCategoryKey(cat) !== currentKey
+    );
+    const orderedCats = [currentCat, ...otherCats];
+    const isCreatingCustom = customCatLineId === line.id;
+
+    return (
+      <div className="space-y-1.5">
+        <div
+          className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5"
+          role="group"
+          aria-label={`Categoria de ${line.rawName || 'item'}`}
+        >
+          <span className="text-[11px] font-medium text-slate-500 shrink-0">
+            Categoria:
+          </span>
+          {orderedCats.map((cat) => {
+            const isActive = normalizeCategoryKey(cat) === currentKey;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => handleSelectLineCategory(line.id, cat)}
+                className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold transition-all whitespace-nowrap shrink-0 border ${
+                  isActive
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900'
+                }`}
+              >
+                {cat}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              setCustomCatLineId(isCreatingCustom ? null : line.id);
+              setCustomCatInput('');
+            }}
+            className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold bg-emerald-50 text-[#059669] border border-emerald-200 hover:bg-emerald-100 whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+          >
+            <Plus className="w-3 h-3" />
+            <span>Nova</span>
+          </button>
+        </div>
+
+        {isCreatingCustom && (
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              autoFocus
+              value={customCatInput}
+              onChange={(e) => setCustomCatInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSaveCustomCategory(line.id);
+                }
+              }}
+              placeholder="Digite a nova categoria (ex.: Pet, Bebê)..."
+              className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+            <button
+              type="button"
+              onClick={() => handleSaveCustomCategory(line.id)}
+              className="min-h-[36px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold hover:bg-emerald-700 shrink-0"
+            >
+              Aplicar
+            </button>
           </div>
         )}
       </div>
@@ -900,6 +1024,8 @@ export function NfceScannerModal({
                           </button>
                         </div>
 
+                        {renderCategoryQuickPicker(line)}
+
                         {renderQuantityAndPriceInputs(
                           line,
                           pantryItems.find((p) => p.id === line.matchedItemId) ??
@@ -952,11 +1078,20 @@ export function NfceScannerModal({
                         <input
                           type="text"
                           value={line.rawName}
-                          onChange={(e) =>
-                            handleUpdateLine(line.id, {
-                              rawName: e.target.value,
-                            })
-                          }
+                          onChange={(e) => {
+                            const nextRaw = e.target.value;
+                            const patch: Partial<NfceDraftItem> = {
+                              rawName: nextRaw,
+                            };
+                            if (!manualCategoryLineIds[line.id] && nextRaw.trim()) {
+                              patch.category = inferCategoryFromName(
+                                nextRaw,
+                                draft?.marketName || '',
+                                mergedCategories
+                              );
+                            }
+                            handleUpdateLine(line.id, patch);
+                          }}
                           placeholder="Descrição do produto na nota"
                           className="flex-1 min-h-[38px] px-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm font-semibold text-slate-900"
                         />
@@ -987,24 +1122,8 @@ export function NfceScannerModal({
                           'Sempre ignorar: entra na lista de exclusão permanente nas próximas notas.'}
                       </p>
 
-                      {line.triageAction === 'add_routine' && (
-                        <select
-                          value={line.category}
-                          onChange={(e) =>
-                            handleUpdateLine(line.id, {
-                              category: e.target.value as Category,
-                            })
-                          }
-                          aria-label="Categoria para incluir na despensa"
-                          className="w-full min-h-[38px] px-2.5 rounded-lg border border-emerald-200 bg-white text-xs font-medium text-slate-800"
-                        >
-                          {CATEGORIES.map((c) => (
-                            <option key={c} value={c}>
-                              Categoria na despensa: {c}
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                      {line.triageAction !== 'ignore' &&
+                        renderCategoryQuickPicker(line)}
 
                       {line.triageAction !== 'ignore' &&
                         renderQuantityAndPriceInputs(line)}
