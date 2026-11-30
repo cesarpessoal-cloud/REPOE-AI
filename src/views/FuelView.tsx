@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
+  AlertTriangle,
   Calculator,
   Calendar,
   Camera,
   Car,
   Check,
+  ExternalLink,
   Fuel,
   Gauge,
   ImagePlus,
@@ -24,11 +26,13 @@ import {
   FuelRecord,
   FuelReferencePrices,
   FuelType,
+  ImportedReceiptEntry,
   Vehicle,
 } from '../types';
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { formatCurrencyBR } from '../utils/pricing';
 import {
+  findDuplicateReceipt,
   inferFuelTypeFromName,
   parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
@@ -44,11 +48,19 @@ interface FuelViewProps {
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
   vehicles: Vehicle[];
-  onAddFuelRecord: (record: Omit<FuelRecord, 'id' | 'createdAt'>) => void;
+  importedReceiptKeys?: ImportedReceiptEntry[];
+  onAddFuelRecord: (
+    record: Omit<FuelRecord, 'id' | 'createdAt'>,
+    receiptIdentity?: {
+      accessKey?: string | null;
+      sourceUrl?: string | null;
+    } | null
+  ) => void;
   onUpdateFuelRecordOdometer?: (recordId: string, odometerKm: number) => void;
   onDeleteFuelRecord: (recordId: string) => void;
   onUpdateFuelReferencePrice: (fuelType: FuelType, price: number | null) => void;
   onSaveVehicles: (vehicles: Vehicle[]) => void;
+  onViewExistingReceipt?: (entry: ImportedReceiptEntry) => void;
 }
 
 interface ComputedFuelStats {
@@ -63,11 +75,13 @@ export function FuelView({
   fuelRecords,
   fuelReferencePrices,
   vehicles,
+  importedReceiptKeys = [],
   onAddFuelRecord,
   onUpdateFuelRecordOdometer,
   onDeleteFuelRecord,
   onUpdateFuelReferencePrice,
   onSaveVehicles,
+  onViewExistingReceipt,
 }: FuelViewProps) {
   const todayISO = getTodayISO();
   const currentMonthKey = todayISO.slice(0, 7);
@@ -229,6 +243,12 @@ export function FuelView({
   const [isScanningUrl, setIsScanningUrl] = useState(false);
   const [isScanningPhoto, setIsScanningPhoto] = useState(false);
   const [scanStatusMsg, setScanStatusMsg] = useState<string | null>(null);
+  const [duplicateFuelEntry, setDuplicateFuelEntry] =
+    useState<ImportedReceiptEntry | null>(null);
+  const [pendingFuelReceiptIdentity, setPendingFuelReceiptIdentity] = useState<{
+    accessKey?: string | null;
+    sourceUrl?: string | null;
+  } | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
@@ -255,6 +275,7 @@ export function FuelView({
     if (!fuelScannerOpen) {
       stopFuelQrCamera();
       setScanStatusMsg(null);
+      setDuplicateFuelEntry(null);
       setCameraError(null);
       setIsScanningUrl(false);
       setIsScanningPhoto(false);
@@ -307,6 +328,8 @@ export function FuelView({
   const applyExtractedReceiptToForm = (parsed: {
     marketName: string;
     date: string;
+    accessKey?: string | null;
+    sourceUrl?: string | null;
     totalAmount?: number | null;
     items: Array<{
       rawName: string;
@@ -322,6 +345,14 @@ export function FuelView({
       ) || parsed.items[0];
 
     setShowForm(true);
+    setPendingFuelReceiptIdentity(
+      parsed.accessKey || parsed.sourceUrl
+        ? {
+            accessKey: parsed.accessKey ?? null,
+            sourceUrl: parsed.sourceUrl ?? null,
+          }
+        : null
+    );
     if (parsed.marketName) {
       setStationName(parsed.marketName);
     }
@@ -345,6 +376,7 @@ export function FuelView({
       if (tot > 0) setTotalAmountInput(tot.toFixed(2));
       setFuelScannerOpen(false);
       setScanStatusMsg(null);
+      setDuplicateFuelEntry(null);
       return true;
     }
 
@@ -362,10 +394,34 @@ export function FuelView({
   const handleConsultFuelNfce = async (rawInput: string) => {
     const trimmed = rawInput.trim();
     if (!trimmed) return;
-    setIsScanningUrl(true);
     setScanStatusMsg(null);
+    setDuplicateFuelEntry(null);
+
+    const dup = findDuplicateReceipt(
+      { rawInput: trimmed },
+      importedReceiptKeys
+    );
+    if (dup) {
+      setDuplicateFuelEntry(dup);
+      return;
+    }
+
+    setIsScanningUrl(true);
     const draft = await parseNfceUrlWithFallback(trimmed, [], []);
     setIsScanningUrl(false);
+
+    const dupAfterParse = findDuplicateReceipt(
+      {
+        rawInput: trimmed,
+        accessKey: draft.accessKey,
+        sourceUrl: draft.sourceUrl,
+      },
+      importedReceiptKeys
+    );
+    if (dupAfterParse) {
+      setDuplicateFuelEntry(dupAfterParse);
+      return;
+    }
 
     if (draft.items.length > 0) {
       applyExtractedReceiptToForm(draft);
@@ -475,22 +531,26 @@ export function FuelView({
     const chosenVehicle =
       vehicles.find((v) => v.id === formVehicleId) ?? vehicles[0];
 
-    onAddFuelRecord({
-      date: formDate || todayISO,
-      stationName: cleanStation,
-      fuelType,
-      pricePerLiter: Math.round(price * 1000) / 1000,
-      liters: Math.round(liters * 100) / 100,
-      totalAmount: Math.round(total * 100) / 100,
-      odometerKm: Math.round(odometer),
-      vehicleId: chosenVehicle?.id,
-      vehicleName: chosenVehicle?.name,
-    });
+    onAddFuelRecord(
+      {
+        date: formDate || todayISO,
+        stationName: cleanStation,
+        fuelType,
+        pricePerLiter: Math.round(price * 1000) / 1000,
+        liters: Math.round(liters * 100) / 100,
+        totalAmount: Math.round(total * 100) / 100,
+        odometerKm: Math.round(odometer),
+        vehicleId: chosenVehicle?.id,
+        vehicleName: chosenVehicle?.name,
+      },
+      pendingFuelReceiptIdentity
+    );
 
     setStationName('');
     setLitersInput('');
     setTotalAmountInput('');
     setOdometerInput('');
+    setPendingFuelReceiptIdentity(null);
     setShowForm(false);
   };
 
@@ -1707,7 +1767,74 @@ export function FuelView({
             </div>
           )}
 
-          {scanStatusMsg && (
+          {duplicateFuelEntry && (
+            <div
+              role="alert"
+              className="p-4 rounded-2xl bg-red-50 border-2 border-[#EF4444] space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <h3 className="text-sm font-bold text-[#991B1B]">
+                    Esta nota fiscal já foi lançada anteriormente nesta casa
+                  </h3>
+                  <p className="text-xs text-red-900/90 leading-relaxed">
+                    Para evitar lançamentos duplicados, esta nota não pode ser confirmada novamente. Se precisar relançar, exclua o registro original na aba <strong>Finanças</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-white/90 border border-red-200 text-xs text-slate-700 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 truncate">
+                    {duplicateFuelEntry.marketName}
+                  </span>
+                  {duplicateFuelEntry.totalAmount > 0 && (
+                    <span className="font-mono font-bold tabular-nums text-slate-900 shrink-0">
+                      {formatCurrencyBR(duplicateFuelEntry.totalAmount)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+                  <span className="font-mono tabular-nums">
+                    {formatShortDateBR(duplicateFuelEntry.date)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>por {duplicateFuelEntry.importedBy || 'Casa'}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDuplicateFuelEntry(null);
+                    setFuelScannerOpen(false);
+                  }}
+                  className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                {onViewExistingReceipt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const entry = duplicateFuelEntry;
+                      setDuplicateFuelEntry(null);
+                      setFuelScannerOpen(false);
+                      onViewExistingReceipt(entry);
+                    }}
+                    className="flex-[1.5] min-h-[42px] px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center justify-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Visualizar lançamento existente</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {scanStatusMsg && !duplicateFuelEntry && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2">
               <p>{scanStatusMsg}</p>
               <button

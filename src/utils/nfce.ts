@@ -1,6 +1,7 @@
 import {
   Category,
   IgnoredItem,
+  ImportedReceiptEntry,
   NfceDraftItem,
   NfceReceiptDraft,
   PantryItem,
@@ -208,6 +209,125 @@ interface RawParsedNfceResponse {
   }>;
 }
 
+export function extractNfceAccessKey(
+  rawInput: string | null | undefined
+): string | null {
+  if (!rawInput) return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    const pParam = parsed.searchParams.get('p') || parsed.searchParams.get('P');
+    if (pParam) {
+      const firstPart = pParam.split('|')[0]?.replace(/\D/g, '') || '';
+      if (firstPart.length === 44) return firstPart;
+      const matchInP = pParam.match(/\d{44}/);
+      if (matchInP?.[0]) return matchInP[0];
+    }
+  } catch {
+    // Not a full URL; fall back to direct pattern extraction below
+  }
+
+  const embeddedMatch = trimmed.match(/\d{44}/);
+  if (embeddedMatch?.[0]) return embeddedMatch[0];
+
+  const digitsOnly = trimmed.replace(/\D/g, '');
+  if (digitsOnly.length === 44) return digitsOnly;
+
+  return null;
+}
+
+export function normalizeNfceUrl(
+  rawInput: string | null | undefined
+): string | null {
+  if (!rawInput) return null;
+  const trimmed = rawInput.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+
+  try {
+    const url = new URL(trimmed);
+    const host = url.hostname.toLowerCase();
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    const params = new URLSearchParams(url.search);
+    const entries = Array.from(params.entries())
+      .map(([k, v]) => [k.trim(), v.trim()] as [string, string])
+      .sort(([a], [b]) => a.localeCompare(b));
+    const normalizedSearch =
+      entries.length > 0
+        ? `?${entries
+            .map(([k, v]) => `${k}=${v}`)
+            .join('&')}`
+        : '';
+    return `${url.protocol.toLowerCase()}//${host}${pathname}${normalizedSearch}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function resolveReceiptIdentity(params: {
+  rawInput?: string | null;
+  accessKey?: string | null;
+  sourceUrl?: string | null;
+}): {
+  canonicalKey: string | null;
+  accessKey: string | null;
+  normalizedUrl: string | null;
+} {
+  const accessKey =
+    extractNfceAccessKey(params.accessKey) ||
+    extractNfceAccessKey(params.rawInput) ||
+    extractNfceAccessKey(params.sourceUrl) ||
+    null;
+
+  const normalizedUrl =
+    normalizeNfceUrl(params.sourceUrl) ||
+    normalizeNfceUrl(params.rawInput) ||
+    null;
+
+  const canonicalKey = accessKey || normalizedUrl || null;
+
+  return {
+    canonicalKey,
+    accessKey,
+    normalizedUrl,
+  };
+}
+
+export function findDuplicateReceipt(
+  params: {
+    rawInput?: string | null;
+    accessKey?: string | null;
+    sourceUrl?: string | null;
+  },
+  importedReceiptKeys: ImportedReceiptEntry[] = []
+): ImportedReceiptEntry | null {
+  if (!importedReceiptKeys.length) return null;
+  const { canonicalKey, accessKey, normalizedUrl } =
+    resolveReceiptIdentity(params);
+  if (!canonicalKey && !accessKey && !normalizedUrl) return null;
+
+  for (const entry of importedReceiptKeys) {
+    if (accessKey) {
+      if (entry.key === accessKey || entry.accessKey === accessKey) {
+        return entry;
+      }
+    }
+    if (normalizedUrl) {
+      if (
+        entry.key === normalizedUrl ||
+        entry.normalizedUrl === normalizedUrl
+      ) {
+        return entry;
+      }
+    }
+    if (canonicalKey && entry.key === canonicalKey) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 export async function parseNfceUrlWithFallback(
   urlOrKey: string,
   pantryItems: PantryItem[],
@@ -215,6 +335,8 @@ export async function parseNfceUrlWithFallback(
   existingCategories: string[] = []
 ): Promise<NfceReceiptDraft> {
   const todayISO = getTodayISO();
+  const inputAccessKey = extractNfceAccessKey(urlOrKey);
+  const normalizedUrl = normalizeNfceUrl(urlOrKey);
 
   try {
     const resp = await fetch('/api/consultar-nota', {
@@ -231,7 +353,8 @@ export async function parseNfceUrlWithFallback(
       return {
         marketName: 'Estabelecimento',
         date: todayISO,
-        accessKey: null,
+        accessKey: inputAccessKey,
+        sourceUrl: normalizedUrl,
         totalAmount: null,
         sourceNote: 'O servidor retornou uma resposta inesperada ao consultar a nota.',
         technicalError: `HTTP ${resp.status} ${resp.statusText || ''}: ${rawText.slice(0, 220)}`.trim(),
@@ -258,7 +381,8 @@ export async function parseNfceUrlWithFallback(
       return {
         marketName: marketLabel,
         date: data.date || todayISO,
-        accessKey: data.accessKey || null,
+        accessKey: data.accessKey || inputAccessKey || null,
+        sourceUrl: normalizedUrl,
         totalAmount: data.totalAmount ?? null,
         sourceNote:
           'Itens extraídos diretamente do portal da SEFAZ. Confira antes de confirmar.',
@@ -276,7 +400,8 @@ export async function parseNfceUrlWithFallback(
     return {
       marketName: data.partial?.marketName || 'Estabelecimento',
       date: data.partial?.date || todayISO,
-      accessKey: data.partial?.accessKey || null,
+      accessKey: data.partial?.accessKey || inputAccessKey || null,
+      sourceUrl: normalizedUrl,
       totalAmount: data.partial?.totalAmount ?? null,
       sourceNote:
         data.message ||
@@ -290,7 +415,8 @@ export async function parseNfceUrlWithFallback(
     return {
       marketName: 'Estabelecimento',
       date: todayISO,
-      accessKey: null,
+      accessKey: inputAccessKey,
+      sourceUrl: normalizedUrl,
       totalAmount: null,
       sourceNote: 'Falha de conexão ao consultar /api/consultar-nota.',
       technicalError: technicalMsg,

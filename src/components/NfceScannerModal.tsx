@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
+  AlertTriangle,
   Ban,
   Camera,
   Car,
@@ -8,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eye,
   Fuel,
   ImagePlus,
   Link2,
@@ -22,6 +24,7 @@ import {
 import {
   Category,
   IgnoredItem,
+  ImportedReceiptEntry,
   NfceDraftItem,
   NfceReceiptDraft,
   NfceTriageAction,
@@ -38,9 +41,10 @@ import {
   mergeAvailableCategories,
   normalizeCategoryKey,
 } from '../utils/categories';
-import { getTodayISO } from '../utils/dates';
+import { formatShortDateBR, getTodayISO } from '../utils/dates';
 import {
   buildSimulatedReceiptDraft,
+  findDuplicateReceipt,
   isFuelProductLine,
   isFuelReceiptDraft,
   parseNfcePhotoWithGemini,
@@ -58,6 +62,8 @@ interface NfceScannerModalProps {
   priceRecords?: PriceRecord[];
   availableCategories?: string[];
   vehicles?: Vehicle[];
+  importedReceiptKeys?: ImportedReceiptEntry[];
+  onViewExistingReceipt?: (entry: ImportedReceiptEntry) => void;
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
 }
 
@@ -71,6 +77,8 @@ export function NfceScannerModal({
   priceRecords = [],
   availableCategories = [],
   vehicles = [],
+  importedReceiptKeys = [],
+  onViewExistingReceipt,
   onConfirmReceipt,
 }: NfceScannerModalProps) {
   const householdVehicles =
@@ -169,6 +177,22 @@ export function NfceScannerModal({
             if (cancelled) return;
             await stopCamera();
             setUrlInput(decodedText);
+            const quickDuplicate = findDuplicateReceipt(
+              { rawInput: decodedText },
+              importedReceiptKeys
+            );
+            if (quickDuplicate) {
+              setDraft({
+                marketName: quickDuplicate.marketName,
+                date: quickDuplicate.date,
+                accessKey: quickDuplicate.accessKey ?? null,
+                sourceUrl: quickDuplicate.normalizedUrl ?? null,
+                totalAmount: quickDuplicate.totalAmount,
+                items: [],
+              });
+              setStep('review');
+              return;
+            }
             setIsLoadingUrl(true);
             const parsed = await parseNfceUrlWithFallback(
               decodedText,
@@ -199,14 +223,40 @@ export function NfceScannerModal({
       cancelled = true;
       stopCamera();
     };
-  }, [open, step, captureMode, pantryItems, ignoredItems, availableCategories]);
+  }, [
+    open,
+    step,
+    captureMode,
+    pantryItems,
+    ignoredItems,
+    availableCategories,
+    importedReceiptKeys,
+  ]);
 
   const handleConsultUrl = async (rawUrl: string) => {
     const trimmed = rawUrl.trim();
     if (!trimmed) return;
     await stopCamera();
-    setIsLoadingUrl(true);
     setPhotoError(null);
+
+    const quickDuplicate = findDuplicateReceipt(
+      { rawInput: trimmed },
+      importedReceiptKeys
+    );
+    if (quickDuplicate) {
+      setDraft({
+        marketName: quickDuplicate.marketName,
+        date: quickDuplicate.date,
+        accessKey: quickDuplicate.accessKey ?? null,
+        sourceUrl: quickDuplicate.normalizedUrl ?? null,
+        totalAmount: quickDuplicate.totalAmount,
+        items: [],
+      });
+      setStep('review');
+      return;
+    }
+
+    setIsLoadingUrl(true);
     const parsed = await parseNfceUrlWithFallback(
       trimmed,
       pantryItems,
@@ -308,6 +358,17 @@ export function NfceScannerModal({
     [];
   const autoIgnoredLines = draft?.items.filter((i) => i.autoIgnored) ?? [];
 
+  const duplicateEntry = draft
+    ? findDuplicateReceipt(
+        {
+          rawInput: urlInput,
+          accessKey: draft.accessKey,
+          sourceUrl: draft.sourceUrl,
+        },
+        importedReceiptKeys
+      )
+    : null;
+
   const isFuelReceipt = isFuelReceiptDraft(draft);
 
   const selectedVehicle =
@@ -345,10 +406,11 @@ export function NfceScannerModal({
       .reduce((acc, i) => acc + i.quantity * i.unitPrice, 0) ?? 0;
 
   const hasAnyActionable =
+    !duplicateEntry &&
     (draft?.items.some((i) => i.rawName.trim().length > 0) ?? false);
 
   const handleConfirm = () => {
-    if (!draft) return;
+    if (!draft || duplicateEntry) return;
     if (isFuelReceipt) {
       const parsedOdo = Number(fuelOdometerInput.replace(',', '.'));
       onConfirmReceipt({
@@ -623,53 +685,76 @@ export function NfceScannerModal({
       }
       footer={
         step === 'review' && draft ? (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between text-xs text-slate-600 px-0.5">
-              <span className="truncate">
-                {fuelLinesCount > 0 && (
-                  <>
-                    <strong>{fuelLinesCount}</strong> abastecimento
-                    {fuelLinesCount > 1 ? 's' : ''}
-                    {selectedVehicle ? ` (${selectedVehicle.name})` : ''}
-                    {(restockOrAddCount > 0 || casualCount > 0) && ' · '}
-                  </>
-                )}
-                {(restockOrAddCount > 0 || fuelLinesCount === 0) && (
-                  <>
-                    <strong>{restockOrAddCount}</strong> p/ estoque
-                  </>
-                )}
-                {casualCount > 0 && (
-                  <>
-                    {' · '}
-                    <strong>{casualCount}</strong> avulso
-                    {casualCount > 1 ? 's' : ''}
-                  </>
-                )}
-              </span>
-              <span className="font-mono font-bold text-sm text-slate-900 tabular-nums shrink-0">
-                Total: {formatCurrencyBR(receiptTotal)}
-              </span>
-            </div>
-            <div className="flex items-center gap-2.5">
+          duplicateEntry ? (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => setStep('capture')}
+                onClick={onClose}
                 className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
               >
-                Voltar
+                Cancelar
               </button>
               <button
                 type="button"
-                disabled={!hasAnyActionable}
-                onClick={handleConfirm}
-                className="flex-[1.8] min-h-[48px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all disabled:opacity-50"
+                onClick={() => {
+                  onViewExistingReceipt?.(duplicateEntry);
+                  onClose();
+                }}
+                className="flex-[1.6] min-h-[48px] px-4 rounded-xl bg-slate-900 text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-slate-800 active:scale-[0.98] transition-all"
               >
-                <Check className="w-4 h-4" />
-                <span>Confirmar Nota</span>
+                <Eye className="w-4 h-4" />
+                <span>Visualizar lançamento existente</span>
               </button>
             </div>
-          </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-xs text-slate-600 px-0.5">
+                <span className="truncate">
+                  {fuelLinesCount > 0 && (
+                    <>
+                      <strong>{fuelLinesCount}</strong> abastecimento
+                      {fuelLinesCount > 1 ? 's' : ''}
+                      {selectedVehicle ? ` (${selectedVehicle.name})` : ''}
+                      {(restockOrAddCount > 0 || casualCount > 0) && ' · '}
+                    </>
+                  )}
+                  {(restockOrAddCount > 0 || fuelLinesCount === 0) && (
+                    <>
+                      <strong>{restockOrAddCount}</strong> p/ estoque
+                    </>
+                  )}
+                  {casualCount > 0 && (
+                    <>
+                      {' · '}
+                      <strong>{casualCount}</strong> avulso
+                      {casualCount > 1 ? 's' : ''}
+                    </>
+                  )}
+                </span>
+                <span className="font-mono font-bold text-sm text-slate-900 tabular-nums shrink-0">
+                  Total: {formatCurrencyBR(receiptTotal)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setStep('capture')}
+                  className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasAnyActionable}
+                  onClick={handleConfirm}
+                  className="flex-[1.8] min-h-[48px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all disabled:opacity-50"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>Confirmar Nota</span>
+                </button>
+              </div>
+            </div>
+          )
         ) : undefined
       }
     >
@@ -910,7 +995,54 @@ export function NfceScannerModal({
               </button>
             </form>
 
-            {(draft.sourceNote || draft.technicalError) && (
+            {duplicateEntry && (
+              <div
+                role="alert"
+                className="p-4 rounded-2xl bg-red-50 border-2 border-[#EF4444] space-y-2.5"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <h3 className="text-sm font-bold text-[#991B1B]">
+                      Esta nota fiscal já foi lançada anteriormente nesta casa
+                    </h3>
+                    <p className="text-xs text-red-900/90 leading-relaxed">
+                      Para evitar gastos duplicados no controle da casa, a confirmação desta nota está bloqueada. Se quiser reimportar, exclua o lançamento original pela lixeira na aba <strong>Finanças</strong>.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl bg-white/90 border border-red-200 text-xs text-slate-700 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 truncate">
+                      {duplicateEntry.marketName}
+                    </span>
+                    {duplicateEntry.totalAmount > 0 && (
+                      <span className="font-mono font-bold tabular-nums text-slate-900 shrink-0">
+                        {formatCurrencyBR(duplicateEntry.totalAmount)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+                    <span className="font-mono tabular-nums">
+                      {formatShortDateBR(duplicateEntry.date)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>por {duplicateEntry.importedBy || 'Casa'}</span>
+                    {duplicateEntry.accessKey && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">
+                          Chave: ...{duplicateEntry.accessKey.slice(-12)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!duplicateEntry && (draft.sourceNote || draft.technicalError) && (
               <div
                 className={`rounded-xl px-3 py-2.5 border space-y-2 ${
                   draft.items.length === 0
@@ -959,7 +1091,9 @@ export function NfceScannerModal({
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {!duplicateEntry && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label
                   htmlFor="nfce-market-name"
@@ -1322,6 +1456,8 @@ export function NfceScannerModal({
                   </div>
                 )}
               </section>
+            )}
+              </>
             )}
           </div>
         )

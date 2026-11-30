@@ -148,6 +148,20 @@ export interface HouseholdSyncState {
   lastUpdatedAt: string | null;
 }
 
+export interface ImportedReceiptEntry {
+  key: string; // 44-digit accessKey (preferred) or normalized URL
+  accessKey?: string | null;
+  normalizedUrl?: string | null;
+  marketName: string;
+  date: string; // YYYY-MM-DD
+  totalAmount: number;
+  importedAt: string; // ISO timestamp
+  importedBy?: string;
+  priceRecordIds?: string[];
+  casualExpenseIds?: string[];
+  fuelRecordIds?: string[];
+}
+
 export interface BackupPayload {
   version: number;
   exportedAt: string;
@@ -160,6 +174,7 @@ export interface BackupPayload {
   fuelReferencePrices?: FuelReferencePrices;
   vehicles?: Vehicle[];
   categories?: string[];
+  importedReceiptKeys?: ImportedReceiptEntry[];
 }
 
 export type NfceTriageAction = 'restock' | 'casual' | 'add_routine' | 'ignore';
@@ -181,6 +196,7 @@ export interface NfceReceiptDraft {
   marketName: string;
   date: string;
   accessKey?: string | null;
+  sourceUrl?: string | null;
   totalAmount?: number | null;
   sourceNote?: string;
   technicalError?: string | null;

@@ -23,6 +23,7 @@ import {
   Category,
   ExtraShoppingItem,
   FuelRecord,
+  ImportedReceiptEntry,
   PantryItem,
   PriceRecord,
   UNITS,
@@ -61,7 +62,9 @@ interface MetricsViewProps {
   extraItems: ExtraShoppingItem[];
   fuelRecords: FuelRecord[];
   availableCategories?: string[];
-  lastUpdatedBy?: string | null;
+  importedReceiptKeys?: ImportedReceiptEntry[];
+  focusedReceiptEntry?: ImportedReceiptEntry | null;
+  onClearFocusedReceipt?: () => void;
   onSelectItem: (item: PantryItem) => void;
   onAddCasualExpense: (payload: Omit<CasualExpense, 'id' | 'addedBy'>) => void;
   onUpdateCasualExpense: (
@@ -76,6 +79,13 @@ interface MetricsViewProps {
   onDeleteExtraItem: (id: string) => void;
   onDeletePriceRecord: (priceRecordId: string) => void;
   onDeleteFuelRecord: (recordId: string) => void;
+  onDeletePurchaseGroup?: (payload: {
+    establishment: string;
+    date: string;
+    priceRecordIds: string[];
+    casualExpenseIds: string[];
+    fuelRecordIds: string[];
+  }) => void;
   onConvertExtraToCasual: (
     extraId: string,
     payload: {
@@ -177,6 +187,8 @@ export function MetricsView({
   fuelRecords,
   availableCategories = [],
   lastUpdatedBy,
+  focusedReceiptEntry,
+  onClearFocusedReceipt,
   onSelectItem,
   onAddCasualExpense,
   onUpdateCasualExpense,
@@ -185,8 +197,9 @@ export function MetricsView({
   onDeleteExtraItem,
   onDeletePriceRecord,
   onDeleteFuelRecord,
+  onDeletePurchaseGroup,
   onConvertExtraToCasual,
-}: MetricsViewProps) {
+}: MetricsViewProps & { lastUpdatedBy?: string | null }) {
   const todayISO = getTodayISO();
   const currentMonthKey = todayISO.slice(0, 7);
 
@@ -199,6 +212,28 @@ export function MetricsView({
   const [expandedGroupIds, setExpandedGroupIds] = useState<
     Record<string, boolean>
   >({});
+
+  useEffect(() => {
+    if (!focusedReceiptEntry) return;
+    const monthKey =
+      focusedReceiptEntry.date && focusedReceiptEntry.date.length >= 7
+        ? focusedReceiptEntry.date.slice(0, 7)
+        : 'all';
+    setSelectedMonth(monthKey);
+    setSelectedEstablishment('all');
+    setSelectedCategory('Todas');
+    setSearchQuery('');
+    setHistoryFilter('receipts');
+
+    const estNorm = normalizeText(focusedReceiptEntry.marketName || '');
+    const mercadoKey = `mercado::${focusedReceiptEntry.date}::${estNorm}`;
+    const fuelKey = `combustivel::${focusedReceiptEntry.date}::${estNorm}`;
+    setExpandedGroupIds((prev) => ({
+      ...prev,
+      [mercadoKey]: true,
+      [fuelKey]: true,
+    }));
+  }, [focusedReceiptEntry]);
 
   // Edit / Create modal state for Avulsos (casual_expenses & extra_items)
   const [editTarget, setEditTarget] = useState<EditModalTarget | null>(null);
@@ -216,8 +251,15 @@ export function MetricsView({
 
   // Quick delete confirmation sheet state
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: 'extra' | 'casual' | 'price' | 'fuel';
+    kind: 'extra' | 'casual' | 'price' | 'fuel' | 'purchase_group';
     id: string;
+    groupPayload?: {
+      establishment: string;
+      date: string;
+      priceRecordIds: string[];
+      casualExpenseIds: string[];
+      fuelRecordIds: string[];
+    };
     payload: ConfirmDeletePayload;
   } | null>(null);
 
@@ -231,6 +273,12 @@ export function MetricsView({
       onDeletePriceRecord(deleteTarget.id);
     } else if (deleteTarget.kind === 'fuel') {
       onDeleteFuelRecord(deleteTarget.id);
+    } else if (
+      deleteTarget.kind === 'purchase_group' &&
+      deleteTarget.groupPayload &&
+      onDeletePurchaseGroup
+    ) {
+      onDeletePurchaseGroup(deleteTarget.groupPayload);
     }
     setDeleteTarget(null);
   };
@@ -1491,6 +1539,28 @@ export function MetricsView({
               </h3>
             </div>
 
+            {focusedReceiptEntry && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2 text-xs">
+                <div className="text-emerald-900 min-w-0">
+                  <span className="font-bold">Nota localizada:</span>{' '}
+                  <span className="truncate">
+                    {focusedReceiptEntry.marketName} (
+                    {formatShortDateBR(focusedReceiptEntry.date)})
+                  </span>
+                </div>
+                {onClearFocusedReceipt && (
+                  <button
+                    type="button"
+                    onClick={onClearFocusedReceipt}
+                    className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Fechar</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             {purchaseGroups.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
                 Nenhuma compra confirmada ou abastecimento registrado neste período.
@@ -1500,61 +1570,113 @@ export function MetricsView({
                 {purchaseGroups.map((group, idx) => {
                   const isExpanded =
                     expandedGroupIds[group.id] ?? idx < 2;
+                  const isFocusedGroup =
+                    focusedReceiptEntry != null &&
+                    group.date === focusedReceiptEntry.date &&
+                    normalizeText(group.establishment) ===
+                      normalizeText(focusedReceiptEntry.marketName);
 
                   return (
-                    <div key={group.id} className="bg-white">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedGroupIds((prev) => ({
-                            ...prev,
-                            [group.id]: !isExpanded,
-                          }))
-                        }
-                        className="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 transition-colors min-h-[56px]"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                              group.kind === 'combustivel'
-                                ? 'bg-slate-100 text-slate-700'
-                                : 'bg-emerald-50 text-[#059669]'
-                            }`}
-                          >
-                            {group.kind === 'combustivel' ? (
-                              <Fuel className="w-4 h-4" />
+                    <div
+                      key={group.id}
+                      className={isFocusedGroup ? 'bg-emerald-50/40' : 'bg-white'}
+                    >
+                      <div className="flex items-center justify-between gap-1 px-3.5 py-2.5 hover:bg-slate-50/80 transition-colors min-h-[56px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedGroupIds((prev) => ({
+                              ...prev,
+                              [group.id]: !isExpanded,
+                            }))
+                          }
+                          className="flex-1 min-w-0 flex items-center justify-between gap-3 text-left py-0.5"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                                group.kind === 'combustivel'
+                                  ? 'bg-slate-100 text-slate-700'
+                                  : 'bg-emerald-50 text-[#059669]'
+                              }`}
+                            >
+                              {group.kind === 'combustivel' ? (
+                                <Fuel className="w-4 h-4" />
+                              ) : (
+                                <ReceiptText className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <span className="block text-sm font-bold text-slate-900 truncate">
+                                {group.establishment}
+                              </span>
+                              <span className="block text-xs text-slate-500 truncate">
+                                <span className="font-mono tabular-nums">
+                                  {formatFullDateBR(group.date)}
+                                </span>
+                                {' · '}
+                                {group.lines.length}{' '}
+                                {group.lines.length === 1 ? 'item' : 'itens'}
+                                {' · '}
+                                Lançado por {group.addedBy}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                              {formatCurrencyBR(group.totalAmount)}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="w-4 h-4 text-slate-400" />
                             ) : (
-                              <ReceiptText className="w-4 h-4" />
+                              <ChevronDown className="w-4 h-4 text-slate-400" />
                             )}
                           </div>
-                          <div className="min-w-0">
-                            <span className="block text-sm font-bold text-slate-900 truncate">
-                              {group.establishment}
-                            </span>
-                            <span className="block text-xs text-slate-500 truncate">
-                              <span className="font-mono tabular-nums">
-                                {formatFullDateBR(group.date)}
-                              </span>
-                              {' · '}
-                              {group.lines.length}{' '}
-                              {group.lines.length === 1 ? 'item' : 'itens'}
-                              {' · '}
-                              Lançado por {group.addedBy}
-                            </span>
-                          </div>
-                        </div>
+                        </button>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
-                            {formatCurrencyBR(group.totalAmount)}
-                          </span>
-                          {isExpanded ? (
-                            <ChevronUp className="w-4 h-4 text-slate-400" />
-                          ) : (
-                            <ChevronDown className="w-4 h-4 text-slate-400" />
-                          )}
-                        </div>
-                      </button>
+                        {onDeletePurchaseGroup && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const priceRecordIds = group.lines
+                                .filter((l) => l.source === 'pantry_price')
+                                .map((l) => l.rawId);
+                              const casualExpenseIds = group.lines
+                                .filter((l) => l.source === 'casual')
+                                .map((l) => l.rawId);
+                              const fuelRecordIds = group.lines
+                                .filter((l) => l.source === 'fuel')
+                                .map((l) => l.rawId);
+
+                              setDeleteTarget({
+                                kind: 'purchase_group',
+                                id: group.id,
+                                groupPayload: {
+                                  establishment: group.establishment,
+                                  date: group.date,
+                                  priceRecordIds,
+                                  casualExpenseIds,
+                                  fuelRecordIds,
+                                },
+                                payload: {
+                                  itemName: `Compra em ${group.establishment}`,
+                                  details: `${formatFullDateBR(group.date)} · ${
+                                    group.lines.length
+                                  } ${
+                                    group.lines.length === 1 ? 'item' : 'itens'
+                                  } · ${formatCurrencyBR(group.totalAmount)}`,
+                                },
+                              });
+                            }}
+                            aria-label={`Excluir compra completa em ${group.establishment}`}
+                            title="Excluir compra completa"
+                            className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
 
                       {isExpanded && (
                         <ul className="px-3.5 pb-3 pt-1 divide-y divide-slate-100 bg-slate-50/50 border-t border-slate-100">

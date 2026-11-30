@@ -23,6 +23,7 @@ import {
   FuelType,
   HouseholdSyncState,
   IgnoredItem,
+  ImportedReceiptEntry,
   NfceReceiptDraft,
   PantryItem,
   PriceRecord,
@@ -37,10 +38,12 @@ import {
 import { getTodayISO } from './utils/dates';
 import { calculateForecast } from './utils/forecast';
 import {
+  findDuplicateReceipt,
   inferFuelTypeFromName,
   isFuelProductLine,
   isFuelReceiptDraft,
   normalizeProductName,
+  resolveReceiptIdentity,
 } from './utils/nfce';
 import {
   createDefaultVehicles,
@@ -93,6 +96,7 @@ interface StoredState {
   fuelReferencePrices: FuelReferencePrices;
   vehicles: Vehicle[];
   categories: string[];
+  importedReceiptKeys: ImportedReceiptEntry[];
   checkedPantryIds: string[];
   pantryQuantities: Record<string, number>;
   sync: HouseholdSyncState;
@@ -184,6 +188,9 @@ function loadInitialState(): StoredState {
             parsedCasual.map((c) => c.category),
             parsedIgnored.map((ig) => ig.category)
           ),
+          importedReceiptKeys: Array.isArray(parsed.importedReceiptKeys)
+            ? parsed.importedReceiptKeys
+            : [],
           checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
             ? parsed.checkedPantryIds
             : [],
@@ -214,6 +221,7 @@ function loadInitialState(): StoredState {
     fuelReferencePrices: createSeedFuelReferencePrices(),
     vehicles: createDefaultVehicles(),
     categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
+    importedReceiptKeys: [],
     checkedPantryIds: [],
     pantryQuantities: {},
     sync: defaultSync,
@@ -224,6 +232,68 @@ function generateId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random()
     .toString(36)
     .slice(2, 7)}`;
+}
+
+function pruneImportedReceiptKeysByDeletedRecord(
+  entries: ImportedReceiptEntry[],
+  deleted: {
+    kind: 'price' | 'casual' | 'fuel';
+    id: string;
+    marketName?: string;
+    date?: string;
+  }
+): ImportedReceiptEntry[] {
+  const targetMarket = (deleted.marketName || '').trim().toLowerCase();
+  const targetDate = deleted.date || '';
+
+  return entries
+    .map((entry) => {
+      const priceIds = entry.priceRecordIds ?? [];
+      const casualIds = entry.casualExpenseIds ?? [];
+      const fuelIds = entry.fuelRecordIds ?? [];
+      const hadTrackedIds =
+        priceIds.length + casualIds.length + fuelIds.length > 0;
+
+      if (!hadTrackedIds) {
+        if (
+          targetMarket &&
+          targetDate &&
+          entry.date === targetDate &&
+          entry.marketName.trim().toLowerCase() === targetMarket
+        ) {
+          return null;
+        }
+        return entry;
+      }
+
+      const nextPriceIds =
+        deleted.kind === 'price'
+          ? priceIds.filter((id) => id !== deleted.id)
+          : priceIds;
+      const nextCasualIds =
+        deleted.kind === 'casual'
+          ? casualIds.filter((id) => id !== deleted.id)
+          : casualIds;
+      const nextFuelIds =
+        deleted.kind === 'fuel'
+          ? fuelIds.filter((id) => id !== deleted.id)
+          : fuelIds;
+
+      if (
+        nextPriceIds.length + nextCasualIds.length + nextFuelIds.length ===
+        0
+      ) {
+        return null;
+      }
+
+      return {
+        ...entry,
+        priceRecordIds: nextPriceIds,
+        casualExpenseIds: nextCasualIds,
+        fuelRecordIds: nextFuelIds,
+      };
+    })
+    .filter((entry): entry is ImportedReceiptEntry => entry !== null);
 }
 
 export default function App() {
@@ -240,6 +310,8 @@ export default function App() {
   const [backupOpen, setBackupOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [focusedReceiptEntry, setFocusedReceiptEntry] =
+    useState<ImportedReceiptEntry | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
@@ -356,6 +428,7 @@ export default function App() {
                 fuelReferencePrices: snapshotToPush.fuelReferencePrices,
                 vehicles: snapshotToPush.vehicles,
                 categories: snapshotToPush.categories,
+                importedReceiptKeys: snapshotToPush.importedReceiptKeys,
               });
               if (!result.ok) {
                 const msg =
@@ -424,6 +497,10 @@ export default function App() {
             snapshot.casualExpenses.map((c) => c.category),
             snapshot.ignoredItems.map((ig) => ig.category)
           ),
+          importedReceiptKeys:
+            snapshot.importedReceiptKeys !== null
+              ? snapshot.importedReceiptKeys
+              : prev.importedReceiptKeys,
           sync: {
             ...prev.sync,
             householdId: snapshot.householdId,
@@ -559,6 +636,7 @@ export default function App() {
             ? current.vehicles
             : createDefaultVehicles(),
         localCategories: availableCategories,
+        localImportedReceiptKeys: current.importedReceiptKeys,
       });
 
       if (!snapshot) {
@@ -604,6 +682,10 @@ export default function App() {
           snapshot.casualExpenses.map((c) => c.category),
           snapshot.ignoredItems.map((ig) => ig.category)
         ),
+        importedReceiptKeys:
+          snapshot.importedReceiptKeys !== null
+            ? snapshot.importedReceiptKeys
+            : prev.importedReceiptKeys,
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
@@ -1102,6 +1184,15 @@ export default function App() {
     commitState((prev) => ({
       ...prev,
       casualExpenses: prev.casualExpenses.filter((ce) => ce.id !== id),
+      importedReceiptKeys: pruneImportedReceiptKeysByDeletedRecord(
+        prev.importedReceiptKeys,
+        {
+          kind: 'casual',
+          id,
+          marketName: target?.marketName,
+          date: target?.date,
+        }
+      ),
     }));
     showToast(
       target ? `"${target.name}" excluído.` : 'Gasto avulso excluído.',
@@ -1251,10 +1342,31 @@ export default function App() {
     );
   };
 
+  const handleViewExistingReceipt = useCallback(
+    (entry: ImportedReceiptEntry) => {
+      setFocusedReceiptEntry(entry);
+      setScannerOpen(false);
+      setActiveTab('metricas');
+    },
+    []
+  );
+
   // NFC-e Receipt Confirmation with 3-way Triage (restock, add_routine, casual, ignore) + Fuel routing
   const handleConfirmNfceReceipt = (draft: NfceReceiptDraft) => {
     const validLines = draft.items.filter((line) => line.rawName.trim());
     if (validLines.length === 0) return;
+
+    const existingDuplicate = findDuplicateReceipt(
+      {
+        accessKey: draft.accessKey,
+        sourceUrl: draft.sourceUrl,
+      },
+      latestStateRef.current.importedReceiptKeys
+    );
+    if (existingDuplicate) {
+      showToast('Esta nota fiscal já foi lançada anteriormente nesta casa.');
+      return;
+    }
 
     const marketName = draft.marketName.trim() || 'Supermercado';
     const purchaseDate = draft.date || todayISO;
@@ -1478,6 +1590,42 @@ export default function App() {
           !stockedNamesLower.some((ln) => ln.includes(ex.name.toLowerCase()))
       );
 
+      const identity = resolveReceiptIdentity({
+        accessKey: draft.accessKey,
+        sourceUrl: draft.sourceUrl,
+      });
+
+      const computedTotal =
+        Math.round(
+          validLines.reduce((acc, line) => {
+            if (line.triageAction === 'ignore') return acc;
+            const qty = Math.max(0.01, Number(line.quantity) || 1);
+            const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+            return acc + qty * unitPrice;
+          }, 0) * 100
+        ) / 100;
+
+      const nextImportedReceiptKeys = identity.canonicalKey
+        ? [
+            {
+              key: identity.canonicalKey,
+              accessKey: identity.accessKey,
+              normalizedUrl: identity.normalizedUrl,
+              marketName,
+              date: purchaseDate,
+              totalAmount: computedTotal,
+              importedAt: new Date().toISOString(),
+              importedBy: prev.sync.memberName || 'Você',
+              priceRecordIds: newPriceRecords.map((p) => p.id),
+              casualExpenseIds: newCasualExpenses.map((c) => c.id),
+              fuelRecordIds: newFuelRecords.map((f) => f.id),
+            },
+            ...prev.importedReceiptKeys.filter(
+              (entry) => entry.key !== identity.canonicalKey
+            ),
+          ]
+        : prev.importedReceiptKeys;
+
       return {
         ...prev,
         categories: mergeAvailableCategories(
@@ -1493,6 +1641,7 @@ export default function App() {
         fuelRecords: [...newFuelRecords, ...prev.fuelRecords],
         fuelReferencePrices: nextFuelRefs,
         ignoredItems: nextIgnored,
+        importedReceiptKeys: nextImportedReceiptKeys,
         checkedPantryIds: prev.checkedPantryIds.filter(
           (id) => !restockedIds.has(id)
         ),
@@ -1522,8 +1671,23 @@ export default function App() {
 
   // Fuel handlers
   const handleAddFuelRecord = (
-    payload: Omit<FuelRecord, 'id' | 'createdAt'>
+    payload: Omit<FuelRecord, 'id' | 'createdAt'>,
+    receiptIdentity?: {
+      accessKey?: string | null;
+      sourceUrl?: string | null;
+    } | null
   ) => {
+    if (receiptIdentity) {
+      const dup = findDuplicateReceipt(
+        receiptIdentity,
+        latestStateRef.current.importedReceiptKeys
+      );
+      if (dup) {
+        showToast('Esta nota fiscal já foi lançada anteriormente nesta casa.');
+        return;
+      }
+    }
+
     const newRecord: FuelRecord = {
       ...payload,
       id: generateId('fuel'),
@@ -1539,6 +1703,31 @@ export default function App() {
           ? payload.pricePerLiter
           : currentRef;
 
+      const resolved = receiptIdentity
+        ? resolveReceiptIdentity(receiptIdentity)
+        : { canonicalKey: null, accessKey: null, normalizedUrl: null };
+
+      const nextImportedReceiptKeys = resolved.canonicalKey
+        ? [
+            {
+              key: resolved.canonicalKey,
+              accessKey: resolved.accessKey,
+              normalizedUrl: resolved.normalizedUrl,
+              marketName: payload.stationName,
+              date: payload.date,
+              totalAmount: payload.totalAmount,
+              importedAt: new Date().toISOString(),
+              importedBy: prev.sync.memberName || 'Você',
+              priceRecordIds: [],
+              casualExpenseIds: [],
+              fuelRecordIds: [newRecord.id],
+            },
+            ...prev.importedReceiptKeys.filter(
+              (entry) => entry.key !== resolved.canonicalKey
+            ),
+          ]
+        : prev.importedReceiptKeys;
+
       return {
         ...prev,
         fuelRecords: [newRecord, ...prev.fuelRecords],
@@ -1546,6 +1735,7 @@ export default function App() {
           ...prev.fuelReferencePrices,
           [payload.fuelType]: nextRef,
         },
+        importedReceiptKeys: nextImportedReceiptKeys,
       };
     });
 
@@ -1585,6 +1775,15 @@ export default function App() {
         ...prev,
         fuelRecords: nextFuelRecords,
         fuelReferencePrices: nextRefs,
+        importedReceiptKeys: pruneImportedReceiptKeysByDeletedRecord(
+          prev.importedReceiptKeys,
+          {
+            kind: 'fuel',
+            id: recordId,
+            marketName: target?.stationName,
+            date: target?.date,
+          }
+        ),
       };
     });
 
@@ -1633,6 +1832,15 @@ export default function App() {
               }
             : item
         ),
+        importedReceiptKeys: pruneImportedReceiptKeysByDeletedRecord(
+          prev.importedReceiptKeys,
+          {
+            kind: 'price',
+            id: priceRecordId,
+            marketName: target.marketName,
+            date: target.date,
+          }
+        ),
       };
     });
 
@@ -1657,6 +1865,130 @@ export default function App() {
       itemName
         ? `Lançamento de "${itemName}" (${target.marketName}) excluído.`
         : 'Lançamento de compra excluído.',
+      previousSnapshot
+    );
+  };
+
+  const handleDeletePurchaseGroup = (payload: {
+    establishment: string;
+    date: string;
+    priceRecordIds: string[];
+    casualExpenseIds: string[];
+    fuelRecordIds: string[];
+  }) => {
+    const previousSnapshot = state;
+    const priceSet = new Set(payload.priceRecordIds);
+    const casualSet = new Set(payload.casualExpenseIds);
+    const fuelSet = new Set(payload.fuelRecordIds);
+    const targetMarketNorm = payload.establishment.trim().toLowerCase();
+
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+
+    commitState((prev) => {
+      const affectedItemIds = new Set(
+        prev.priceRecords
+          .filter((p) => priceSet.has(p.id))
+          .map((p) => p.itemId)
+      );
+      const nextPriceRecords = prev.priceRecords.filter(
+        (p) => !priceSet.has(p.id)
+      );
+      const nextCasualExpenses = prev.casualExpenses.filter(
+        (c) => !casualSet.has(c.id)
+      );
+      const nextFuelRecords = prev.fuelRecords.filter(
+        (f) => !fuelSet.has(f.id)
+      );
+
+      const nextItems = prev.items.map((item) => {
+        if (!affectedItemIds.has(item.id)) return item;
+        const remainingForItem = nextPriceRecords
+          .filter((p) => p.itemId === item.id && p.unitPrice > 0)
+          .sort((a, b) => a.date.localeCompare(b.date));
+        return {
+          ...item,
+          lastPaidPrice:
+            remainingForItem.length > 0
+              ? remainingForItem[remainingForItem.length - 1].unitPrice
+              : null,
+          referencePrice:
+            remainingForItem.length > 0
+              ? Math.min(...remainingForItem.map((r) => r.unitPrice))
+              : null,
+        };
+      });
+
+      const nextFuelRefs = { ...prev.fuelReferencePrices };
+      const affectedFuelTypes = new Set(
+        prev.fuelRecords
+          .filter((f) => fuelSet.has(f.id))
+          .map((f) => f.fuelType)
+      );
+      for (const fType of affectedFuelTypes) {
+        const prices = nextFuelRecords
+          .filter((r) => r.fuelType === fType && r.pricePerLiter > 0)
+          .map((r) => r.pricePerLiter);
+        if (prices.length > 0) {
+          nextFuelRefs[fType] = Math.min(...prices);
+        } else {
+          delete nextFuelRefs[fType];
+        }
+      }
+
+      const nextImportedReceiptKeys = prev.importedReceiptKeys.filter((entry) => {
+        const hasPriceMatch = (entry.priceRecordIds ?? []).some((id) =>
+          priceSet.has(id)
+        );
+        const hasCasualMatch = (entry.casualExpenseIds ?? []).some((id) =>
+          casualSet.has(id)
+        );
+        const hasFuelMatch = (entry.fuelRecordIds ?? []).some((id) =>
+          fuelSet.has(id)
+        );
+        const hasMetadataMatch =
+          entry.date === payload.date &&
+          entry.marketName.trim().toLowerCase() === targetMarketNorm;
+
+        return !(
+          hasPriceMatch ||
+          hasCasualMatch ||
+          hasFuelMatch ||
+          hasMetadataMatch
+        );
+      });
+
+      return {
+        ...prev,
+        items: nextItems,
+        priceRecords: nextPriceRecords,
+        casualExpenses: nextCasualExpenses,
+        fuelRecords: nextFuelRecords,
+        fuelReferencePrices: nextFuelRefs,
+        importedReceiptKeys: nextImportedReceiptKeys,
+      };
+    });
+
+    if (supabaseEnabled && householdId && payload.priceRecordIds.length > 0) {
+      syncChainRef.current = syncChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          for (const prId of payload.priceRecordIds) {
+            await deleteRemotePriceRecord(householdId, prId, memberName);
+          }
+        });
+    }
+
+    if (
+      focusedReceiptEntry &&
+      focusedReceiptEntry.date === payload.date &&
+      focusedReceiptEntry.marketName.trim().toLowerCase() === targetMarketNorm
+    ) {
+      setFocusedReceiptEntry(null);
+    }
+
+    showToast(
+      `Compra em "${payload.establishment}" excluída e chave da nota liberada.`,
       previousSnapshot
     );
   };
@@ -1785,6 +2117,7 @@ export default function App() {
     fuelReferencePrices: state.fuelReferencePrices,
     vehicles: state.vehicles,
     categories: availableCategories,
+    importedReceiptKeys: state.importedReceiptKeys,
   });
 
   const handleImportBackup = (payload: BackupPayload) => {
@@ -1828,6 +2161,9 @@ export default function App() {
         nextCasual.map((c) => c.category),
         nextIgnored.map((ig) => ig.category)
       ),
+      importedReceiptKeys: Array.isArray(payload.importedReceiptKeys)
+        ? payload.importedReceiptKeys
+        : prev.importedReceiptKeys,
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -1848,6 +2184,7 @@ export default function App() {
       fuelReferencePrices: createSeedFuelReferencePrices(),
       vehicles: createDefaultVehicles(),
       categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
+      importedReceiptKeys: [],
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -2073,11 +2410,13 @@ export default function App() {
             fuelRecords={state.fuelRecords}
             fuelReferencePrices={state.fuelReferencePrices}
             vehicles={state.vehicles}
+            importedReceiptKeys={state.importedReceiptKeys}
             onAddFuelRecord={handleAddFuelRecord}
             onUpdateFuelRecordOdometer={handleUpdateFuelRecordOdometer}
             onDeleteFuelRecord={handleDeleteFuelRecord}
             onUpdateFuelReferencePrice={handleUpdateFuelReferencePrice}
             onSaveVehicles={handleSaveVehicles}
+            onViewExistingReceipt={handleViewExistingReceipt}
           />
         )}
 
@@ -2089,6 +2428,9 @@ export default function App() {
             extraItems={state.extraItems}
             fuelRecords={state.fuelRecords}
             availableCategories={availableCategories}
+            importedReceiptKeys={state.importedReceiptKeys}
+            focusedReceiptEntry={focusedReceiptEntry}
+            onClearFocusedReceipt={() => setFocusedReceiptEntry(null)}
             lastUpdatedBy={state.sync.lastUpdatedBy || state.sync.memberName}
             onSelectItem={(item) => setDetailTarget(item)}
             onAddCasualExpense={handleAddCasualExpense}
@@ -2098,6 +2440,7 @@ export default function App() {
             onDeleteExtraItem={handleRemoveExtraItem}
             onDeletePriceRecord={handleDeletePriceRecord}
             onDeleteFuelRecord={handleDeleteFuelRecord}
+            onDeletePurchaseGroup={handleDeletePurchaseGroup}
             onConvertExtraToCasual={handleConvertExtraToCasual}
           />
         )}
@@ -2273,6 +2616,8 @@ export default function App() {
         priceRecords={state.priceRecords}
         availableCategories={availableCategories}
         vehicles={state.vehicles}
+        importedReceiptKeys={state.importedReceiptKeys}
+        onViewExistingReceipt={handleViewExistingReceipt}
         onConfirmReceipt={handleConfirmNfceReceipt}
       />
     </div>
