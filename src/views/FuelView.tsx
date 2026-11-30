@@ -284,9 +284,13 @@ export function FuelView({
         setStationName(draft.marketName);
       }
       if (draft.date) setFormDate(draft.date);
-      setScanStatusMsg(
+      const baseMsg =
         draft.sourceNote ||
-          'A SEFAZ exigiu CAPTCHA ou bloqueou a leitura direta. Tire uma foto do cupom do posto logo abaixo.'
+        'Não foi possível ler os itens automaticamente do portal estadual.';
+      setScanStatusMsg(
+        draft.technicalError
+          ? `${baseMsg} (${draft.technicalError})`
+          : baseMsg
       );
     }
   };

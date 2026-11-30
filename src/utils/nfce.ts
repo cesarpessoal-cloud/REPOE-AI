@@ -149,13 +149,15 @@ function classifyReceiptLine(
   unitPrice: number,
   pantryItems: PantryItem[],
   ignoredItems: IgnoredItem[],
-  id: string
+  id: string,
+  code?: string | null
 ): NfceDraftItem {
   const matchedPantry = matchReceiptItemToPantry(rawName, pantryItems);
   if (matchedPantry) {
     return {
       id,
       rawName,
+      code: code ?? null,
       matchedItemId: matchedPantry.id,
       autoIgnored: false,
       triageAction: 'restock',
@@ -171,6 +173,7 @@ function classifyReceiptLine(
     return {
       id,
       rawName,
+      code: code ?? null,
       matchedItemId: null,
       autoIgnored: true,
       triageAction: 'ignore',
@@ -184,6 +187,7 @@ function classifyReceiptLine(
   return {
     id,
     rawName,
+    code: code ?? null,
     matchedItemId: null,
     autoIgnored: false,
     triageAction: 'casual',
@@ -202,6 +206,8 @@ interface RawParsedNfceResponse {
   totalAmount?: number | null;
   isFuelReceipt?: boolean;
   message?: string;
+  technicalError?: string;
+  httpStatus?: number;
   partial?: {
     marketName?: string | null;
     date?: string | null;
@@ -210,6 +216,8 @@ interface RawParsedNfceResponse {
   };
   items?: Array<{
     name: string;
+    code?: string | null;
+    ean?: string | null;
     quantity: number;
     unit: Unit;
     unitPrice: number;
@@ -231,7 +239,21 @@ export async function parseNfceUrlWithFallback(
       body: JSON.stringify({ url: urlOrKey }),
     });
 
-    const data = (await resp.json()) as RawParsedNfceResponse;
+    const rawText = await resp.text();
+    let data: RawParsedNfceResponse;
+    try {
+      data = JSON.parse(rawText) as RawParsedNfceResponse;
+    } catch {
+      return {
+        marketName: 'Estabelecimento',
+        date: todayISO,
+        accessKey: null,
+        totalAmount: null,
+        sourceNote: 'O servidor retornou uma resposta inesperada ao consultar a nota.',
+        technicalError: `HTTP ${resp.status} ${resp.statusText || ''}: ${rawText.slice(0, 220)}`.trim(),
+        items: [],
+      };
+    }
 
     if (data.success && Array.isArray(data.items) && data.items.length > 0) {
       const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
@@ -243,7 +265,8 @@ export async function parseNfceUrlWithFallback(
           it.unitPrice || 0,
           pantryItems,
           ignoredItems,
-          `nfce-line-${idx}-${Date.now()}`
+          `nfce-line-${idx}-${Date.now()}`,
+          it.ean || it.code || null
         )
       );
 
@@ -253,10 +276,17 @@ export async function parseNfceUrlWithFallback(
         accessKey: data.accessKey || null,
         totalAmount: data.totalAmount ?? null,
         sourceNote:
-          'Itens extraídos e classificados automaticamente via servidor. Confira antes de confirmar.',
+          'Itens extraídos diretamente do portal da SEFAZ. Confira antes de confirmar.',
+        technicalError: null,
         items: mappedItems,
       };
     }
+
+    const technicalDetail =
+      data.technicalError ||
+      (!resp.ok
+        ? `HTTP ${resp.status} ${resp.statusText || ''}: ${data.message || 'Erro no servidor'}`.trim()
+        : data.message || null);
 
     return {
       marketName: data.partial?.marketName || 'Estabelecimento',
@@ -265,17 +295,20 @@ export async function parseNfceUrlWithFallback(
       totalAmount: data.partial?.totalAmount ?? null,
       sourceNote:
         data.message ||
-        'Não foi possível ler os itens automaticamente do portal estadual. Use "Foto do Cupom (IA)" ou adicione manualmente.',
+        'Não foi possível ler os itens automaticamente do portal estadual.',
+      technicalError: technicalDetail,
       items: [],
     };
-  } catch {
+  } catch (err) {
+    const technicalMsg =
+      err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     return {
       marketName: 'Estabelecimento',
       date: todayISO,
       accessKey: null,
       totalAmount: null,
-      sourceNote:
-        'Não foi possível consultar a nota agora. Você pode enviar uma foto do cupom ou conferir os itens manualmente.',
+      sourceNote: 'Falha de conexão ao consultar /api/consultar-nota.',
+      technicalError: technicalMsg,
       items: [],
     };
   }

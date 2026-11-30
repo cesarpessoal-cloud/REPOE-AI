@@ -148,6 +148,7 @@ export type NfceTriageAction = 'restock' | 'casual' | 'add_routine' | 'ignore';
 export interface NfceDraftItem {
   id: string;
   rawName: string;
+  code?: string | null;
   matchedItemId: string | null;
   autoIgnored: boolean;
   triageAction: NfceTriageAction;
@@ -163,5 +164,6 @@ export interface NfceReceiptDraft {
   accessKey?: string | null;
   totalAmount?: number | null;
   sourceNote?: string;
+  technicalError?: string | null;
   items: NfceDraftItem[];
 }
