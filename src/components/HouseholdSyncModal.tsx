@@ -24,6 +24,8 @@ interface HouseholdSyncModalProps {
   onClose: () => void;
   syncState: HouseholdSyncState;
   isSyncing: boolean;
+  syncError?: string | null;
+  syncWarning?: string | null;
   onConnectHousehold: (inviteCode: string, memberName: string) => Promise<void>;
   onDisconnectHousehold: () => void;
   onForceRefresh: () => Promise<void>;
@@ -34,6 +36,8 @@ export function HouseholdSyncModal({
   onClose,
   syncState,
   isSyncing,
+  syncError,
+  syncWarning,
   onConnectHousehold,
   onDisconnectHousehold,
   onForceRefresh,
@@ -165,6 +169,18 @@ export function HouseholdSyncModal({
               <span className="font-mono">VITE_SUPABASE_ANON_KEY</span> não
               estão definidas neste ambiente. O app segue operando normalmente em{' '}
               <strong>Modo local</strong> com código de casa simulado.
+            </p>
+          )}
+
+          {syncError && (
+            <p className="text-xs font-medium text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+              {syncError}
+            </p>
+          )}
+
+          {syncWarning && !syncError && (
+            <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              {syncWarning}
             </p>
           )}
         </div>

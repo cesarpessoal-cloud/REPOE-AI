@@ -1,4 +1,9 @@
-import { PantryItem, PriceRecord } from '../types';
+import {
+  FuelRecord,
+  FuelReferencePrices,
+  PantryItem,
+  PriceRecord,
+} from '../types';
 import { addDaysISO, getTodayISO } from '../utils/dates';
 
 export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] {
@@ -262,4 +267,52 @@ export function createSeedPriceRecords(
       date: d(-10),
     },
   ];
+}
+
+export function createSeedFuelRecords(
+  todayISO: string = getTodayISO()
+): FuelRecord[] {
+  const d = (offsetDays: number) => addDaysISO(todayISO, offsetDays);
+
+  return [
+    {
+      id: 'fuel-seed-1',
+      date: d(-24),
+      stationName: 'Posto Shell Avenida',
+      fuelType: 'Gasolina Comum',
+      pricePerLiter: 5.79,
+      liters: 40,
+      totalAmount: 231.6,
+      odometerKm: 42150,
+    },
+    {
+      id: 'fuel-seed-2',
+      date: d(-12),
+      stationName: 'Auto Posto Brasil',
+      fuelType: 'Etanol',
+      pricePerLiter: 3.74,
+      liters: 38.5,
+      totalAmount: 143.99,
+      odometerKm: 42610,
+    },
+    {
+      id: 'fuel-seed-3',
+      date: d(-3),
+      stationName: 'Posto Ipiranga Centro',
+      fuelType: 'Gasolina Comum',
+      pricePerLiter: 5.99,
+      liters: 35,
+      totalAmount: 209.65,
+      odometerKm: 42956,
+    },
+  ];
+}
+
+export function createSeedFuelReferencePrices(): FuelReferencePrices {
+  return {
+    'Gasolina Comum': 5.79,
+    'Gasolina Aditivada': 5.99,
+    Etanol: 3.74,
+    Diesel: 5.95,
+  };
 }

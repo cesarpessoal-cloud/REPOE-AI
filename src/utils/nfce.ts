@@ -199,11 +199,14 @@ interface RawParsedNfceResponse {
   marketName?: string;
   date?: string;
   accessKey?: string | null;
+  totalAmount?: number | null;
+  isFuelReceipt?: boolean;
   message?: string;
   partial?: {
     marketName?: string | null;
     date?: string | null;
     accessKey?: string | null;
+    totalAmount?: number | null;
   };
   items?: Array<{
     name: string;
@@ -215,17 +218,17 @@ interface RawParsedNfceResponse {
 }
 
 export async function parseNfceUrlWithFallback(
-  url: string,
+  urlOrKey: string,
   pantryItems: PantryItem[],
   ignoredItems: IgnoredItem[]
 ): Promise<NfceReceiptDraft> {
   const todayISO = getTodayISO();
 
   try {
-    const resp = await fetch('/api/nfce/parse', {
+    const resp = await fetch('/api/consultar-nota', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url: urlOrKey }),
     });
 
     const data = (await resp.json()) as RawParsedNfceResponse;
@@ -245,33 +248,180 @@ export async function parseNfceUrlWithFallback(
       );
 
       return {
-        marketName: data.marketName || 'Supermercado (NFC-e)',
+        marketName: data.marketName || 'Estabelecimento (NFC-e)',
         date: data.date || todayISO,
         accessKey: data.accessKey || null,
-        sourceNote: 'Itens extraídos e classificados automaticamente. Confira antes de confirmar.',
+        totalAmount: data.totalAmount ?? null,
+        sourceNote:
+          'Itens extraídos e classificados automaticamente via servidor. Confira antes de confirmar.',
         items: mappedItems,
       };
     }
 
     return {
-      marketName: data.partial?.marketName || 'Supermercado',
+      marketName: data.partial?.marketName || 'Estabelecimento',
       date: data.partial?.date || todayISO,
       accessKey: data.partial?.accessKey || null,
+      totalAmount: data.partial?.totalAmount ?? null,
       sourceNote:
         data.message ||
-        'Não foi possível ler os itens automaticamente do portal estadual. Adicione os itens ou use a simulação.',
+        'Não foi possível ler os itens automaticamente do portal estadual. Use "Foto do Cupom (IA)" ou adicione manualmente.',
       items: [],
     };
   } catch {
     return {
-      marketName: 'Supermercado',
+      marketName: 'Estabelecimento',
       date: todayISO,
       accessKey: null,
+      totalAmount: null,
       sourceNote:
-        'Não foi possível consultar a URL da nota agora. Você pode conferir os itens manualmente ou simular um cupom realista.',
+        'Não foi possível consultar a nota agora. Você pode enviar uma foto do cupom ou conferir os itens manualmente.',
       items: [],
     };
   }
+}
+
+async function compressReceiptImage(file: File): Promise<{
+  imageBase64: string;
+  mimeType: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Falha ao ler o arquivo da imagem.'));
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        reject(new Error('Imagem vazia.'));
+        return;
+      }
+
+      const img = new Image();
+      img.onerror = () => {
+        // Fallback: send original file as base64 if browser cannot decode (e.g. HEIC)
+        resolve({
+          imageBase64: dataUrl,
+          mimeType: file.type || 'image/jpeg',
+        });
+      };
+      img.onload = () => {
+        const maxDim = 1600;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({
+            imageBase64: dataUrl,
+            mimeType: file.type || 'image/jpeg',
+          });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.84);
+        resolve({
+          imageBase64: compressed,
+          mimeType: 'image/jpeg',
+        });
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function parseNfcePhotoWithGemini(
+  file: File,
+  pantryItems: PantryItem[],
+  ignoredItems: IgnoredItem[]
+): Promise<{ draft: NfceReceiptDraft; error?: string }> {
+  const todayISO = getTodayISO();
+
+  try {
+    const { imageBase64, mimeType } = await compressReceiptImage(file);
+    const resp = await fetch('/api/nfce/parse-photo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64, mimeType }),
+    });
+
+    const data = (await resp.json()) as RawParsedNfceResponse;
+
+    if (resp.ok && data.success && Array.isArray(data.items) && data.items.length > 0) {
+      const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
+        classifyReceiptLine(
+          it.name,
+          inferCategoryFromName(it.name),
+          it.quantity || 1,
+          it.unit || 'un',
+          it.unitPrice || 0,
+          pantryItems,
+          ignoredItems,
+          `photo-nfce-${idx}-${Date.now()}`
+        )
+      );
+
+      return {
+        draft: {
+          marketName: data.marketName || 'Estabelecimento (Foto)',
+          date: data.date || todayISO,
+          accessKey: null,
+          totalAmount: data.totalAmount ?? null,
+          sourceNote:
+            'Cupom extraído automaticamente da foto com IA. Confira quantidades e preços antes de confirmar.',
+          items: mappedItems,
+        },
+      };
+    }
+
+    return {
+      draft: {
+        marketName: data.partial?.marketName || 'Estabelecimento',
+        date: data.partial?.date || todayISO,
+        accessKey: null,
+        totalAmount: data.partial?.totalAmount ?? null,
+        sourceNote:
+          data.message ||
+          'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.',
+        items: [],
+      },
+      error: data.message,
+    };
+  } catch {
+    return {
+      draft: {
+        marketName: 'Estabelecimento',
+        date: todayISO,
+        accessKey: null,
+        totalAmount: null,
+        sourceNote:
+          'Falha na comunicação ao enviar a foto do cupom. Tente novamente ou adicione os itens manualmente.',
+        items: [],
+      },
+      error: 'Falha de rede ao enviar a foto do cupom.',
+    };
+  }
+}
+
+export function inferFuelTypeFromName(
+  rawName: string
+): 'Gasolina Comum' | 'Gasolina Aditivada' | 'Etanol' | 'Diesel' {
+  const norm = normalizeProductName(rawName);
+  if (/(etanol|alcool|hidratad)/.test(norm)) return 'Etanol';
+  if (/(diesel|s10|s500)/.test(norm)) return 'Diesel';
+  if (/(aditiv|v power|grid|podium|dtclean|max)/.test(norm)) {
+    return 'Gasolina Aditivada';
+  }
+  return 'Gasolina Comum';
 }
 
 /**

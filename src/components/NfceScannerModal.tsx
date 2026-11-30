@@ -7,7 +7,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ImagePlus,
   Link2,
+  Loader2,
   Plus,
   QrCode,
   ReceiptText,
@@ -30,6 +32,7 @@ import {
 import { getTodayISO } from '../utils/dates';
 import {
   buildSimulatedReceiptDraft,
+  parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
@@ -45,7 +48,7 @@ interface NfceScannerModalProps {
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
 }
 
-type CaptureMode = 'camera' | 'url';
+type CaptureMode = 'camera' | 'url' | 'photo';
 
 export function NfceScannerModal({
   open,
@@ -59,11 +62,15 @@ export function NfceScannerModal({
   const [captureMode, setCaptureMode] = useState<CaptureMode>('url');
   const [urlInput, setUrlInput] = useState('');
   const [isLoadingUrl, setIsLoadingUrl] = useState(false);
+  const [isLoadingPhoto, setIsLoadingPhoto] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const scannerContainerId = 'repoe-ai-qr-reader';
 
   const stopCamera = async () => {
@@ -87,7 +94,9 @@ export function NfceScannerModal({
       setStep('capture');
       setDraft(null);
       setCameraError(null);
+      setPhotoError(null);
       setIsLoadingUrl(false);
+      setIsLoadingPhoto(false);
       setShowAutoIgnored(false);
     }
   }, [open]);
@@ -151,6 +160,7 @@ export function NfceScannerModal({
     e.preventDefault();
     if (!urlInput.trim()) return;
     setIsLoadingUrl(true);
+    setPhotoError(null);
     const parsed = await parseNfceUrlWithFallback(
       urlInput.trim(),
       pantryItems,
@@ -158,6 +168,29 @@ export function NfceScannerModal({
     );
     setDraft(parsed);
     setIsLoadingUrl(false);
+    setStep('review');
+  };
+
+  const handlePhotoSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    await stopCamera();
+    setPhotoError(null);
+    setIsLoadingPhoto(true);
+    const { draft: photoDraft, error } = await parseNfcePhotoWithGemini(
+      file,
+      pantryItems,
+      ignoredItems
+    );
+    setIsLoadingPhoto(false);
+    if (error && photoDraft.items.length === 0) {
+      setPhotoError(error);
+    }
+    setDraft(photoDraft);
     setStep('review');
   };
 
@@ -445,32 +478,61 @@ export function NfceScannerModal({
         ) : undefined
       }
     >
+      {/* Hidden file inputs for camera or gallery receipt OCR */}
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handlePhotoSelected}
+        className="hidden"
+      />
+      <input
+        ref={galleryInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handlePhotoSelected}
+        className="hidden"
+      />
+
       {step === 'capture' ? (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100">
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100">
             <button
               type="button"
               onClick={() => setCaptureMode('camera')}
-              className={`min-h-[42px] rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-all ${
+              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                 captureMode === 'camera'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Camera className="w-4 h-4" />
-              <span>Câmera ao vivo</span>
+              <QrCode className="w-3.5 h-3.5 shrink-0" />
+              <span>QR Code</span>
             </button>
             <button
               type="button"
               onClick={() => setCaptureMode('url')}
-              className={`min-h-[42px] rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-all ${
+              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                 captureMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Link2 className="w-4 h-4" />
-              <span>Colar URL / Simular</span>
+              <Link2 className="w-3.5 h-3.5 shrink-0" />
+              <span>URL / Chave</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCaptureMode('photo')}
+              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                captureMode === 'photo'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-3.5 h-3.5 shrink-0" />
+              <span>Foto (IA)</span>
             </button>
           </div>
 
@@ -491,21 +553,21 @@ export function NfceScannerModal({
                 Aponte a câmera para o QR Code impresso no final do cupom fiscal (NFC-e).
               </p>
             </div>
-          ) : (
+          ) : captureMode === 'url' ? (
             <form onSubmit={handleParseUrl} className="space-y-3">
               <div>
                 <label
                   htmlFor="nfce-url-input"
                   className="block text-xs font-semibold text-slate-700 mb-1.5"
                 >
-                  URL da Nota Fiscal (QR Code SEFAZ)
+                  URL do QR Code ou Chave de Acesso (44 dígitos)
                 </label>
                 <input
                   id="nfce-url-input"
-                  type="url"
+                  type="text"
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="https://www.nfce.fazenda.sp.gov.br/..."
+                  placeholder="https://www.nfce.fazenda... ou 44 dígitos"
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
                 />
               </div>
@@ -514,12 +576,64 @@ export function NfceScannerModal({
                 disabled={isLoadingUrl || !urlInput.trim()}
                 className="w-full min-h-[46px] px-4 rounded-xl bg-slate-900 text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-slate-800 disabled:opacity-50 transition-all"
               >
-                <ReceiptText className="w-4 h-4" />
+                {isLoadingUrl ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ReceiptText className="w-4 h-4" />
+                )}
                 <span>
-                  {isLoadingUrl ? 'Consultando nota...' : 'Ler URL da Nota'}
+                  {isLoadingUrl ? 'Consultando nota no servidor...' : 'Consultar Nota'}
                 </span>
               </button>
             </form>
+          ) : (
+            <div className="space-y-3">
+              <div className="p-4 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-50 text-[#059669] flex items-center justify-center mx-auto">
+                  {isLoadingPhoto ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : (
+                    <ImagePlus className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-slate-900">
+                    {isLoadingPhoto
+                      ? 'Lendo itens do cupom com IA...'
+                      : 'Envie ou tire uma foto do cupom fiscal'}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Ideal quando a SEFAZ exige CAPTCHA. Extrai estabelecimento, data e todos os itens automaticamente.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isLoadingPhoto}
+                    onClick={() => photoInputRef.current?.click()}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Tirar Foto</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLoadingPhoto}
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <ImagePlus className="w-4 h-4" />
+                    <span>Escolher Imagem</span>
+                  </button>
+                </div>
+              </div>
+              {photoError && (
+                <p className="text-xs font-medium text-[#DC2626] px-1">
+                  {photoError}
+                </p>
+              )}
+            </div>
           )}
 
           <div className="pt-3 border-t border-slate-200 space-y-2">
@@ -540,9 +654,45 @@ export function NfceScannerModal({
         draft && (
           <div className="space-y-5">
             {draft.sourceNote && (
-              <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
-                {draft.sourceNote}
-              </p>
+              <div
+                className={`rounded-xl px-3 py-2.5 border space-y-2 ${
+                  draft.items.length === 0
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                <p className="text-xs leading-relaxed">{draft.sourceNote}</p>
+                {draft.items.length === 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isLoadingPhoto}
+                      onClick={() => photoInputRef.current?.click()}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {isLoadingPhoto ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isLoadingPhoto
+                          ? 'Lendo foto com IA...'
+                          : 'Tirar Foto do Cupom (IA)'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoadingPhoto}
+                      onClick={() => galleryInputRef.current?.click()}
+                      className="min-h-[38px] px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/60 disabled:opacity-50"
+                    >
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      <span>Enviar Imagem</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

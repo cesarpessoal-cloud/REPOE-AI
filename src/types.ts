@@ -93,7 +93,35 @@ export interface ItemForecast {
   isEstimatedFromSingleRecord: boolean;
 }
 
-export type AppTab = 'painel' | 'compras' | 'despensa' | 'metricas';
+export const FUEL_TYPES = [
+  'Gasolina Comum',
+  'Gasolina Aditivada',
+  'Etanol',
+  'Diesel',
+] as const;
+
+export type FuelType = (typeof FUEL_TYPES)[number];
+
+export interface FuelRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  stationName: string;
+  fuelType: FuelType;
+  pricePerLiter: number;
+  liters: number;
+  totalAmount: number;
+  odometerKm: number;
+  createdAt?: string;
+}
+
+export type FuelReferencePrices = Partial<Record<FuelType, number>>;
+
+export type AppTab =
+  | 'painel'
+  | 'compras'
+  | 'despensa'
+  | 'combustivel'
+  | 'metricas';
 
 export interface HouseholdSyncState {
   inviteCode: string | null;
@@ -111,6 +139,8 @@ export interface BackupPayload {
   priceRecords?: PriceRecord[];
   ignoredItems?: IgnoredItem[];
   casualExpenses?: CasualExpense[];
+  fuelRecords?: FuelRecord[];
+  fuelReferencePrices?: FuelReferencePrices;
 }
 
 export type NfceTriageAction = 'restock' | 'casual' | 'add_routine' | 'ignore';
@@ -131,6 +161,7 @@ export interface NfceReceiptDraft {
   marketName: string;
   date: string;
   accessKey?: string | null;
+  totalAmount?: number | null;
   sourceNote?: string;
   items: NfceDraftItem[];
 }

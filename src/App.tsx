@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   BarChart3,
   Cloud,
+  Fuel,
   HardDrive,
   LayoutGrid,
   Package,
@@ -17,6 +18,9 @@ import {
   CasualExpense,
   Category,
   ExtraShoppingItem,
+  FuelRecord,
+  FuelReferencePrices,
+  FuelType,
   HouseholdSyncState,
   IgnoredItem,
   NfceReceiptDraft,
@@ -27,7 +31,12 @@ import {
 import { getTodayISO } from './utils/dates';
 import { calculateForecast } from './utils/forecast';
 import { normalizeProductName } from './utils/nfce';
-import { createSeedItems, createSeedPriceRecords } from './data/seedData';
+import {
+  createSeedFuelRecords,
+  createSeedFuelReferencePrices,
+  createSeedItems,
+  createSeedPriceRecords,
+} from './data/seedData';
 import {
   deleteRemoteIgnoredItem,
   deleteRemoteItem,
@@ -41,6 +50,7 @@ import {
 import { DashboardView } from './views/DashboardView';
 import { ShoppingListView } from './views/ShoppingListView';
 import { PantryView } from './views/PantryView';
+import { FuelView } from './views/FuelView';
 import { MetricsView } from './views/MetricsView';
 import { RestockModal } from './components/RestockModal';
 import { ItemFormModal, ItemFormValues } from './components/ItemFormModal';
@@ -58,6 +68,8 @@ interface StoredState {
   priceRecords: PriceRecord[];
   ignoredItems: IgnoredItem[];
   casualExpenses: CasualExpense[];
+  fuelRecords: FuelRecord[];
+  fuelReferencePrices: FuelReferencePrices;
   checkedPantryIds: string[];
   pantryQuantities: Record<string, number>;
   sync: HouseholdSyncState;
@@ -111,6 +123,13 @@ function loadInitialState(): StoredState {
           };
         });
 
+        const defaultFuelRefs = createSeedFuelReferencePrices();
+        const parsedFuelRefs =
+          parsed.fuelReferencePrices &&
+          typeof parsed.fuelReferencePrices === 'object'
+            ? { ...defaultFuelRefs, ...parsed.fuelReferencePrices }
+            : defaultFuelRefs;
+
         return {
           items: hydratedItems,
           extraItems: Array.isArray(parsed.extraItems) ? parsed.extraItems : [],
@@ -121,6 +140,10 @@ function loadInitialState(): StoredState {
           casualExpenses: Array.isArray(parsed.casualExpenses)
             ? parsed.casualExpenses
             : [],
+          fuelRecords: Array.isArray(parsed.fuelRecords)
+            ? parsed.fuelRecords
+            : createSeedFuelRecords(todayISO),
+          fuelReferencePrices: parsedFuelRefs,
           checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
             ? parsed.checkedPantryIds
             : [],
@@ -145,6 +168,8 @@ function loadInitialState(): StoredState {
     priceRecords: createSeedPriceRecords(todayISO),
     ignoredItems: [],
     casualExpenses: [],
+    fuelRecords: createSeedFuelRecords(todayISO),
+    fuelReferencePrices: createSeedFuelReferencePrices(),
     checkedPantryIds: [],
     pantryQuantities: {},
     sync: defaultSync,
@@ -159,6 +184,8 @@ function generateId(prefix: string): string {
 
 export default function App() {
   const [state, setState] = useState<StoredState>(() => loadInitialState());
+  const latestStateRef = useRef<StoredState>(state);
+  const syncChainRef = useRef<Promise<void>>(Promise.resolve());
   const [activeTab, setActiveTab] = useState<AppTab>('painel');
 
   // Modals
@@ -170,6 +197,8 @@ export default function App() {
   const [syncOpen, setSyncOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
 
   // Toast feedback
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -181,6 +210,7 @@ export default function App() {
 
   // Persist to localStorage
   useEffect(() => {
+    latestStateRef.current = state;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
@@ -197,61 +227,116 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const showToast = (message: string, undoSnapshot?: StoredState) => {
-    setToast({ id: Date.now(), message, undoSnapshot });
-  };
-
-  // Helper to commit state + sync to Supabase when connected
-  const commitState = useCallback(
-    (updater: (prev: StoredState) => StoredState, skipRemotePush = false) => {
-      setState((prev) => {
-        const next = updater(prev);
-        const nowISO = new Date().toISOString();
-        const enriched: StoredState = {
-          ...next,
-          sync: {
-            ...next.sync,
-            lastUpdatedBy: next.sync.memberName || 'Você',
-            lastUpdatedAt: nowISO,
-          },
-        };
-
-        if (
-          !skipRemotePush &&
-          isSupabaseConfigured() &&
-          enriched.sync.householdId
-        ) {
-          pushFullStateToSupabase({
-            householdId: enriched.sync.householdId,
-            memberName: enriched.sync.memberName || 'Você',
-            items: enriched.items,
-            extraItems: enriched.extraItems,
-            priceRecords: enriched.priceRecords,
-            ignoredItems: enriched.ignoredItems,
-            casualExpenses: enriched.casualExpenses,
-          }).catch(() => {
-            // Silent background sync error; local state remains intact
-          });
-        }
-        return enriched;
-      });
+  const showToast = useCallback(
+    (message: string, undoSnapshot?: StoredState) => {
+      setToast({ id: Date.now(), message, undoSnapshot });
     },
     []
   );
 
+  const updateLocalState = useCallback(
+    (updater: (prev: StoredState) => StoredState): StoredState => {
+      const next = updater(latestStateRef.current);
+      latestStateRef.current = next;
+      setState(next);
+      return next;
+    },
+    []
+  );
+
+  // Helper to commit state + serialized Supabase push outside React's setState updater
+  const commitState = useCallback(
+    (updater: (prev: StoredState) => StoredState, skipRemotePush = false) => {
+      const next = updater(latestStateRef.current);
+      const nowISO = new Date().toISOString();
+      const enriched: StoredState = {
+        ...next,
+        sync: {
+          ...next.sync,
+          lastUpdatedBy: next.sync.memberName || 'Você',
+          lastUpdatedAt: nowISO,
+        },
+      };
+
+      latestStateRef.current = enriched;
+      setState(enriched);
+
+      if (
+        !skipRemotePush &&
+        isSupabaseConfigured() &&
+        enriched.sync.householdId
+      ) {
+        const householdId = enriched.sync.householdId;
+        const snapshotToPush = enriched;
+        syncChainRef.current = syncChainRef.current
+          .catch(() => {})
+          .then(async () => {
+            try {
+              const result = await pushFullStateToSupabase({
+                householdId,
+                memberName: snapshotToPush.sync.memberName || 'Você',
+                items: snapshotToPush.items,
+                extraItems: snapshotToPush.extraItems,
+                priceRecords: snapshotToPush.priceRecords,
+                ignoredItems: snapshotToPush.ignoredItems,
+                casualExpenses: snapshotToPush.casualExpenses,
+                fuelRecords: snapshotToPush.fuelRecords,
+                fuelReferencePrices: snapshotToPush.fuelReferencePrices,
+              });
+              if (!result.ok) {
+                const msg =
+                  result.error ||
+                  'Erro ao sincronizar alteração com o Supabase.';
+                console.error(
+                  '[Repõe Aí / Sync] Falha ao salvar no Supabase:',
+                  msg
+                );
+                setSyncError(msg);
+                showToast(`Erro ao sincronizar com a casa: ${msg}`);
+              } else {
+                setSyncError(null);
+                setSyncWarning(result.schemaWarning ?? null);
+              }
+            } catch (err) {
+              const msg =
+                err instanceof Error
+                  ? err.message
+                  : 'Falha inesperada ao sincronizar com o Supabase.';
+              console.error('[Repõe Aí / Sync] Exceção ao salvar:', err);
+              setSyncError(msg);
+              showToast(`Erro ao sincronizar com a casa: ${msg}`);
+            }
+          });
+      }
+    },
+    [showToast]
+  );
+
   const refreshFromRemote = useCallback(async () => {
-    if (!supabaseEnabled || !state.sync.householdId) return;
+    const householdId = latestStateRef.current.sync.householdId;
+    if (!supabaseEnabled || !householdId) return;
     setIsSyncing(true);
     try {
-      const snapshot = await fetchHouseholdSnapshot(state.sync.householdId);
+      // Wait for any pending local write to land before reading back
+      await syncChainRef.current.catch(() => {});
+      const snapshot = await fetchHouseholdSnapshot(householdId);
       if (snapshot) {
-        setState((prev) => ({
+        setSyncError(null);
+        updateLocalState((prev) => ({
           ...prev,
           items: snapshot.items,
           extraItems: snapshot.extraItems,
           priceRecords: snapshot.priceRecords,
           ignoredItems: snapshot.ignoredItems,
           casualExpenses: snapshot.casualExpenses,
+          fuelRecords:
+            snapshot.fuelRecords !== null
+              ? snapshot.fuelRecords
+              : prev.fuelRecords,
+          fuelReferencePrices:
+            snapshot.fuelReferencePrices !== null
+              ? snapshot.fuelReferencePrices
+              : prev.fuelReferencePrices,
           sync: {
             ...prev.sync,
             householdId: snapshot.householdId,
@@ -261,18 +346,26 @@ export default function App() {
           },
         }));
       }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao atualizar dados da casa no Supabase.';
+      console.error('[Repõe Aí / Sync] Erro ao atualizar dados remotos:', err);
+      setSyncError(msg);
     } finally {
       setIsSyncing(false);
     }
-  }, [supabaseEnabled, state.sync.householdId]);
+  }, [supabaseEnabled, updateLocalState]);
 
-  // Subscribe to Supabase Realtime when household is linked
+  // Pull latest household state on startup and subscribe to Supabase Realtime
   useEffect(() => {
     if (!supabaseEnabled || !state.sync.householdId) return;
+    void refreshFromRemote();
     const unsubscribe = subscribeHouseholdRealtime(
       state.sync.householdId,
       () => {
-        refreshFromRemote();
+        void refreshFromRemote();
       }
     );
     return unsubscribe;
@@ -294,7 +387,7 @@ export default function App() {
   ) => {
     const code = normalizeInviteCode(rawCode);
     if (!supabaseEnabled) {
-      setState((prev) => ({
+      updateLocalState((prev) => ({
         ...prev,
         sync: {
           inviteCode: code,
@@ -309,19 +402,23 @@ export default function App() {
     }
 
     setIsSyncing(true);
+    setSyncError(null);
     try {
+      const current = latestStateRef.current;
       const snapshot = await joinOrCreateSupabaseHousehold({
         inviteCode: code,
         memberName,
-        localItems: state.items,
-        localExtraItems: state.extraItems,
-        localPriceRecords: state.priceRecords,
-        localIgnoredItems: state.ignoredItems,
-        localCasualExpenses: state.casualExpenses,
+        localItems: current.items,
+        localExtraItems: current.extraItems,
+        localPriceRecords: current.priceRecords,
+        localIgnoredItems: current.ignoredItems,
+        localCasualExpenses: current.casualExpenses,
+        localFuelRecords: current.fuelRecords,
+        localFuelReferencePrices: current.fuelReferencePrices,
       });
 
       if (!snapshot) {
-        setState((prev) => ({
+        updateLocalState((prev) => ({
           ...prev,
           sync: {
             inviteCode: code,
@@ -335,13 +432,21 @@ export default function App() {
         return;
       }
 
-      setState((prev) => ({
+      updateLocalState((prev) => ({
         ...prev,
         items: snapshot.items,
         extraItems: snapshot.extraItems,
         priceRecords: snapshot.priceRecords,
         ignoredItems: snapshot.ignoredItems,
         casualExpenses: snapshot.casualExpenses,
+        fuelRecords:
+          snapshot.fuelRecords !== null
+            ? snapshot.fuelRecords
+            : prev.fuelRecords,
+        fuelReferencePrices:
+          snapshot.fuelReferencePrices !== null
+            ? snapshot.fuelReferencePrices
+            : prev.fuelReferencePrices,
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
@@ -350,14 +455,31 @@ export default function App() {
           lastUpdatedAt: snapshot.lastUpdatedAt,
         },
       }));
+      if (snapshot.fuelRecords === null) {
+        setSyncWarning(
+          'Execute o SQL atualizado no Supabase para sincronizar também a aba Combustível entre celulares.'
+        );
+      } else {
+        setSyncWarning(null);
+      }
       showToast(`Conectado à casa ${snapshot.inviteCode} em tempo real!`);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao conectar à casa compartilhada no Supabase.';
+      console.error('[Repõe Aí / Sync] Erro ao conectar casa:', err);
+      setSyncError(msg);
+      showToast(`Falha na sincronização: ${msg}`);
     } finally {
       setIsSyncing(false);
     }
   };
 
   const handleDisconnectHousehold = () => {
-    setState((prev) => ({
+    setSyncError(null);
+    setSyncWarning(null);
+    updateLocalState((prev) => ({
       ...prev,
       sync: {
         ...prev.sync,
@@ -628,7 +750,7 @@ export default function App() {
 
   // Shopping list handlers
   const handleTogglePantryCheck = (itemId: string) => {
-    setState((prev) => {
+    updateLocalState((prev) => {
       const exists = prev.checkedPantryIds.includes(itemId);
       return {
         ...prev,
@@ -640,7 +762,7 @@ export default function App() {
   };
 
   const handleChangePantryQty = (itemId: string, qty: number) => {
-    setState((prev) => ({
+    updateLocalState((prev) => ({
       ...prev,
       pantryQuantities: {
         ...prev.pantryQuantities,
@@ -968,15 +1090,75 @@ export default function App() {
     );
   };
 
+  // Fuel handlers
+  const handleAddFuelRecord = (
+    payload: Omit<FuelRecord, 'id' | 'createdAt'>
+  ) => {
+    const newRecord: FuelRecord = {
+      ...payload,
+      id: generateId('fuel'),
+      createdAt: new Date().toISOString(),
+    };
+
+    commitState((prev) => {
+      const currentRef = prev.fuelReferencePrices[payload.fuelType];
+      const nextRef =
+        currentRef == null ||
+        currentRef <= 0 ||
+        payload.pricePerLiter < currentRef
+          ? payload.pricePerLiter
+          : currentRef;
+
+      return {
+        ...prev,
+        fuelRecords: [newRecord, ...prev.fuelRecords],
+        fuelReferencePrices: {
+          ...prev.fuelReferencePrices,
+          [payload.fuelType]: nextRef,
+        },
+      };
+    });
+
+    showToast(
+      `Abastecimento de ${payload.fuelType} registrado (${payload.liters.toFixed(
+        1
+      )} L).`
+    );
+  };
+
+  const handleDeleteFuelRecord = (recordId: string) => {
+    commitState((prev) => ({
+      ...prev,
+      fuelRecords: prev.fuelRecords.filter((r) => r.id !== recordId),
+    }));
+    showToast('Registro de abastecimento removido.');
+  };
+
+  const handleUpdateFuelReferencePrice = (
+    fuelType: FuelType,
+    price: number | null
+  ) => {
+    commitState((prev) => ({
+      ...prev,
+      fuelReferencePrices: {
+        ...prev.fuelReferencePrices,
+        [fuelType]: price,
+      },
+    }));
+    showToast(`Preço de referência (${fuelType}) atualizado.`);
+  };
+
   // Backup handlers
   const handleExportBackup = (): BackupPayload => ({
-    version: 3,
+    version: 4,
     exportedAt: new Date().toISOString(),
     items: state.items,
     extraItems: state.extraItems,
     priceRecords: state.priceRecords,
     ignoredItems: state.ignoredItems,
     casualExpenses: state.casualExpenses,
+    fuelRecords: state.fuelRecords,
+    fuelReferencePrices: state.fuelReferencePrices,
   });
 
   const handleImportBackup = (payload: BackupPayload) => {
@@ -993,6 +1175,14 @@ export default function App() {
       casualExpenses: Array.isArray(payload.casualExpenses)
         ? payload.casualExpenses
         : prev.casualExpenses,
+      fuelRecords: Array.isArray(payload.fuelRecords)
+        ? payload.fuelRecords
+        : prev.fuelRecords,
+      fuelReferencePrices:
+        payload.fuelReferencePrices &&
+        typeof payload.fuelReferencePrices === 'object'
+          ? { ...prev.fuelReferencePrices, ...payload.fuelReferencePrices }
+          : prev.fuelReferencePrices,
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -1008,6 +1198,8 @@ export default function App() {
       priceRecords: createSeedPriceRecords(today),
       ignoredItems: [],
       casualExpenses: [],
+      fuelRecords: createSeedFuelRecords(today),
+      fuelReferencePrices: createSeedFuelReferencePrices(),
       checkedPantryIds: [],
       pantryQuantities: {},
     }));
@@ -1030,6 +1222,12 @@ export default function App() {
       badge: shoppingCount,
     },
     { id: 'despensa', label: 'Despensa', shortLabel: 'Despensa', icon: Package },
+    {
+      id: 'combustivel',
+      label: 'Combustível',
+      shortLabel: 'Combust.',
+      icon: Fuel,
+    },
     { id: 'metricas', label: 'Métricas', shortLabel: 'Métricas', icon: BarChart3 },
   ];
 
@@ -1077,7 +1275,7 @@ export default function App() {
 
           <nav
             aria-label="Navegação principal"
-            className="flex items-center gap-7"
+            className="flex items-center gap-5 lg:gap-7"
           >
             {navItems.map((tab) => {
               const isActive = activeTab === tab.id;
@@ -1215,6 +1413,16 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'combustivel' && (
+          <FuelView
+            fuelRecords={state.fuelRecords}
+            fuelReferencePrices={state.fuelReferencePrices}
+            onAddFuelRecord={handleAddFuelRecord}
+            onDeleteFuelRecord={handleDeleteFuelRecord}
+            onUpdateFuelReferencePrice={handleUpdateFuelReferencePrice}
+          />
+        )}
+
         {activeTab === 'metricas' && (
           <MetricsView
             items={state.items}
@@ -1250,7 +1458,7 @@ export default function App() {
         aria-label="Navegação inferior"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
       >
-        <div className="grid grid-cols-4 h-[60px] items-center">
+        <div className="grid grid-cols-5 h-[60px] items-center">
           {navItems.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -1268,7 +1476,7 @@ export default function App() {
               >
                 <div className="relative">
                   <Icon
-                    className={`w-[22px] h-[22px] ${
+                    className={`w-[20px] h-[20px] sm:w-[22px] sm:h-[22px] ${
                       isActive ? 'stroke-[2.3]' : 'stroke-[1.8]'
                     }`}
                     aria-hidden="true"
@@ -1280,7 +1488,7 @@ export default function App() {
                   )}
                 </div>
                 <span
-                  className={`text-[11px] tracking-tight ${
+                  className={`text-[10px] sm:text-[11px] tracking-tight ${
                     isActive ? 'font-bold' : 'font-medium'
                   }`}
                 >
@@ -1308,7 +1516,8 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   if (toast.undoSnapshot) {
-                    setState(toast.undoSnapshot);
+                    const snapshot = toast.undoSnapshot;
+                    commitState(() => snapshot);
                     setToast(null);
                   }
                 }}
@@ -1367,6 +1576,8 @@ export default function App() {
         onClose={() => setSyncOpen(false)}
         syncState={state.sync}
         isSyncing={isSyncing}
+        syncError={syncError}
+        syncWarning={syncWarning}
         onConnectHousehold={handleConnectHousehold}
         onDisconnectHousehold={handleDisconnectHousehold}
         onForceRefresh={refreshFromRemote}

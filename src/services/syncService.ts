@@ -3,6 +3,8 @@ import {
   CasualExpense,
   Category,
   ExtraShoppingItem,
+  FuelRecord,
+  FuelReferencePrices,
   HistoryRecord,
   IgnoredItem,
   PantryItem,
@@ -129,8 +131,16 @@ create table if not exists public.households (
   last_updated_at timestamptz default now(),
   extra_items jsonb not null default '[]'::jsonb,
   casual_expenses jsonb not null default '[]'::jsonb,
+  fuel_records jsonb not null default '[]'::jsonb,
+  fuel_reference_prices jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now()
 );
+
+-- Migração segura caso a tabela households já exista no projeto
+alter table public.households add column if not exists extra_items jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists casual_expenses jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists fuel_records jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists fuel_reference_prices jsonb not null default '{}'::jsonb;
 
 create table if not exists public.items (
   id text primary key,
@@ -210,7 +220,7 @@ create policy "Allow history access" on public.purchase_history for all using (t
 create policy "Allow prices access" on public.price_records for all using (true) with check (true);
 create policy "Allow ignored access" on public.ignored_items for all using (true) with check (true);`;
 
-interface RemoteSnapshot {
+export interface RemoteSnapshot {
   householdId: string;
   inviteCode: string;
   lastUpdatedBy: string | null;
@@ -220,6 +230,26 @@ interface RemoteSnapshot {
   priceRecords: PriceRecord[];
   ignoredItems: IgnoredItem[];
   casualExpenses: CasualExpense[];
+  fuelRecords: FuelRecord[] | null;
+  fuelReferencePrices: FuelReferencePrices | null;
+}
+
+export interface SyncPushResult {
+  ok: boolean;
+  error?: string;
+  schemaWarning?: string;
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = (err.message || '').toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    msg.includes('column') ||
+    msg.includes('schema cache')
+  );
 }
 
 export async function fetchHouseholdSnapshot(
@@ -230,11 +260,16 @@ export async function fetchHouseholdSnapshot(
 
   const { data: household, error: hErr } = await client
     .from('households')
-    .select('id, invite_code, last_updated_by, last_updated_at, extra_items, casual_expenses')
+    .select('*')
     .eq('id', householdId)
     .single();
 
-  if (hErr || !household) return null;
+  if (hErr || !household) {
+    if (hErr) {
+      console.error('[Repõe Aí / Supabase] Erro ao buscar casa:', hErr);
+    }
+    return null;
+  }
 
   const [itemsRes, historyRes, pricesRes, ignoredRes] = await Promise.all([
     client.from('items').select('*').eq('household_id', householdId),
@@ -244,6 +279,12 @@ export async function fetchHouseholdSnapshot(
   ]);
 
   if (itemsRes.error || historyRes.error || pricesRes.error || ignoredRes.error) {
+    console.error('[Repõe Aí / Supabase] Erro ao buscar tabelas filhas:', {
+      items: itemsRes.error,
+      history: historyRes.error,
+      prices: pricesRes.error,
+      ignored: ignoredRes.error,
+    });
     throw new Error('Erro ao carregar dados sincronizados do Supabase.');
   }
 
@@ -305,6 +346,21 @@ export async function fetchHouseholdSnapshot(
     ? household.casual_expenses
     : [];
 
+  const fuelRecords: FuelRecord[] | null =
+    household.fuel_records === undefined
+      ? null
+      : Array.isArray(household.fuel_records)
+      ? household.fuel_records
+      : [];
+
+  const fuelReferencePrices: FuelReferencePrices | null =
+    household.fuel_reference_prices === undefined
+      ? null
+      : household.fuel_reference_prices &&
+        typeof household.fuel_reference_prices === 'object'
+      ? (household.fuel_reference_prices as FuelReferencePrices)
+      : {};
+
   return {
     householdId: String(household.id),
     inviteCode: String(household.invite_code),
@@ -315,6 +371,8 @@ export async function fetchHouseholdSnapshot(
     priceRecords,
     ignoredItems,
     casualExpenses,
+    fuelRecords,
+    fuelReferencePrices,
   };
 }
 
@@ -326,6 +384,8 @@ export async function joinOrCreateSupabaseHousehold(params: {
   localPriceRecords: PriceRecord[];
   localIgnoredItems: IgnoredItem[];
   localCasualExpenses: CasualExpense[];
+  localFuelRecords: FuelRecord[];
+  localFuelReferencePrices: FuelReferencePrices;
 }): Promise<RemoteSnapshot | null> {
   const client = getSupabaseClient();
   if (!client) {
@@ -334,11 +394,15 @@ export async function joinOrCreateSupabaseHousehold(params: {
 
   const code = normalizeInviteCode(params.inviteCode);
 
-  const { data: existing } = await client
+  const { data: existing, error: findErr } = await client
     .from('households')
     .select('id')
     .eq('invite_code', code)
     .maybeSingle();
+
+  if (findErr) {
+    console.error('[Repõe Aí / Supabase] Erro ao buscar código da casa:', findErr);
+  }
 
   if (existing?.id) {
     const snapshot = await fetchHouseholdSnapshot(String(existing.id));
@@ -346,26 +410,56 @@ export async function joinOrCreateSupabaseHousehold(params: {
   }
 
   const nowISO = new Date().toISOString();
-  const { data: created, error: createErr } = await client
+  const fullInsertPayload = {
+    invite_code: code,
+    last_updated_by: params.memberName,
+    last_updated_at: nowISO,
+    extra_items: params.localExtraItems,
+    casual_expenses: params.localCasualExpenses,
+    fuel_records: params.localFuelRecords,
+    fuel_reference_prices: params.localFuelReferencePrices,
+  };
+
+  let created: { id: string } | null = null;
+  let createErr: { code?: string; message?: string } | null = null;
+
+  const firstAttempt = await client
     .from('households')
-    .insert({
-      invite_code: code,
-      last_updated_by: params.memberName,
-      last_updated_at: nowISO,
-      extra_items: params.localExtraItems,
-      casual_expenses: params.localCasualExpenses,
-    })
+    .insert(fullInsertPayload)
     .select('id')
     .single();
+  created = firstAttempt.data;
+  createErr = firstAttempt.error;
+
+  if (createErr && isMissingColumnError(createErr)) {
+    console.warn(
+      '[Repõe Aí / Supabase] Colunas opcionais ausentes ao criar casa, tentando formato compatível:',
+      createErr.message
+    );
+    const fallbackAttempt = await client
+      .from('households')
+      .insert({
+        invite_code: code,
+        last_updated_by: params.memberName,
+        last_updated_at: nowISO,
+        extra_items: params.localExtraItems,
+        casual_expenses: params.localCasualExpenses,
+      })
+      .select('id')
+      .single();
+    created = fallbackAttempt.data;
+    createErr = fallbackAttempt.error;
+  }
 
   if (createErr || !created?.id) {
+    console.error('[Repõe Aí / Supabase] Falha ao criar casa:', createErr);
     throw new Error(
       createErr?.message || 'Não foi possível criar a casa no Supabase.'
     );
   }
 
   const householdId = String(created.id);
-  await pushFullStateToSupabase({
+  const pushResult = await pushFullStateToSupabase({
     householdId,
     memberName: params.memberName,
     items: params.localItems,
@@ -373,7 +467,13 @@ export async function joinOrCreateSupabaseHousehold(params: {
     priceRecords: params.localPriceRecords,
     ignoredItems: params.localIgnoredItems,
     casualExpenses: params.localCasualExpenses,
+    fuelRecords: params.localFuelRecords,
+    fuelReferencePrices: params.localFuelReferencePrices,
   });
+
+  if (!pushResult.ok) {
+    console.error('[Repõe Aí / Supabase] Push inicial falhou:', pushResult.error);
+  }
 
   const snapshot = await fetchHouseholdSnapshot(householdId);
   if (!snapshot) {
@@ -390,9 +490,11 @@ export async function pushFullStateToSupabase(params: {
   priceRecords: PriceRecord[];
   ignoredItems: IgnoredItem[];
   casualExpenses: CasualExpense[];
-}): Promise<void> {
+  fuelRecords: FuelRecord[];
+  fuelReferencePrices: FuelReferencePrices;
+}): Promise<SyncPushResult> {
   const client = getSupabaseClient();
-  if (!client) return;
+  if (!client) return { ok: true };
 
   const {
     householdId,
@@ -402,19 +504,89 @@ export async function pushFullStateToSupabase(params: {
     priceRecords,
     ignoredItems,
     casualExpenses,
+    fuelRecords,
+    fuelReferencePrices,
   } = params;
   const nowISO = new Date().toISOString();
+  let schemaWarning: string | undefined;
 
-  await client
+  // 1. Update households row (extra_items, casual_expenses, fuel_records, fuel_reference_prices)
+  const { error: hFullErr } = await client
     .from('households')
     .update({
       last_updated_by: memberName,
       last_updated_at: nowISO,
       extra_items: extraItems,
       casual_expenses: casualExpenses,
+      fuel_records: fuelRecords,
+      fuel_reference_prices: fuelReferencePrices,
     })
     .eq('id', householdId);
 
+  if (hFullErr) {
+    if (isMissingColumnError(hFullErr)) {
+      console.warn(
+        '[Repõe Aí / Supabase] Coluna de combustível ausente em households; salvando lançamentos avulsos no modo compatível:',
+        hFullErr.message
+      );
+      schemaWarning =
+        'Execute o SQL atualizado no Supabase para sincronizar também os registros de Combustível entre celulares.';
+
+      const { error: hCompatErr } = await client
+        .from('households')
+        .update({
+          last_updated_by: memberName,
+          last_updated_at: nowISO,
+          extra_items: extraItems,
+          casual_expenses: casualExpenses,
+        })
+        .eq('id', householdId);
+
+      if (hCompatErr) {
+        if (isMissingColumnError(hCompatErr)) {
+          const { error: hMinErr } = await client
+            .from('households')
+            .update({
+              last_updated_by: memberName,
+              last_updated_at: nowISO,
+              extra_items: extraItems,
+            })
+            .eq('id', householdId);
+
+          if (hMinErr) {
+            console.error(
+              '[Repõe Aí / Supabase] Erro crítico ao salvar extra_items em households:',
+              hMinErr
+            );
+            return {
+              ok: false,
+              error: `Falha ao salvar lançamentos avulsos no Supabase: ${hMinErr.message}`,
+            };
+          }
+        } else {
+          console.error(
+            '[Repõe Aí / Supabase] Erro ao atualizar households:',
+            hCompatErr
+          );
+          return {
+            ok: false,
+            error: `Falha ao sincronizar com Supabase: ${hCompatErr.message}`,
+          };
+        }
+      }
+    } else {
+      console.error(
+        '[Repõe Aí / Supabase] Erro ao salvar households:',
+        hFullErr
+      );
+      return {
+        ok: false,
+        error: `Falha ao salvar dados da casa no Supabase: ${hFullErr.message}`,
+      };
+    }
+  }
+
+  // 2. Upsert pantry items and history
   if (items.length > 0) {
     const itemRows = items.map((item) => ({
       id: item.id,
@@ -433,7 +605,56 @@ export async function pushFullStateToSupabase(params: {
       updated_at: nowISO,
     }));
 
-    await client.from('items').upsert(itemRows, { onConflict: 'id' });
+    const { error: itemsErr } = await client
+      .from('items')
+      .upsert(itemRows, { onConflict: 'id' });
+
+    if (itemsErr) {
+      if (isMissingColumnError(itemsErr)) {
+        console.warn(
+          '[Repõe Aí / Supabase] Colunas reference_price/last_paid_price ausentes em items; salvando campos básicos:',
+          itemsErr.message
+        );
+        schemaWarning =
+          schemaWarning ||
+          'Execute o SQL atualizado no Supabase para sincronizar preços de referência e combustível.';
+
+        const compatItemRows = items.map((item) => ({
+          id: item.id,
+          household_id: householdId,
+          name: item.name,
+          category: item.category,
+          current_quantity: item.currentQuantity,
+          last_purchase_quantity: item.lastPurchaseQuantity,
+          unit: item.unit,
+          last_purchase_date: item.lastPurchaseDate,
+          warning_margin_days: item.warningMarginDays,
+          initial_estimated_days: item.initialEstimatedDays,
+          manually_out_of_stock: item.manuallyOutOfStock,
+          updated_at: nowISO,
+        }));
+        const { error: compatErr } = await client
+          .from('items')
+          .upsert(compatItemRows, { onConflict: 'id' });
+
+        if (compatErr) {
+          console.error(
+            '[Repõe Aí / Supabase] Erro ao salvar items:',
+            compatErr
+          );
+          return {
+            ok: false,
+            error: `Falha ao salvar itens no Supabase: ${compatErr.message}`,
+          };
+        }
+      } else {
+        console.error('[Repõe Aí / Supabase] Erro ao salvar items:', itemsErr);
+        return {
+          ok: false,
+          error: `Falha ao salvar itens no Supabase: ${itemsErr.message}`,
+        };
+      }
+    }
 
     const historyRows = items.flatMap((item) =>
       item.history.map((h) => ({
@@ -447,9 +668,15 @@ export async function pushFullStateToSupabase(params: {
     );
 
     if (historyRows.length > 0) {
-      await client
+      const { error: histErr } = await client
         .from('purchase_history')
         .upsert(historyRows, { onConflict: 'id' });
+      if (histErr) {
+        console.error(
+          '[Repõe Aí / Supabase] Erro ao salvar purchase_history:',
+          histErr
+        );
+      }
     }
   }
 
@@ -464,7 +691,15 @@ export async function pushFullStateToSupabase(params: {
       recorded_date: p.date,
     }));
 
-    await client.from('price_records').upsert(priceRows, { onConflict: 'id' });
+    const { error: priceErr } = await client
+      .from('price_records')
+      .upsert(priceRows, { onConflict: 'id' });
+    if (priceErr) {
+      console.error(
+        '[Repõe Aí / Supabase] Erro ao salvar price_records:',
+        priceErr
+      );
+    }
   }
 
   if (ignoredItems.length > 0) {
@@ -478,8 +713,18 @@ export async function pushFullStateToSupabase(params: {
       ignored_at: ig.ignoredAt,
     }));
 
-    await client.from('ignored_items').upsert(ignoredRows, { onConflict: 'id' });
+    const { error: ignErr } = await client
+      .from('ignored_items')
+      .upsert(ignoredRows, { onConflict: 'id' });
+    if (ignErr) {
+      console.error(
+        '[Repõe Aí / Supabase] Erro ao salvar ignored_items:',
+        ignErr
+      );
+    }
   }
+
+  return { ok: true, schemaWarning };
 }
 
 export async function deleteRemoteItem(
