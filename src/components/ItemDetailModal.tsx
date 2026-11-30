@@ -18,6 +18,10 @@ import {
 import { calculateForecast, getForecastPhrase } from '../utils/forecast';
 import { formatCurrencyBR, getLatestPricesByMarket } from '../utils/pricing';
 import { BottomSheet } from './BottomSheet';
+import {
+  ConfirmDeletePayload,
+  ConfirmDeleteSheet,
+} from './ConfirmDeleteSheet';
 import { PriceComparisonTag } from './PriceComparisonTag';
 import { StatusIndicator } from './StatusIndicator';
 
@@ -27,6 +31,8 @@ interface ItemDetailModalProps {
   onClose: () => void;
   onEdit: (item: PantryItem) => void;
   onDelete: (itemId: string) => void;
+  onDeleteHistoryRecord: (itemId: string, historyId: string) => void;
+  onDeletePriceRecord: (priceRecordId: string) => void;
   onMoveToIgnored: (item: PantryItem) => void;
   onRestock: (item: PantryItem) => void;
 }
@@ -37,10 +43,17 @@ export function ItemDetailModal({
   onClose,
   onEdit,
   onDelete,
+  onDeleteHistoryRecord,
+  onDeletePriceRecord,
   onMoveToIgnored,
   onRestock,
 }: ItemDetailModalProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [recordDeleteTarget, setRecordDeleteTarget] = useState<{
+    kind: 'history' | 'price';
+    id: string;
+    payload: ConfirmDeletePayload;
+  } | null>(null);
 
   if (!item) return null;
 
@@ -49,9 +62,13 @@ export function ItemDetailModal({
     b.date.localeCompare(a.date)
   );
   const marketPrices = getLatestPricesByMarket(item.id, priceRecords);
+  const itemPriceRecords = [...priceRecords]
+    .filter((p) => p.itemId === item.id)
+    .sort((a, b) => b.date.localeCompare(a.date));
 
   const handleClose = () => {
     setConfirmingDelete(false);
+    setRecordDeleteTarget(null);
     onClose();
   };
 
@@ -255,7 +272,61 @@ export function ItemDetailModal({
           </div>
         )}
 
-        {/* History list */}
+        {/* Individual price_records for this item */}
+        {itemPriceRecords.length > 0 && (
+          <div>
+            <div className="flex items-center gap-2 mb-2.5">
+              <Store className="w-4 h-4 text-slate-500" />
+              <h3 className="text-sm font-bold text-slate-900">
+                Lançamentos de preço registrados
+              </h3>
+            </div>
+            <ul className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl bg-white overflow-hidden">
+              {itemPriceRecords.map((pr) => (
+                <li
+                  key={pr.id}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium text-slate-900 block truncate">
+                      {pr.marketName}
+                    </span>
+                    <span className="block text-[11px] text-slate-500 font-mono tabular-nums">
+                      {formatFullDateBR(pr.date)} · {formatQuantityBR(pr.quantity)}{' '}
+                      {item.unit}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono text-xs font-bold tabular-nums text-slate-800">
+                      {formatCurrencyBR(pr.unitPrice)}/{item.unit}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRecordDeleteTarget({
+                          kind: 'price',
+                          id: pr.id,
+                          payload: {
+                            itemName: `${item.name} · ${pr.marketName}`,
+                            details: `${formatFullDateBR(
+                              pr.date
+                            )} · ${formatCurrencyBR(pr.unitPrice)}/${item.unit}`,
+                          },
+                        })
+                      }
+                      aria-label={`Excluir preço em ${pr.marketName}`}
+                      className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* History list (purchase_history) */}
         <div>
           <div className="flex items-center gap-2 mb-2.5">
             <History className="w-4 h-4 text-slate-500" />
@@ -273,12 +344,12 @@ export function ItemDetailModal({
               {sortedHistory.map((rec) => (
                 <li
                   key={rec.id}
-                  className="flex items-center justify-between px-3.5 py-2.5 text-sm"
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
-                    <div>
-                      <span className="font-medium text-slate-900">
+                    <div className="min-w-0">
+                      <span className="font-medium text-slate-900 block truncate">
                         {rec.type === 'purchase'
                           ? 'Compra / Reposição'
                           : 'Marcado como acabou'}
@@ -288,21 +359,68 @@ export function ItemDetailModal({
                       </span>
                     </div>
                   </div>
-                  <span
-                    className={`font-mono text-xs font-semibold tabular-nums whitespace-nowrap ${
-                      rec.type === 'purchase' ? 'text-[#059669]' : 'text-[#EF4444]'
-                    }`}
-                  >
-                    {rec.type === 'purchase'
-                      ? `+${formatQuantityBR(rec.quantity)} ${item.unit}`
-                      : 'Zerado'}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`font-mono text-xs font-semibold tabular-nums whitespace-nowrap ${
+                        rec.type === 'purchase'
+                          ? 'text-[#059669]'
+                          : 'text-[#EF4444]'
+                      }`}
+                    >
+                      {rec.type === 'purchase'
+                        ? `+${formatQuantityBR(rec.quantity)} ${item.unit}`
+                        : 'Zerado'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRecordDeleteTarget({
+                          kind: 'history',
+                          id: rec.id,
+                          payload: {
+                            itemName: `${item.name} (${
+                              rec.type === 'purchase'
+                                ? 'Compra / Reposição'
+                                : 'Marcado como acabou'
+                            })`,
+                            details: `${formatFullDateBR(rec.date)}${
+                              rec.type === 'purchase'
+                                ? ` · ${formatQuantityBR(rec.quantity)} ${
+                                    item.unit
+                                  }`
+                                : ''
+                            }`,
+                          },
+                        })
+                      }
+                      aria-label={`Excluir registro de ${formatFullDateBR(
+                        rec.date
+                      )}`}
+                      className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
           )}
         </div>
       </div>
+
+      <ConfirmDeleteSheet
+        target={recordDeleteTarget?.payload ?? null}
+        onCancel={() => setRecordDeleteTarget(null)}
+        onConfirm={() => {
+          if (!recordDeleteTarget) return;
+          if (recordDeleteTarget.kind === 'history') {
+            onDeleteHistoryRecord(item.id, recordDeleteTarget.id);
+          } else {
+            onDeletePriceRecord(recordDeleteTarget.id);
+          }
+          setRecordDeleteTarget(null);
+        }}
+      />
     </BottomSheet>
   );
 }

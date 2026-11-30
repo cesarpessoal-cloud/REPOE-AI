@@ -40,6 +40,8 @@ import {
 import {
   deleteRemoteIgnoredItem,
   deleteRemoteItem,
+  deleteRemotePriceRecord,
+  deleteRemotePurchaseHistoryRecord,
   fetchHouseholdSnapshot,
   isSupabaseConfigured,
   joinOrCreateSupabaseHousehold,
@@ -1273,11 +1275,165 @@ export default function App() {
   };
 
   const handleDeleteFuelRecord = (recordId: string) => {
+    const previousSnapshot = state;
+    const target = state.fuelRecords.find((r) => r.id === recordId);
+
+    commitState((prev) => {
+      const nextFuelRecords = prev.fuelRecords.filter((r) => r.id !== recordId);
+      const nextRefs = { ...prev.fuelReferencePrices };
+
+      if (target) {
+        const currentRef = nextRefs[target.fuelType];
+        if (
+          currentRef != null &&
+          Math.abs(currentRef - target.pricePerLiter) < 0.001
+        ) {
+          const sameTypePrices = nextFuelRecords
+            .filter((r) => r.fuelType === target.fuelType && r.pricePerLiter > 0)
+            .map((r) => r.pricePerLiter);
+          if (sameTypePrices.length > 0) {
+            nextRefs[target.fuelType] = Math.min(...sameTypePrices);
+          } else {
+            delete nextRefs[target.fuelType];
+          }
+        }
+      }
+
+      return {
+        ...prev,
+        fuelRecords: nextFuelRecords,
+        fuelReferencePrices: nextRefs,
+      };
+    });
+
+    showToast(
+      target
+        ? `Abastecimento em "${target.stationName}" excluído.`
+        : 'Registro de abastecimento excluído.',
+      previousSnapshot
+    );
+  };
+
+  const handleDeletePriceRecord = (priceRecordId: string) => {
+    const previousSnapshot = state;
+    const target = state.priceRecords.find((p) => p.id === priceRecordId);
+    if (!target) return;
+
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+
+    commitState((prev) => {
+      const nextPriceRecords = prev.priceRecords.filter(
+        (p) => p.id !== priceRecordId
+      );
+      const remainingForItem = nextPriceRecords
+        .filter((p) => p.itemId === target.itemId && p.unitPrice > 0)
+        .sort((a, b) => a.date.localeCompare(b.date));
+
+      const nextLastPaid =
+        remainingForItem.length > 0
+          ? remainingForItem[remainingForItem.length - 1].unitPrice
+          : null;
+      const nextRef =
+        remainingForItem.length > 0
+          ? Math.min(...remainingForItem.map((r) => r.unitPrice))
+          : null;
+
+      return {
+        ...prev,
+        priceRecords: nextPriceRecords,
+        items: prev.items.map((item) =>
+          item.id === target.itemId
+            ? {
+                ...item,
+                lastPaidPrice: nextLastPaid,
+                referencePrice: nextRef,
+              }
+            : item
+        ),
+      };
+    });
+
+    if (supabaseEnabled && householdId) {
+      syncChainRef.current = syncChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          const res = await deleteRemotePriceRecord(
+            householdId,
+            priceRecordId,
+            memberName
+          );
+          if (!res.ok && res.error) {
+            setSyncError(res.error);
+            showToast(res.error);
+          }
+        });
+    }
+
+    const itemName = state.items.find((i) => i.id === target.itemId)?.name;
+    showToast(
+      itemName
+        ? `Lançamento de "${itemName}" (${target.marketName}) excluído.`
+        : 'Lançamento de compra excluído.',
+      previousSnapshot
+    );
+  };
+
+  const handleDeleteHistoryRecord = (itemId: string, historyId: string) => {
+    const previousSnapshot = state;
+    const targetItem = state.items.find((i) => i.id === itemId);
+    if (!targetItem) return;
+
+    const householdId = state.sync.householdId;
+    const memberName = state.sync.memberName || 'Você';
+
     commitState((prev) => ({
       ...prev,
-      fuelRecords: prev.fuelRecords.filter((r) => r.id !== recordId),
+      items: prev.items.map((item) => {
+        if (item.id !== itemId) return item;
+        const nextHistory = item.history.filter((h) => h.id !== historyId);
+        const remainingPurchases = nextHistory
+          .filter((h) => h.type === 'purchase')
+          .sort((a, b) => a.date.localeCompare(b.date));
+        const latestPurchase =
+          remainingPurchases.length > 0
+            ? remainingPurchases[remainingPurchases.length - 1]
+            : null;
+
+        return {
+          ...item,
+          lastPurchaseDate: latestPurchase
+            ? latestPurchase.date
+            : item.lastPurchaseDate,
+          lastPurchaseQuantity:
+            latestPurchase && latestPurchase.quantity > 0
+              ? latestPurchase.quantity
+              : item.lastPurchaseQuantity,
+          history: nextHistory,
+        };
+      }),
     }));
-    showToast('Registro de abastecimento removido.');
+
+    if (supabaseEnabled && householdId) {
+      syncChainRef.current = syncChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          const res = await deleteRemotePurchaseHistoryRecord(
+            householdId,
+            historyId,
+            memberName
+          );
+          if (!res.ok && res.error) {
+            setSyncError(res.error);
+            showToast(res.error);
+          }
+        });
+    }
+
+    showToast(
+      `Registro do histórico de "${targetItem.name}" excluído.`,
+      previousSnapshot
+    );
   };
 
   const handleUpdateFuelReferencePrice = (
@@ -1583,6 +1739,8 @@ export default function App() {
             onDeleteCasualExpense={handleDeleteCasualExpense}
             onUpdateExtraItem={handleUpdateExtraItem}
             onDeleteExtraItem={handleRemoveExtraItem}
+            onDeletePriceRecord={handleDeletePriceRecord}
+            onDeleteFuelRecord={handleDeleteFuelRecord}
             onConvertExtraToCasual={handleConvertExtraToCasual}
           />
         )}
@@ -1704,7 +1862,11 @@ export default function App() {
       />
 
       <ItemDetailModal
-        item={detailTarget}
+        item={
+          detailTarget
+            ? state.items.find((i) => i.id === detailTarget.id) ?? null
+            : null
+        }
         priceRecords={state.priceRecords}
         onClose={() => setDetailTarget(null)}
         onEdit={(item) => {
@@ -1712,6 +1874,8 @@ export default function App() {
           setFormOpen(true);
         }}
         onDelete={handleDeleteItem}
+        onDeleteHistoryRecord={handleDeleteHistoryRecord}
+        onDeletePriceRecord={handleDeletePriceRecord}
         onMoveToIgnored={handleMoveToIgnored}
         onRestock={(item) => setRestockTarget(item)}
       />

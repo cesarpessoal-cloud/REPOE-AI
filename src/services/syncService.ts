@@ -773,6 +773,92 @@ export async function deleteRemoteIgnoredItem(
     .eq('id', householdId);
 }
 
+export async function deleteRemotePriceRecord(
+  householdId: string,
+  priceRecordId: string,
+  memberName: string
+): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: true };
+
+  const { error: delErr } = await client
+    .from('price_records')
+    .delete()
+    .eq('household_id', householdId)
+    .eq('id', priceRecordId);
+
+  if (delErr) {
+    console.error(
+      '[Repõe Aí / Supabase] Erro ao excluir registro de preço:',
+      delErr
+    );
+    return {
+      ok: false,
+      error: `Falha ao excluir preço no Supabase: ${delErr.message}`,
+    };
+  }
+
+  const { error: hErr } = await client
+    .from('households')
+    .update({
+      last_updated_by: memberName,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', householdId);
+
+  if (hErr) {
+    console.error(
+      '[Repõe Aí / Supabase] Erro ao atualizar metadados da casa:',
+      hErr
+    );
+  }
+
+  return { ok: true };
+}
+
+export async function deleteRemotePurchaseHistoryRecord(
+  householdId: string,
+  historyId: string,
+  memberName: string
+): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: true };
+
+  const { error: delErr } = await client
+    .from('purchase_history')
+    .delete()
+    .eq('household_id', householdId)
+    .eq('id', historyId);
+
+  if (delErr) {
+    console.error(
+      '[Repõe Aí / Supabase] Erro ao excluir registro de histórico:',
+      delErr
+    );
+    return {
+      ok: false,
+      error: `Falha ao excluir histórico no Supabase: ${delErr.message}`,
+    };
+  }
+
+  const { error: hErr } = await client
+    .from('households')
+    .update({
+      last_updated_by: memberName,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', householdId);
+
+  if (hErr) {
+    console.error(
+      '[Repõe Aí / Supabase] Erro ao atualizar metadados da casa:',
+      hErr
+    );
+  }
+
+  return { ok: true };
+}
+
 export function subscribeHouseholdRealtime(
   householdId: string,
   onUpdate: () => void

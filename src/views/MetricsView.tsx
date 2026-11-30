@@ -42,6 +42,10 @@ import {
   getLatestPricesByMarket,
 } from '../utils/pricing';
 import { BottomSheet } from '../components/BottomSheet';
+import {
+  ConfirmDeletePayload,
+  ConfirmDeleteSheet,
+} from '../components/ConfirmDeleteSheet';
 import { PriceComparisonTag } from '../components/PriceComparisonTag';
 import { StatusIndicator } from '../components/StatusIndicator';
 
@@ -64,6 +68,8 @@ interface MetricsViewProps {
     patch: Partial<Omit<ExtraShoppingItem, 'id'>>
   ) => void;
   onDeleteExtraItem: (id: string) => void;
+  onDeletePriceRecord: (priceRecordId: string) => void;
+  onDeleteFuelRecord: (recordId: string) => void;
   onConvertExtraToCasual: (
     extraId: string,
     payload: {
@@ -84,6 +90,7 @@ type SpendingBucket = 'mercado' | 'avulsos' | 'combustivel' | 'outros';
 
 interface SpendingLineItem {
   id: string;
+  rawId: string;
   source: 'pantry_price' | 'casual' | 'extra' | 'fuel';
   name: string;
   categoryLabel: string;
@@ -169,6 +176,8 @@ export function MetricsView({
   onDeleteCasualExpense,
   onUpdateExtraItem,
   onDeleteExtraItem,
+  onDeletePriceRecord,
+  onDeleteFuelRecord,
   onConvertExtraToCasual,
 }: MetricsViewProps) {
   const todayISO = getTodayISO();
@@ -194,6 +203,27 @@ export function MetricsView({
   const [formUnitPrice, setFormUnitPrice] = useState('');
   const [markExtraAsPaid, setMarkExtraAsPaid] = useState(false);
 
+  // Quick delete confirmation sheet state
+  const [deleteTarget, setDeleteTarget] = useState<{
+    kind: 'extra' | 'casual' | 'price' | 'fuel';
+    id: string;
+    payload: ConfirmDeletePayload;
+  } | null>(null);
+
+  const handleConfirmDelete = () => {
+    if (!deleteTarget) return;
+    if (deleteTarget.kind === 'extra') {
+      onDeleteExtraItem(deleteTarget.id);
+    } else if (deleteTarget.kind === 'casual') {
+      onDeleteCasualExpense(deleteTarget.id);
+    } else if (deleteTarget.kind === 'price') {
+      onDeletePriceRecord(deleteTarget.id);
+    } else if (deleteTarget.kind === 'fuel') {
+      onDeleteFuelRecord(deleteTarget.id);
+    }
+    setDeleteTarget(null);
+  };
+
   const fallbackMember = lastUpdatedBy?.trim() || 'Casa';
 
   const itemsById = useMemo(
@@ -213,6 +243,7 @@ export function MetricsView({
       const total = Math.round(pr.unitPrice * qty * 100) / 100;
       lines.push({
         id: `pr-${pr.id}`,
+        rawId: pr.id,
         source: 'pantry_price',
         name: itemName,
         categoryLabel: itemCat,
@@ -236,6 +267,7 @@ export function MetricsView({
           : Math.round(qty * ce.unitPrice * 100) / 100;
       lines.push({
         id: `cas-${ce.id}`,
+        rawId: ce.id,
         source: 'casual',
         name: ce.name,
         categoryLabel: ce.category,
@@ -256,6 +288,7 @@ export function MetricsView({
       const total = Math.round(qty * unitP * 100) / 100;
       lines.push({
         id: `ext-${ex.id}`,
+        rawId: ex.id,
         source: 'extra',
         name: ex.name,
         categoryLabel: ex.category,
@@ -273,6 +306,7 @@ export function MetricsView({
     for (const fr of fuelRecords) {
       lines.push({
         id: `fuel-${fr.id}`,
+        rawId: fr.id,
         source: 'fuel',
         name: fr.fuelType,
         categoryLabel: 'Combustível',
@@ -1144,7 +1178,22 @@ export function MetricsView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteExtraItem(ex.id)}
+                          onClick={() =>
+                            setDeleteTarget({
+                              kind: 'extra',
+                              id: ex.id,
+                              payload: {
+                                itemName: ex.name,
+                                details: `${ex.category} · ${formatQuantityBR(
+                                  ex.quantity
+                                )} ${ex.unit}${
+                                  total !== null
+                                    ? ` · ${formatCurrencyBR(total)}`
+                                    : ''
+                                }`,
+                              },
+                            })
+                          }
                           aria-label={`Excluir ${ex.name}`}
                           className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
                         >
@@ -1199,7 +1248,18 @@ export function MetricsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteCasualExpense(ce.id)}
+                        onClick={() =>
+                          setDeleteTarget({
+                            kind: 'casual',
+                            id: ce.id,
+                            payload: {
+                              itemName: ce.name,
+                              details: `${ce.marketName} · ${formatShortDateBR(
+                                ce.date
+                              )} · ${formatCurrencyBR(ce.totalPrice)}`,
+                            },
+                          })
+                        }
                         aria-label={`Excluir ${ce.name}`}
                         className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
                       >
@@ -1328,7 +1388,7 @@ export function MetricsView({
                                   </span>
                                 </div>
 
-                                <div className="flex items-center gap-2 shrink-0">
+                                <div className="flex items-center gap-1.5 shrink-0">
                                   {refPrice != null &&
                                     refPrice > 0 &&
                                     line.unitPrice > 0 && (
@@ -1338,9 +1398,40 @@ export function MetricsView({
                                         referencePrice={refPrice}
                                       />
                                     )}
-                                  <span className="font-mono font-bold tabular-nums text-slate-800">
+                                  <span className="font-mono font-bold tabular-nums text-slate-800 mr-0.5">
                                     {formatCurrencyBR(line.totalAmount)}
                                   </span>
+                                  {line.source !== 'extra' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const kind =
+                                          line.source === 'pantry_price'
+                                            ? 'price'
+                                            : line.source === 'casual'
+                                            ? 'casual'
+                                            : 'fuel';
+                                        setDeleteTarget({
+                                          kind,
+                                          id: line.rawId,
+                                          payload: {
+                                            itemName: line.name,
+                                            details: `${
+                                              line.establishment
+                                            } · ${formatShortDateBR(
+                                              line.date
+                                            )} · ${formatCurrencyBR(
+                                              line.totalAmount
+                                            )}`,
+                                          },
+                                        });
+                                      }}
+                                      aria-label={`Excluir ${line.name}`}
+                                      className="min-h-[38px] min-w-[38px] rounded-lg text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </li>
                             );
@@ -1808,6 +1899,12 @@ export function MetricsView({
           </div>
         </form>
       </BottomSheet>
+
+      <ConfirmDeleteSheet
+        target={deleteTarget?.payload ?? null}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

@@ -25,6 +25,10 @@ import {
 import { formatQuantityBR, getTodayISO } from '../utils/dates';
 import { calculateForecast } from '../utils/forecast';
 import { analyzeShoppingListSavings, formatCurrencyBR } from '../utils/pricing';
+import {
+  ConfirmDeletePayload,
+  ConfirmDeleteSheet,
+} from '../components/ConfirmDeleteSheet';
 import { PriceComparisonTag } from '../components/PriceComparisonTag';
 
 interface ShoppingListViewProps {
@@ -75,6 +79,10 @@ export function ShoppingListView({
   const [newExtraPrice, setNewExtraPrice] = useState<string>('');
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [editingPriceInput, setEditingPriceInput] = useState<string>('');
+  const [deleteExtraTarget, setDeleteExtraTarget] = useState<{
+    id: string;
+    payload: ConfirmDeletePayload;
+  } | null>(null);
 
   const todayISO = getTodayISO();
 
@@ -731,7 +739,17 @@ export function ShoppingListView({
                         <button
                           type="button"
                           aria-label={`Remover ${extra.name}`}
-                          onClick={() => onRemoveExtraItem(extra.id)}
+                          onClick={() =>
+                            setDeleteExtraTarget({
+                              id: extra.id,
+                              payload: {
+                                itemName: extra.name,
+                                details: `${extra.category} · ${formatQuantityBR(
+                                  extra.quantity
+                                )} ${extra.unit}`,
+                              },
+                            })
+                          }
                           className="min-h-[40px] min-w-[36px] rounded-lg text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -759,6 +777,17 @@ export function ShoppingListView({
           </button>
         </div>
       )}
+
+      <ConfirmDeleteSheet
+        target={deleteExtraTarget?.payload ?? null}
+        onCancel={() => setDeleteExtraTarget(null)}
+        onConfirm={() => {
+          if (deleteExtraTarget) {
+            onRemoveExtraItem(deleteExtraTarget.id);
+            setDeleteExtraTarget(null);
+          }
+        }}
+      />
     </div>
   );
 }

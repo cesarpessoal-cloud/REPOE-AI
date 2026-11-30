@@ -31,6 +31,10 @@ import {
   parseNfceUrlWithFallback,
 } from '../utils/nfce';
 import { BottomSheet } from '../components/BottomSheet';
+import {
+  ConfirmDeletePayload,
+  ConfirmDeleteSheet,
+} from '../components/ConfirmDeleteSheet';
 import { PriceComparisonTag } from '../components/PriceComparisonTag';
 
 interface FuelViewProps {
@@ -131,6 +135,12 @@ export function FuelView({
   // Reference price inline editing
   const [editingRefType, setEditingRefType] = useState<FuelType | null>(null);
   const [editingRefValue, setEditingRefValue] = useState('');
+
+  // Confirm delete state
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: string;
+    payload: ConfirmDeletePayload;
+  } | null>(null);
 
   // Fuel NFC-e reader modal
   const [fuelScannerOpen, setFuelScannerOpen] = useState(false);
@@ -1103,9 +1113,21 @@ export function FuelView({
 
                     <button
                       type="button"
-                      onClick={() => onDeleteFuelRecord(rec.id)}
+                      onClick={() =>
+                        setDeleteTarget({
+                          id: rec.id,
+                          payload: {
+                            itemName: `${rec.stationName} · ${rec.fuelType}`,
+                            details: `${formatShortDateBR(
+                              rec.date
+                            )} · ${formatQuantityBR(rec.liters)} L · ${formatCurrencyBR(
+                              rec.totalAmount
+                            )}`,
+                          },
+                        })
+                      }
                       aria-label={`Remover abastecimento em ${rec.stationName}`}
-                      className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors shrink-0"
+                      className="min-h-[44px] min-w-[44px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -1285,6 +1307,17 @@ export function FuelView({
           )}
         </div>
       </BottomSheet>
+
+      <ConfirmDeleteSheet
+        target={deleteTarget?.payload ?? null}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (deleteTarget) {
+            onDeleteFuelRecord(deleteTarget.id);
+            setDeleteTarget(null);
+          }
+        }}
+      />
     </div>
   );
 }
