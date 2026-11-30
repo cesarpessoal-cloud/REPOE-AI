@@ -47,6 +47,7 @@ export interface PriceRecord {
   unitPrice: number;
   quantity: number;
   date: string; // YYYY-MM-DD
+  addedBy?: string;
 }
 
 export interface IgnoredItem {
@@ -68,6 +69,7 @@ export interface CasualExpense {
   unitPrice: number;
   totalPrice: number;
   date: string; // YYYY-MM-DD
+  addedBy?: string;
 }
 
 export interface ExtraShoppingItem {
@@ -78,6 +80,9 @@ export interface ExtraShoppingItem {
   unit: Unit;
   checked: boolean;
   addedAt: string; // YYYY-MM-DD
+  unitPrice?: number | null;
+  marketName?: string;
+  addedBy?: string;
 }
 
 export interface ItemForecast {

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArchiveRestore,
-  BarChart3,
   Cloud,
   Fuel,
   HardDrive,
@@ -11,6 +10,7 @@ import {
   ShoppingCart,
   Undo2,
   Users,
+  Wallet,
 } from 'lucide-react';
 import {
   AppTab,
@@ -788,20 +788,28 @@ export default function App() {
     category: Category;
     quantity: number;
     unit: Unit;
+    unitPrice?: number | null;
   }) => {
-    const extra: ExtraShoppingItem = {
-      id: generateId('extra'),
-      name: payload.name,
-      category: payload.category,
-      quantity: payload.quantity,
-      unit: payload.unit,
-      checked: false,
-      addedAt: todayISO,
-    };
-    commitState((prev) => ({
-      ...prev,
-      extraItems: [...prev.extraItems, extra],
-    }));
+    commitState((prev) => {
+      const extra: ExtraShoppingItem = {
+        id: generateId('extra'),
+        name: payload.name,
+        category: payload.category,
+        quantity: payload.quantity,
+        unit: payload.unit,
+        unitPrice:
+          payload.unitPrice != null && payload.unitPrice > 0
+            ? payload.unitPrice
+            : null,
+        checked: false,
+        addedAt: todayISO,
+        addedBy: prev.sync.memberName || 'Você',
+      };
+      return {
+        ...prev,
+        extraItems: [...prev.extraItems, extra],
+      };
+    });
     showToast(`"${payload.name}" incluído na lista.`);
   };
 
@@ -823,11 +831,107 @@ export default function App() {
     }));
   };
 
+  const handleUpdateExtraItem = (
+    extraId: string,
+    patch: Partial<Omit<ExtraShoppingItem, 'id'>>
+  ) => {
+    commitState((prev) => ({
+      ...prev,
+      extraItems: prev.extraItems.map((e) =>
+        e.id === extraId ? { ...e, ...patch } : e
+      ),
+    }));
+    showToast('Item avulso atualizado e sincronizado.');
+  };
+
   const handleRemoveExtraItem = (extraId: string) => {
+    const previousSnapshot = state;
+    const target = state.extraItems.find((e) => e.id === extraId);
     commitState((prev) => ({
       ...prev,
       extraItems: prev.extraItems.filter((e) => e.id !== extraId),
     }));
+    showToast(
+      target ? `"${target.name}" removido.` : 'Item avulso removido.',
+      previousSnapshot
+    );
+  };
+
+  const handleAddCasualExpense = (
+    payload: Omit<CasualExpense, 'id' | 'addedBy'>
+  ) => {
+    commitState((prev) => {
+      const entry: CasualExpense = {
+        ...payload,
+        id: generateId('cas'),
+        addedBy: prev.sync.memberName || 'Você',
+      };
+      return {
+        ...prev,
+        casualExpenses: [entry, ...prev.casualExpenses],
+      };
+    });
+    showToast(`Gasto avulso "${payload.name}" salvo e sincronizado.`);
+  };
+
+  const handleUpdateCasualExpense = (
+    id: string,
+    patch: Partial<Omit<CasualExpense, 'id'>>
+  ) => {
+    commitState((prev) => ({
+      ...prev,
+      casualExpenses: prev.casualExpenses.map((ce) =>
+        ce.id === id ? { ...ce, ...patch } : ce
+      ),
+    }));
+    showToast('Gasto avulso atualizado e sincronizado.');
+  };
+
+  const handleDeleteCasualExpense = (id: string) => {
+    const previousSnapshot = state;
+    const target = state.casualExpenses.find((ce) => ce.id === id);
+    commitState((prev) => ({
+      ...prev,
+      casualExpenses: prev.casualExpenses.filter((ce) => ce.id !== id),
+    }));
+    showToast(
+      target ? `"${target.name}" excluído.` : 'Gasto avulso excluído.',
+      previousSnapshot
+    );
+  };
+
+  const handleConvertExtraToCasual = (
+    extraId: string,
+    payload: {
+      name: string;
+      category: Category;
+      quantity: number;
+      unit: Unit;
+      marketName: string;
+      unitPrice: number;
+      date: string;
+    }
+  ) => {
+    commitState((prev) => {
+      const entry: CasualExpense = {
+        id: generateId('cas'),
+        name: payload.name,
+        category: payload.category,
+        marketName: payload.marketName,
+        quantity: payload.quantity,
+        unit: payload.unit,
+        unitPrice: payload.unitPrice,
+        totalPrice: Math.round(payload.quantity * payload.unitPrice * 100) / 100,
+        date: payload.date,
+        addedBy: prev.sync.memberName || 'Você',
+      };
+      return {
+        ...prev,
+        extraItems: prev.extraItems.filter((e) => e.id !== extraId),
+        casualExpenses: [entry, ...prev.casualExpenses],
+      };
+    });
+    showToast(`"${payload.name}" registrado no histórico financeiro.`);
   };
 
   const handleFinalizePurchase = () => {
@@ -844,41 +948,80 @@ export default function App() {
       const checkedSet = new Set(checkedAutoIds);
       const nextQuantities = { ...prev.pantryQuantities };
       checkedAutoIds.forEach((id) => delete nextQuantities[id]);
+      const member = prev.sync.memberName || 'Você';
+
+      const newPriceRecordsFromList: PriceRecord[] = [];
+      const newCasualFromExtras: CasualExpense[] = [];
+
+      const nextItems = prev.items.map((item) => {
+        if (!checkedSet.has(item.id)) return item;
+        const boughtQty =
+          prev.pantryQuantities[item.id] ??
+          (item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1);
+
+        if (item.lastPaidPrice != null && item.lastPaidPrice > 0) {
+          newPriceRecordsFromList.push({
+            id: generateId('pr'),
+            itemId: item.id,
+            marketName: 'Lista de Compras',
+            unitPrice: item.lastPaidPrice,
+            quantity: boughtQty,
+            date: todayISO,
+            addedBy: member,
+          });
+        }
+
+        const nextRefPrice =
+          item.lastPaidPrice != null && item.lastPaidPrice > 0
+            ? item.referencePrice != null && item.referencePrice > 0
+              ? Math.min(item.referencePrice, item.lastPaidPrice)
+              : item.lastPaidPrice
+            : item.referencePrice ?? null;
+
+        return {
+          ...item,
+          currentQuantity: boughtQty,
+          lastPurchaseQuantity: boughtQty,
+          lastPurchaseDate: todayISO,
+          manuallyOutOfStock: false,
+          referencePrice: nextRefPrice,
+          history: [
+            ...item.history,
+            {
+              id: generateId('pur'),
+              date: todayISO,
+              quantity: boughtQty,
+              type: 'purchase' as const,
+            },
+          ],
+        };
+      });
+
+      for (const ex of prev.extraItems) {
+        if (ex.checked && ex.unitPrice != null && ex.unitPrice > 0) {
+          newCasualFromExtras.push({
+            id: generateId('cas'),
+            name: ex.name,
+            category: ex.category,
+            marketName: ex.marketName?.trim() || 'Lista de Compras',
+            quantity: ex.quantity > 0 ? ex.quantity : 1,
+            unit: ex.unit,
+            unitPrice: ex.unitPrice,
+            totalPrice:
+              Math.round((ex.quantity > 0 ? ex.quantity : 1) * ex.unitPrice * 100) /
+              100,
+            date: todayISO,
+            addedBy: ex.addedBy || member,
+          });
+        }
+      }
 
       return {
         ...prev,
-        items: prev.items.map((item) => {
-          if (!checkedSet.has(item.id)) return item;
-          const boughtQty =
-            prev.pantryQuantities[item.id] ??
-            (item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1);
-
-          const nextRefPrice =
-            item.lastPaidPrice != null && item.lastPaidPrice > 0
-              ? item.referencePrice != null && item.referencePrice > 0
-                ? Math.min(item.referencePrice, item.lastPaidPrice)
-                : item.lastPaidPrice
-              : item.referencePrice ?? null;
-
-          return {
-            ...item,
-            currentQuantity: boughtQty,
-            lastPurchaseQuantity: boughtQty,
-            lastPurchaseDate: todayISO,
-            manuallyOutOfStock: false,
-            referencePrice: nextRefPrice,
-            history: [
-              ...item.history,
-              {
-                id: generateId('pur'),
-                date: todayISO,
-                quantity: boughtQty,
-                type: 'purchase',
-              },
-            ],
-          };
-        }),
+        items: nextItems,
         extraItems: prev.extraItems.filter((e) => !e.checked),
+        priceRecords: [...prev.priceRecords, ...newPriceRecordsFromList],
+        casualExpenses: [...prev.casualExpenses, ...newCasualFromExtras],
         checkedPantryIds: prev.checkedPantryIds.filter(
           (id) => !checkedSet.has(id)
         ),
@@ -968,6 +1111,7 @@ export default function App() {
               unitPrice,
               quantity: qty,
               date: purchaseDate,
+              addedBy: prev.sync.memberName || 'Você',
             });
           }
         } else if (line.triageAction === 'add_routine') {
@@ -1010,6 +1154,7 @@ export default function App() {
               unitPrice,
               quantity: qty,
               date: purchaseDate,
+              addedBy: prev.sync.memberName || 'Você',
             });
           }
         } else if (line.triageAction === 'casual') {
@@ -1028,6 +1173,7 @@ export default function App() {
             unitPrice,
             totalPrice: Math.round(qty * unitPrice * 100) / 100,
             date: purchaseDate,
+            addedBy: prev.sync.memberName || 'Você',
           });
         } else if (line.triageAction === 'ignore') {
           const norm = normalizeProductName(line.rawName);
@@ -1228,7 +1374,7 @@ export default function App() {
       shortLabel: 'Combust.',
       icon: Fuel,
     },
-    { id: 'metricas', label: 'Métricas', shortLabel: 'Métricas', icon: BarChart3 },
+    { id: 'metricas', label: 'Finanças', shortLabel: 'Finanças', icon: Wallet },
   ];
 
   return (
@@ -1428,7 +1574,16 @@ export default function App() {
             items={state.items}
             priceRecords={state.priceRecords}
             casualExpenses={state.casualExpenses}
+            extraItems={state.extraItems}
+            fuelRecords={state.fuelRecords}
+            lastUpdatedBy={state.sync.lastUpdatedBy || state.sync.memberName}
             onSelectItem={(item) => setDetailTarget(item)}
+            onAddCasualExpense={handleAddCasualExpense}
+            onUpdateCasualExpense={handleUpdateCasualExpense}
+            onDeleteCasualExpense={handleDeleteCasualExpense}
+            onUpdateExtraItem={handleUpdateExtraItem}
+            onDeleteExtraItem={handleRemoveExtraItem}
+            onConvertExtraToCasual={handleConvertExtraToCasual}
           />
         )}
       </main>

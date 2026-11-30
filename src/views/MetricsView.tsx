@@ -1,11 +1,34 @@
+import { useMemo, useState } from 'react';
 import {
   CalendarClock,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Fuel,
   History,
+  Pencil,
   PiggyBank,
+  Plus,
+  ReceiptText,
+  Search,
   ShoppingBag,
+  Trash2,
+  TrendingDown,
   TrendingUp,
+  Wallet,
+  X,
 } from 'lucide-react';
-import { CasualExpense, PantryItem, PriceRecord } from '../types';
+import {
+  CATEGORIES,
+  CasualExpense,
+  Category,
+  ExtraShoppingItem,
+  FuelRecord,
+  PantryItem,
+  PriceRecord,
+  UNITS,
+  Unit,
+} from '../types';
 import {
   formatFullDateBR,
   formatQuantityBR,
@@ -18,38 +41,629 @@ import {
   formatCurrencyBR,
   getLatestPricesByMarket,
 } from '../utils/pricing';
+import { BottomSheet } from '../components/BottomSheet';
+import { PriceComparisonTag } from '../components/PriceComparisonTag';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface MetricsViewProps {
   items: PantryItem[];
   priceRecords: PriceRecord[];
   casualExpenses: CasualExpense[];
+  extraItems: ExtraShoppingItem[];
+  fuelRecords: FuelRecord[];
+  lastUpdatedBy?: string | null;
   onSelectItem: (item: PantryItem) => void;
+  onAddCasualExpense: (payload: Omit<CasualExpense, 'id' | 'addedBy'>) => void;
+  onUpdateCasualExpense: (
+    id: string,
+    patch: Partial<Omit<CasualExpense, 'id'>>
+  ) => void;
+  onDeleteCasualExpense: (id: string) => void;
+  onUpdateExtraItem: (
+    id: string,
+    patch: Partial<Omit<ExtraShoppingItem, 'id'>>
+  ) => void;
+  onDeleteExtraItem: (id: string) => void;
+  onConvertExtraToCasual: (
+    extraId: string,
+    payload: {
+      name: string;
+      category: Category;
+      quantity: number;
+      unit: Unit;
+      marketName: string;
+      unitPrice: number;
+      date: string;
+    }
+  ) => void;
+}
+
+type HistoryFilterTab = 'all' | 'receipts' | 'casual';
+
+type SpendingBucket = 'mercado' | 'avulsos' | 'combustivel' | 'outros';
+
+interface SpendingLineItem {
+  id: string;
+  source: 'pantry_price' | 'casual' | 'extra' | 'fuel';
+  name: string;
+  categoryLabel: string;
+  establishment: string;
+  date: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  totalAmount: number;
+  bucket: SpendingBucket;
+  addedBy: string;
+  pantryItem?: PantryItem;
+}
+
+interface PurchaseGroup {
+  id: string;
+  establishment: string;
+  date: string;
+  addedBy: string;
+  kind: 'mercado' | 'combustivel';
+  totalAmount: number;
+  lines: SpendingLineItem[];
+}
+
+type EditModalTarget =
+  | { kind: 'new_casual' }
+  | { kind: 'casual'; entry: CasualExpense }
+  | { kind: 'extra'; entry: ExtraShoppingItem };
+
+const MONTH_NAMES_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function formatMonthLabel(monthKey: string): string {
+  if (monthKey === 'all') return 'Todo o período';
+  const [y, m] = monthKey.split('-').map(Number);
+  if (!y || !m || m < 1 || m > 12) return monthKey;
+  return `${MONTH_NAMES_PT[m - 1]} / ${y}`;
+}
+
+function formatShortMonthLabel(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  if (!y || !m || m < 1 || m > 12) return monthKey;
+  return `${MONTH_NAMES_PT[m - 1].slice(0, 3).toLowerCase()}/${y}`;
+}
+
+function getPreviousMonthKey(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  if (!y || !m) return monthKey;
+  if (m === 1) return `${y - 1}-12`;
+  return `${y}-${String(m - 1).padStart(2, '0')}`;
 }
 
 export function MetricsView({
   items,
   priceRecords,
   casualExpenses,
+  extraItems,
+  fuelRecords,
+  lastUpdatedBy,
   onSelectItem,
+  onAddCasualExpense,
+  onUpdateCasualExpense,
+  onDeleteCasualExpense,
+  onUpdateExtraItem,
+  onDeleteExtraItem,
+  onConvertExtraToCasual,
 }: MetricsViewProps) {
   const todayISO = getTodayISO();
+  const currentMonthKey = todayISO.slice(0, 7);
+
+  const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
+  const [selectedEstablishment, setSelectedEstablishment] =
+    useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilterTab>('all');
+  const [expandedGroupIds, setExpandedGroupIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  // Edit / Create modal state for Avulsos (casual_expenses & extra_items)
+  const [editTarget, setEditTarget] = useState<EditModalTarget | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formCategory, setFormCategory] = useState<Category>('Outros');
+  const [formMarket, setFormMarket] = useState('');
+  const [formDate, setFormDate] = useState(todayISO);
+  const [formQty, setFormQty] = useState('1');
+  const [formUnit, setFormUnit] = useState<Unit>('un');
+  const [formUnitPrice, setFormUnitPrice] = useState('');
+  const [markExtraAsPaid, setMarkExtraAsPaid] = useState(false);
+
+  const fallbackMember = lastUpdatedBy?.trim() || 'Casa';
+
+  const itemsById = useMemo(
+    () => new Map(items.map((item) => [item.id, item])),
+    [items]
+  );
+
+  // Build unified normalized spending lines across all household synced sources
+  const allSpendingLines = useMemo<SpendingLineItem[]>(() => {
+    const lines: SpendingLineItem[] = [];
+
+    for (const pr of priceRecords) {
+      const pantryItem = itemsById.get(pr.itemId);
+      const itemName = pantryItem?.name || 'Item da despensa';
+      const itemCat = pantryItem?.category || 'Mercearia';
+      const qty = pr.quantity > 0 ? pr.quantity : 1;
+      const total = Math.round(pr.unitPrice * qty * 100) / 100;
+      lines.push({
+        id: `pr-${pr.id}`,
+        source: 'pantry_price',
+        name: itemName,
+        categoryLabel: itemCat,
+        establishment: pr.marketName.trim() || 'Supermercado',
+        date: pr.date,
+        quantity: qty,
+        unit: pantryItem?.unit || 'un',
+        unitPrice: pr.unitPrice,
+        totalAmount: total,
+        bucket: itemCat === 'Outros' ? 'outros' : 'mercado',
+        addedBy: pr.addedBy || fallbackMember,
+        pantryItem,
+      });
+    }
+
+    for (const ce of casualExpenses) {
+      const qty = ce.quantity > 0 ? ce.quantity : 1;
+      const total =
+        ce.totalPrice > 0
+          ? ce.totalPrice
+          : Math.round(qty * ce.unitPrice * 100) / 100;
+      lines.push({
+        id: `cas-${ce.id}`,
+        source: 'casual',
+        name: ce.name,
+        categoryLabel: ce.category,
+        establishment: ce.marketName.trim() || 'Compra avulsa',
+        date: ce.date,
+        quantity: qty,
+        unit: ce.unit,
+        unitPrice: ce.unitPrice,
+        totalAmount: total,
+        bucket: ce.category === 'Outros' ? 'outros' : 'avulsos',
+        addedBy: ce.addedBy || fallbackMember,
+      });
+    }
+
+    for (const ex of extraItems) {
+      const qty = ex.quantity > 0 ? ex.quantity : 1;
+      const unitP = ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
+      const total = Math.round(qty * unitP * 100) / 100;
+      lines.push({
+        id: `ext-${ex.id}`,
+        source: 'extra',
+        name: ex.name,
+        categoryLabel: ex.category,
+        establishment: ex.marketName?.trim() || 'Lista de compras (avulso)',
+        date: ex.addedAt || todayISO,
+        quantity: qty,
+        unit: ex.unit,
+        unitPrice: unitP,
+        totalAmount: total,
+        bucket: ex.category === 'Outros' ? 'outros' : 'avulsos',
+        addedBy: ex.addedBy || fallbackMember,
+      });
+    }
+
+    for (const fr of fuelRecords) {
+      lines.push({
+        id: `fuel-${fr.id}`,
+        source: 'fuel',
+        name: fr.fuelType,
+        categoryLabel: 'Combustível',
+        establishment: fr.stationName.trim() || 'Posto de combustível',
+        date: fr.date,
+        quantity: fr.liters,
+        unit: 'L',
+        unitPrice: fr.pricePerLiter,
+        totalAmount: fr.totalAmount,
+        bucket: 'combustivel',
+        addedBy: fallbackMember,
+      });
+    }
+
+    return lines;
+  }, [
+    priceRecords,
+    casualExpenses,
+    extraItems,
+    fuelRecords,
+    itemsById,
+    fallbackMember,
+    todayISO,
+  ]);
+
+  // Distinct available months & establishments for filters
+  const monthOptions = useMemo(() => {
+    const set = new Set<string>([
+      currentMonthKey,
+      getPreviousMonthKey(currentMonthKey),
+    ]);
+    for (const line of allSpendingLines) {
+      if (line.date && line.date.length >= 7) {
+        set.add(line.date.slice(0, 7));
+      }
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [allSpendingLines, currentMonthKey]);
+
+  const establishmentOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const line of allSpendingLines) {
+      if (line.establishment) set.add(line.establishment);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [allSpendingLines]);
+
+  const normalizedSearch = normalizeText(searchQuery);
+
+  const matchesNonMonthFilters = (line: SpendingLineItem) => {
+    if (
+      selectedEstablishment !== 'all' &&
+      line.establishment !== selectedEstablishment
+    ) {
+      return false;
+    }
+    if (normalizedSearch) {
+      const hay = normalizeText(
+        `${line.name} ${line.categoryLabel} ${line.establishment}`
+      );
+      if (!hay.includes(normalizedSearch)) return false;
+    }
+    return true;
+  };
+
+  const filteredLines = useMemo(
+    () =>
+      allSpendingLines.filter((line) => {
+        if (
+          selectedMonth !== 'all' &&
+          !line.date.startsWith(`${selectedMonth}-`)
+        ) {
+          return false;
+        }
+        return matchesNonMonthFilters(line);
+      }),
+    [allSpendingLines, selectedMonth, selectedEstablishment, normalizedSearch]
+  );
+
+  // Previous month total for comparison (respecting establishment/search filters when a specific month is selected)
+  const previousMonthKey =
+    selectedMonth === 'all' ? null : getPreviousMonthKey(selectedMonth);
+
+  const previousMonthTotal = useMemo(() => {
+    if (!previousMonthKey) return 0;
+    return allSpendingLines
+      .filter(
+        (line) =>
+          line.date.startsWith(`${previousMonthKey}-`) &&
+          matchesNonMonthFilters(line)
+      )
+      .reduce((acc, line) => acc + line.totalAmount, 0);
+  }, [
+    allSpendingLines,
+    previousMonthKey,
+    selectedEstablishment,
+    normalizedSearch,
+  ]);
+
+  // Monthly breakdown by 4 requested categories
+  const categoryBreakdown = useMemo(() => {
+    const totals: Record<SpendingBucket, { amount: number; count: number }> = {
+      mercado: { amount: 0, count: 0 },
+      avulsos: { amount: 0, count: 0 },
+      combustivel: { amount: 0, count: 0 },
+      outros: { amount: 0, count: 0 },
+    };
+
+    for (const line of filteredLines) {
+      totals[line.bucket].amount += line.totalAmount;
+      totals[line.bucket].count += 1;
+    }
+
+    const grandTotal =
+      Math.round(
+        (totals.mercado.amount +
+          totals.avulsos.amount +
+          totals.combustivel.amount +
+          totals.outros.amount) *
+          100
+      ) / 100;
+
+    const rows: Array<{
+      id: SpendingBucket;
+      label: string;
+      amount: number;
+      count: number;
+      percent: number;
+      barColor: string;
+    }> = [
+      {
+        id: 'mercado',
+        label: 'Mercado / Despensa',
+        amount: Math.round(totals.mercado.amount * 100) / 100,
+        count: totals.mercado.count,
+        percent:
+          grandTotal > 0
+            ? Math.round((totals.mercado.amount / grandTotal) * 100)
+            : 0,
+        barColor: 'bg-[#10B981]',
+      },
+      {
+        id: 'avulsos',
+        label: 'Itens Avulsos / Fora da Rotina',
+        amount: Math.round(totals.avulsos.amount * 100) / 100,
+        count: totals.avulsos.count,
+        percent:
+          grandTotal > 0
+            ? Math.round((totals.avulsos.amount / grandTotal) * 100)
+            : 0,
+        barColor: 'bg-[#F59E0B]',
+      },
+      {
+        id: 'combustivel',
+        label: 'Combustível',
+        amount: Math.round(totals.combustivel.amount * 100) / 100,
+        count: totals.combustivel.count,
+        percent:
+          grandTotal > 0
+            ? Math.round((totals.combustivel.amount / grandTotal) * 100)
+            : 0,
+        barColor: 'bg-slate-800',
+      },
+      {
+        id: 'outros',
+        label: 'Outros',
+        amount: Math.round(totals.outros.amount * 100) / 100,
+        count: totals.outros.count,
+        percent:
+          grandTotal > 0
+            ? Math.round((totals.outros.amount / grandTotal) * 100)
+            : 0,
+        barColor: 'bg-slate-400',
+      },
+    ];
+
+    return { grandTotal, rows };
+  }, [filteredLines]);
+
+  const monthDiff =
+    previousMonthKey !== null
+      ? Math.round((categoryBreakdown.grandTotal - previousMonthTotal) * 100) /
+        100
+      : null;
+
+  const monthDiffPct =
+    previousMonthKey !== null && previousMonthTotal > 0
+      ? Math.round(
+          ((categoryBreakdown.grandTotal - previousMonthTotal) /
+            previousMonthTotal) *
+            100
+        )
+      : null;
+
+  // Quick product search summary metrics
+  const searchSummary = useMemo(() => {
+    if (!normalizedSearch) return null;
+    const totalSpent =
+      Math.round(
+        filteredLines.reduce((acc, l) => acc + l.totalAmount, 0) * 100
+      ) / 100;
+    const totalQty =
+      Math.round(
+        filteredLines.reduce((acc, l) => acc + l.quantity, 0) * 100
+      ) / 100;
+    return {
+      count: filteredLines.length,
+      totalSpent,
+      totalQty,
+    };
+  }, [normalizedSearch, filteredLines]);
+
+  // Filtered individual casual / out-of-routine records (both casualExpenses and extraItems)
+  const filteredCasualExpenses = useMemo(
+    () =>
+      casualExpenses
+        .filter((ce) => {
+          if (
+            selectedMonth !== 'all' &&
+            !ce.date.startsWith(`${selectedMonth}-`)
+          ) {
+            return false;
+          }
+          const est = ce.marketName.trim() || 'Compra avulsa';
+          if (
+            selectedEstablishment !== 'all' &&
+            est !== selectedEstablishment
+          ) {
+            return false;
+          }
+          if (normalizedSearch) {
+            const hay = normalizeText(`${ce.name} ${ce.category} ${est}`);
+            if (!hay.includes(normalizedSearch)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => b.date.localeCompare(a.date)),
+    [casualExpenses, selectedMonth, selectedEstablishment, normalizedSearch]
+  );
+
+  const filteredExtraItems = useMemo(
+    () =>
+      extraItems
+        .filter((ex) => {
+          const exDate = ex.addedAt || todayISO;
+          if (
+            selectedMonth !== 'all' &&
+            !exDate.startsWith(`${selectedMonth}-`)
+          ) {
+            return false;
+          }
+          const est = ex.marketName?.trim() || 'Lista de compras (avulso)';
+          if (
+            selectedEstablishment !== 'all' &&
+            est !== selectedEstablishment
+          ) {
+            return false;
+          }
+          if (normalizedSearch) {
+            const hay = normalizeText(`${ex.name} ${ex.category} ${est}`);
+            if (!hay.includes(normalizedSearch)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => (b.addedAt || '').localeCompare(a.addedAt || '')),
+    [
+      extraItems,
+      selectedMonth,
+      selectedEstablishment,
+      normalizedSearch,
+      todayISO,
+    ]
+  );
+
+  // Confirmed purchases / receipts grouped by (date + establishment + kind)
+  const purchaseGroups = useMemo<PurchaseGroup[]>(() => {
+    const groupsMap = new Map<string, PurchaseGroup>();
+
+    for (const line of filteredLines) {
+      if (line.source === 'extra') continue; // extra_items live in the dedicated Avulsos list until registered as paid
+      const kind: 'mercado' | 'combustivel' =
+        line.source === 'fuel' ? 'combustivel' : 'mercado';
+      const key = `${kind}::${line.date}::${normalizeText(line.establishment)}`;
+      const existing = groupsMap.get(key);
+      if (existing) {
+        existing.lines.push(line);
+        existing.totalAmount =
+          Math.round((existing.totalAmount + line.totalAmount) * 100) / 100;
+        if (existing.addedBy === 'Casa' && line.addedBy !== 'Casa') {
+          existing.addedBy = line.addedBy;
+        }
+      } else {
+        groupsMap.set(key, {
+          id: key,
+          establishment: line.establishment,
+          date: line.date,
+          addedBy: line.addedBy,
+          kind,
+          totalAmount: line.totalAmount,
+          lines: [line],
+        });
+      }
+    }
+
+    return Array.from(groupsMap.values()).sort((a, b) =>
+      b.date.localeCompare(a.date)
+    );
+  }, [filteredLines]);
+
+  // Product-level simple price comparison (products with referencePrice OR 2+ purchases)
+  const productPriceComparisons = useMemo(() => {
+    const rows: Array<{
+      item: PantryItem;
+      lastPaidPrice: number;
+      lastMarket: string | null;
+      lastDate: string | null;
+      minPrice: number;
+      cheapestMarket: string | null;
+      recordsCount: number;
+    }> = [];
+
+    for (const item of items) {
+      const recs = priceRecords
+        .filter((r) => r.itemId === item.id && r.unitPrice > 0)
+        .sort((a, b) => a.date.localeCompare(b.date));
+
+      const hasRef = item.referencePrice != null && item.referencePrice > 0;
+      const hasMultiplePurchases = recs.length >= 2;
+      if (!hasRef && !hasMultiplePurchases) continue;
+
+      const latestRec = recs[recs.length - 1];
+      const lastPaidPrice =
+        item.lastPaidPrice != null && item.lastPaidPrice > 0
+          ? item.lastPaidPrice
+          : latestRec?.unitPrice ?? 0;
+
+      if (lastPaidPrice <= 0) continue;
+
+      const recordPrices = recs.map((r) => r.unitPrice);
+      const minFromRecords =
+        recordPrices.length > 0 ? Math.min(...recordPrices) : lastPaidPrice;
+      const minPrice = hasRef
+        ? Math.min(item.referencePrice as number, minFromRecords)
+        : minFromRecords;
+
+      const cheapestRec = recs.find(
+        (r) => Math.abs(r.unitPrice - minFromRecords) < 0.005
+      );
+
+      rows.push({
+        item,
+        lastPaidPrice,
+        lastMarket: latestRec?.marketName ?? null,
+        lastDate: latestRec?.date ?? null,
+        minPrice,
+        cheapestMarket: cheapestRec?.marketName ?? null,
+        recordsCount: recs.length,
+      });
+    }
+
+    return rows.sort((a, b) => {
+      const diffA = Math.abs(a.lastPaidPrice - a.minPrice);
+      const diffB = Math.abs(b.lastPaidPrice - b.minPrice);
+      return diffB - diffA;
+    });
+  }, [items, priceRecords]);
+
+  // Existing Market Basket Savings + Pantry Forecasts
+  const allPantryComparison = analyzeShoppingListSavings(
+    items.map((item) => ({
+      item,
+      quantity: item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1,
+    })),
+    priceRecords
+  );
 
   const itemsWithForecast = items.map((item) => ({
     item,
     forecast: calculateForecast(item, todayISO),
   }));
 
-  // 1. Próximos 7 dias
   const next7Days = itemsWithForecast
     .filter(({ forecast }) => forecast.daysRemaining <= 7)
     .sort((a, b) => a.forecast.daysRemaining - b.forecast.daysRemaining);
 
-  // 2. Itens com maior giro
   const highTurnover = [...itemsWithForecast]
     .sort((a, b) => {
-      const cycleA = a.forecast.averageIntervalDays ?? a.forecast.expectedCycleDays;
-      const cycleB = b.forecast.averageIntervalDays ?? b.forecast.expectedCycleDays;
+      const cycleA =
+        a.forecast.averageIntervalDays ?? a.forecast.expectedCycleDays;
+      const cycleB =
+        b.forecast.averageIntervalDays ?? b.forecast.expectedCycleDays;
       if (cycleA !== cycleB) return cycleA - cycleB;
       return b.forecast.purchaseCount - a.forecast.purchaseCount;
     })
@@ -63,38 +677,686 @@ export function MetricsView({
     )
   );
 
-  // 3. Comparador de Economia entre todos os itens com preços em 2+ mercados
-  const allPantryComparison = analyzeShoppingListSavings(
-    items.map((item) => ({
-      item,
-      quantity: item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1,
-    })),
-    priceRecords
-  );
+  // Modal helpers for adding/editing Avulsos
+  const openNewCasualModal = () => {
+    setEditTarget({ kind: 'new_casual' });
+    setFormName('');
+    setFormCategory('Outros');
+    setFormMarket('');
+    setFormDate(todayISO);
+    setFormQty('1');
+    setFormUnit('un');
+    setFormUnitPrice('');
+    setMarkExtraAsPaid(false);
+  };
 
-  // 4. Gastos avulsos (fora da rotina)
-  const totalCasualSpent = casualExpenses.reduce(
-    (acc, c) => acc + c.totalPrice,
-    0
-  );
-  const recentCasual = [...casualExpenses]
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 8);
+  const openEditCasualModal = (entry: CasualExpense) => {
+    setEditTarget({ kind: 'casual', entry });
+    setFormName(entry.name);
+    setFormCategory(entry.category);
+    setFormMarket(entry.marketName);
+    setFormDate(entry.date);
+    setFormQty(String(entry.quantity));
+    setFormUnit(entry.unit);
+    setFormUnitPrice(entry.unitPrice > 0 ? String(entry.unitPrice) : '');
+    setMarkExtraAsPaid(false);
+  };
 
-  // 5. Histórico recente (últimas 12 movimentações)
-  const recentEvents = items
-    .flatMap((item) =>
-      item.history.map((rec) => ({
-        item,
-        record: rec,
-      }))
-    )
-    .sort((a, b) => b.record.date.localeCompare(a.record.date))
-    .slice(0, 12);
+  const openEditExtraModal = (
+    entry: ExtraShoppingItem,
+    defaultPaid = false
+  ) => {
+    setEditTarget({ kind: 'extra', entry });
+    setFormName(entry.name);
+    setFormCategory(entry.category);
+    setFormMarket(entry.marketName || '');
+    setFormDate(entry.addedAt || todayISO);
+    setFormQty(String(entry.quantity));
+    setFormUnit(entry.unit);
+    setFormUnitPrice(
+      entry.unitPrice != null && entry.unitPrice > 0
+        ? String(entry.unitPrice)
+        : ''
+    );
+    setMarkExtraAsPaid(defaultPaid);
+  };
+
+  const handleSaveModal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget) return;
+    const cleanName = formName.trim();
+    if (!cleanName) return;
+
+    const qty = Math.max(0.01, Number(formQty.replace(',', '.')) || 1);
+    const unitPrice = Math.max(
+      0,
+      Number(formUnitPrice.replace(',', '.')) || 0
+    );
+    const totalPrice = Math.round(qty * unitPrice * 100) / 100;
+    const marketName = formMarket.trim() || 'Compra avulsa';
+
+    if (editTarget.kind === 'new_casual') {
+      onAddCasualExpense({
+        name: cleanName,
+        category: formCategory,
+        marketName,
+        quantity: qty,
+        unit: formUnit,
+        unitPrice,
+        totalPrice,
+        date: formDate || todayISO,
+      });
+    } else if (editTarget.kind === 'casual') {
+      onUpdateCasualExpense(editTarget.entry.id, {
+        name: cleanName,
+        category: formCategory,
+        marketName,
+        quantity: qty,
+        unit: formUnit,
+        unitPrice,
+        totalPrice,
+        date: formDate || todayISO,
+      });
+    } else if (editTarget.kind === 'extra') {
+      if (markExtraAsPaid) {
+        onConvertExtraToCasual(editTarget.entry.id, {
+          name: cleanName,
+          category: formCategory,
+          quantity: qty,
+          unit: formUnit,
+          marketName,
+          unitPrice,
+          date: formDate || todayISO,
+        });
+      } else {
+        onUpdateExtraItem(editTarget.entry.id, {
+          name: cleanName,
+          category: formCategory,
+          quantity: qty,
+          unit: formUnit,
+          unitPrice: unitPrice > 0 ? unitPrice : null,
+          marketName: formMarket.trim() || undefined,
+          addedAt: formDate || todayISO,
+        });
+      }
+    }
+
+    setEditTarget(null);
+  };
+
+  const totalAvulsosFilteredValue =
+    Math.round(
+      (filteredCasualExpenses.reduce((acc, ce) => acc + ce.totalPrice, 0) +
+        filteredExtraItems.reduce(
+          (acc, ex) =>
+            acc +
+            (ex.unitPrice != null && ex.unitPrice > 0
+              ? ex.unitPrice * ex.quantity
+              : 0),
+          0
+        )) *
+        100
+    ) / 100;
 
   return (
     <div className="space-y-6">
-      {/* Comparador de Economia por Mercado */}
+      {/* Header + Filters (Month/Year, Establishment, Product Search) */}
+      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
+              <Wallet className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900">
+                Finanças da Casa
+              </h1>
+              <p className="text-xs text-slate-500">
+                Controle mensal, compras, avulsos, combustível e economia
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={openNewCasualModal}
+            className="min-h-[44px] px-3.5 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Novo Gasto Avulso</span>
+          </button>
+        </div>
+
+        {/* Filter Controls */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <div className="sm:col-span-3">
+            <label htmlFor="fin-month-filter" className="sr-only">
+              Filtrar por mês e ano
+            </label>
+            <select
+              id="fin-month-filter"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            >
+              {monthOptions.map((m) => (
+                <option key={m} value={m}>
+                  {formatMonthLabel(m)}
+                </option>
+              ))}
+              <option value="all">Todo o período</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-4">
+            <label htmlFor="fin-establishment-filter" className="sr-only">
+              Filtrar por estabelecimento
+            </label>
+            <select
+              id="fin-establishment-filter"
+              value={selectedEstablishment}
+              onChange={(e) => setSelectedEstablishment(e.target.value)}
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            >
+              <option value="all">Todos os estabelecimentos</option>
+              {establishmentOptions.map((est) => (
+                <option key={est} value={est}>
+                  {est}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-5 relative">
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar produto (ex.: leite, galão, gasolina)"
+              aria-label="Buscar por nome de produto"
+              className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+        </div>
+
+        {/* Search period total banner */}
+        {searchSummary && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50/80 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="text-slate-800">
+              Total gasto em <strong>&ldquo;{searchQuery.trim()}&rdquo;</strong>{' '}
+              ({formatMonthLabel(selectedMonth)}):{' '}
+              <strong className="font-mono tabular-nums text-[#059669]">
+                {formatCurrencyBR(searchSummary.totalSpent)}
+              </strong>{' '}
+              <span className="text-slate-600 font-mono tabular-nums">
+                · {searchSummary.count}{' '}
+                {searchSummary.count === 1 ? 'lançamento' : 'lançamentos'} ·{' '}
+                {formatQuantityBR(searchSummary.totalQty)} un/L/kg
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="text-xs font-semibold text-slate-600 hover:text-slate-900 inline-flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Limpar</span>
+            </button>
+          </div>
+        )}
+
+        {/* Monthly Hero Summary + Category Breakdown */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
+          <div className="lg:col-span-5 p-4 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col justify-between gap-3">
+            <div>
+              <span className="block text-xs font-medium text-slate-500">
+                Total gasto · {formatMonthLabel(selectedMonth)}
+              </span>
+              <span className="block text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
+                {formatCurrencyBR(categoryBreakdown.grandTotal)}
+              </span>
+            </div>
+
+            {previousMonthKey !== null ? (
+              <div className="pt-2 border-t border-slate-200/80 text-xs">
+                {previousMonthTotal <= 0 &&
+                categoryBreakdown.grandTotal === 0 ? (
+                  <span className="text-slate-500">
+                    Sem registros neste mês ou em{' '}
+                    {formatShortMonthLabel(previousMonthKey)}.
+                  </span>
+                ) : previousMonthTotal <= 0 ? (
+                  <span className="text-slate-600">
+                    Sem gastos registrados em{' '}
+                    {formatShortMonthLabel(previousMonthKey)} para comparação.
+                  </span>
+                ) : monthDiff !== null && monthDiff <= 0 ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#059669]">
+                    <TrendingDown className="w-4 h-4 shrink-0" />
+                    <span className="font-mono tabular-nums">
+                      -{formatCurrencyBR(Math.abs(monthDiff))}
+                      {monthDiffPct !== null ? ` (${monthDiffPct}%)` : ''}
+                    </span>
+                    <span className="font-normal text-slate-600">
+                      vs {formatShortMonthLabel(previousMonthKey)} (
+                      <span className="font-mono tabular-nums">
+                        {formatCurrencyBR(previousMonthTotal)}
+                      </span>
+                      )
+                    </span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#DC2626]">
+                    <TrendingUp className="w-4 h-4 shrink-0" />
+                    <span className="font-mono tabular-nums">
+                      +{formatCurrencyBR(monthDiff ?? 0)}
+                      {monthDiffPct !== null ? ` (+${monthDiffPct}%)` : ''}
+                    </span>
+                    <span className="font-normal text-slate-600">
+                      vs {formatShortMonthLabel(previousMonthKey)} (
+                      <span className="font-mono tabular-nums">
+                        {formatCurrencyBR(previousMonthTotal)}
+                      </span>
+                      )
+                    </span>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="pt-2 border-t border-slate-200/80 text-xs text-slate-600">
+                Consolidado de {filteredLines.length} lançamentos sincronizados
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {categoryBreakdown.rows.map((cat) => (
+              <div
+                key={cat.id}
+                className="p-3.5 rounded-xl bg-white border border-slate-200/80 flex flex-col justify-between gap-2"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 truncate">
+                    {cat.label}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                    {cat.percent}%
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-base font-bold font-mono tabular-nums text-slate-900">
+                    {formatCurrencyBR(cat.amount)}
+                  </span>
+                  <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    {cat.count} {cat.count === 1 ? 'item' : 'itens'}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${cat.barColor} transition-all duration-300`}
+                    style={{ width: `${Math.min(100, cat.percent)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* 1. Histórico de Compras e Avulsos (Visibilidade total + Editar/Excluir) */}
+      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-[#F59E0B] flex items-center justify-center shrink-0">
+              <ReceiptText className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Histórico de Compras e Avulsos
+              </h2>
+              <p className="text-xs text-slate-500">
+                Notas fiscais lidas, abastecimentos e lançamentos fora da rotina sincronizados
+              </p>
+            </div>
+          </div>
+
+          {/* Segmented filter */}
+          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100">
+            {[
+              { id: 'all' as const, label: 'Tudo' },
+              { id: 'receipts' as const, label: 'Compras e Notas' },
+              { id: 'casual' as const, label: 'Avulsos e Outros' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setHistoryFilter(tab.id)}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
+                  historyFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Sub-section A: Individual Casual / Out-of-Routine Items (casual_expenses + extra_items) */}
+        {(historyFilter === 'all' || historyFilter === 'casual') && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <ShoppingBag className="w-4 h-4 text-[#F59E0B]" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  Itens Avulsos / Fora da Rotina (
+                  {filteredCasualExpenses.length + filteredExtraItems.length})
+                </h3>
+              </div>
+              <span className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                Total: {formatCurrencyBR(totalAvulsosFilteredValue)}
+              </span>
+            </div>
+
+            {filteredCasualExpenses.length === 0 &&
+            filteredExtraItems.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                Nenhum item avulso encontrado com os filtros atuais. Itens adicionados na Lista de Compras (como na categoria &ldquo;Outros&rdquo;) ou classificados como Avulso na nota fiscal aparecem aqui.
+              </p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {/* Active extra_items from Lista de Compras (households.extra_items) */}
+                {filteredExtraItems.map((ex) => {
+                  const total =
+                    ex.unitPrice != null && ex.unitPrice > 0
+                      ? Math.round(ex.unitPrice * ex.quantity * 100) / 100
+                      : null;
+
+                  return (
+                    <li
+                      key={`extra-${ex.id}`}
+                      className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold text-slate-900 truncate">
+                          {ex.name}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
+                          <span className="font-medium text-amber-700">
+                            Avulso na lista
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{ex.category}</span>
+                          {ex.marketName && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{ex.marketName}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {formatQuantityBR(ex.quantity)} {ex.unit}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {formatShortDateBR(ex.addedAt || todayISO)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>por {ex.addedBy || fallbackMember}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                        {total !== null ? (
+                          <span className="font-mono text-xs sm:text-sm font-bold tabular-nums text-slate-900 mr-1">
+                            {formatCurrencyBR(total)}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openEditExtraModal(ex, true)}
+                            className="min-h-[36px] px-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold hover:bg-amber-100 whitespace-nowrap"
+                          >
+                            Informar R$
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditExtraModal(ex, true)}
+                          title="Registrar como compra paga"
+                          aria-label={`Registrar ${ex.name} como compra paga`}
+                          className="min-h-[40px] min-w-[40px] rounded-xl text-[#059669] hover:bg-emerald-50 flex items-center justify-center transition-colors"
+                        >
+                          <Check className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditExtraModal(ex, false)}
+                          aria-label={`Editar ${ex.name}`}
+                          className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteExtraItem(ex.id)}
+                          aria-label={`Excluir ${ex.name}`}
+                          className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+
+                {/* Recorded casual_expenses (from NFC-e or manual entry) */}
+                {filteredCasualExpenses.map((ce) => (
+                  <li
+                    key={`casual-${ce.id}`}
+                    className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <span className="block text-sm font-semibold text-slate-900 truncate">
+                        {ce.name}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
+                        <span>{ce.category}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{ce.marketName}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {formatQuantityBR(ce.quantity)} {ce.unit}
+                          {ce.unitPrice > 0
+                            ? ` (${formatCurrencyBR(ce.unitPrice)}/${ce.unit})`
+                            : ''}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {formatShortDateBR(ce.date)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>por {ce.addedBy || fallbackMember}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                      <span className="font-mono text-xs sm:text-sm font-bold tabular-nums text-slate-900 mr-1">
+                        {formatCurrencyBR(ce.totalPrice)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openEditCasualModal(ce)}
+                        aria-label={`Editar ${ce.name}`}
+                        className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteCasualExpense(ce.id)}
+                        aria-label={`Excluir ${ce.name}`}
+                        className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* Sub-section B: Confirmed Purchases / Receipts / Fuelings */}
+        {(historyFilter === 'all' || historyFilter === 'receipts') && (
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">
+                Compras, Notas NFC-e e Abastecimentos ({purchaseGroups.length})
+              </h3>
+            </div>
+
+            {purchaseGroups.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                Nenhuma compra confirmada ou abastecimento registrado neste período.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200/80 border border-slate-200/80 rounded-xl overflow-hidden">
+                {purchaseGroups.map((group, idx) => {
+                  const isExpanded =
+                    expandedGroupIds[group.id] ?? idx < 2;
+
+                  return (
+                    <div key={group.id} className="bg-white">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedGroupIds((prev) => ({
+                            ...prev,
+                            [group.id]: !isExpanded,
+                          }))
+                        }
+                        className="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 transition-colors min-h-[56px]"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                              group.kind === 'combustivel'
+                                ? 'bg-slate-100 text-slate-700'
+                                : 'bg-emerald-50 text-[#059669]'
+                            }`}
+                          >
+                            {group.kind === 'combustivel' ? (
+                              <Fuel className="w-4 h-4" />
+                            ) : (
+                              <ReceiptText className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <span className="block text-sm font-bold text-slate-900 truncate">
+                              {group.establishment}
+                            </span>
+                            <span className="block text-xs text-slate-500 truncate">
+                              <span className="font-mono tabular-nums">
+                                {formatFullDateBR(group.date)}
+                              </span>
+                              {' · '}
+                              {group.lines.length}{' '}
+                              {group.lines.length === 1 ? 'item' : 'itens'}
+                              {' · '}
+                              Lançado por {group.addedBy}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                            {formatCurrencyBR(group.totalAmount)}
+                          </span>
+                          {isExpanded ? (
+                            <ChevronUp className="w-4 h-4 text-slate-400" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 text-slate-400" />
+                          )}
+                        </div>
+                      </button>
+
+                      {isExpanded && (
+                        <ul className="px-3.5 pb-3 pt-1 divide-y divide-slate-100 bg-slate-50/50 border-t border-slate-100">
+                          {group.lines.map((line) => {
+                            const refPrice = line.pantryItem
+                              ? line.pantryItem.referencePrice ?? null
+                              : null;
+
+                            return (
+                              <li
+                                key={line.id}
+                                className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  {line.pantryItem ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onSelectItem(line.pantryItem!)
+                                      }
+                                      className="font-semibold text-slate-900 hover:text-[#059669] truncate text-left block"
+                                    >
+                                      {line.name}
+                                    </button>
+                                  ) : (
+                                    <span className="font-semibold text-slate-900 truncate block">
+                                      {line.name}
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] text-slate-500">
+                                    {line.source === 'casual'
+                                      ? 'Avulso'
+                                      : line.categoryLabel}{' '}
+                                    ·{' '}
+                                    <span className="font-mono tabular-nums">
+                                      {formatQuantityBR(line.quantity)}{' '}
+                                      {line.unit} ×{' '}
+                                      {formatCurrencyBR(line.unitPrice)}
+                                    </span>
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {refPrice != null &&
+                                    refPrice > 0 &&
+                                    line.unitPrice > 0 && (
+                                      <PriceComparisonTag
+                                        compact
+                                        currentPrice={line.unitPrice}
+                                        referencePrice={refPrice}
+                                      />
+                                    )}
+                                  <span className="font-mono font-bold tabular-nums text-slate-800">
+                                    {formatCurrencyBR(line.totalAmount)}
+                                  </span>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Comparativo Simples de Preço (Último preço pago vs Menor preço registrado) */}
       <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -103,10 +1365,10 @@ export function MetricsView({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                Comparador de Economia por Mercado
+                Comparativo de Preços por Produto e Mercado
               </h2>
               <p className="text-xs text-slate-500">
-                Comparação baseada nos preços registrados em notas fiscais
+                Último preço pago comparado ao menor preço de referência registrado
               </p>
             </div>
           </div>
@@ -123,14 +1385,55 @@ export function MetricsView({
           )}
         </div>
 
+        {/* Simple per-product comparison: last paid vs min reference */}
+        {productPriceComparisons.length > 0 && (
+          <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
+            {productPriceComparisons.map((entry) => (
+              <button
+                key={entry.item.id}
+                type="button"
+                onClick={() => onSelectItem(entry.item)}
+                className="w-full px-3.5 py-3 bg-white hover:bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-left transition-colors"
+              >
+                <div className="min-w-0">
+                  <span className="block text-sm font-bold text-slate-900 truncate">
+                    {entry.item.name}
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    Menor preço:{' '}
+                    <span className="font-mono font-semibold tabular-nums text-slate-700">
+                      {formatCurrencyBR(entry.minPrice)}/{entry.item.unit}
+                    </span>
+                    {entry.cheapestMarket ? ` (${entry.cheapestMarket})` : ''}
+                    {entry.lastMarket ? ` · Último em ${entry.lastMarket}` : ''}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                    {formatCurrencyBR(entry.lastPaidPrice)}/{entry.item.unit}
+                  </span>
+                  <PriceComparisonTag
+                    currentPrice={entry.lastPaidPrice}
+                    referencePrice={entry.minPrice}
+                  />
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+
         {!allPantryComparison || allPantryComparison.itemDetails.length === 0 ? (
-          <p className="text-xs text-slate-500 py-2">
-            Escaneie ou registre notas fiscais de 2 ou mais mercados para comparar onde cada item sai mais barato.
-          </p>
+          productPriceComparisons.length === 0 && (
+            <p className="text-xs text-slate-500 py-2">
+              Escaneie ou registre notas fiscais de 2 ou mais mercados (ou informe um preço de referência) para comparar onde cada item sai mais barato.
+            </p>
+          )
         ) : (
           <div className="space-y-4">
             <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-xs sm:text-sm text-slate-800">
-              Considerando sua despensa completa, o mercado mais econômico tem sido{' '}
+              Considerando sua despensa completa, o mercado mais econômico tem
+              sido{' '}
               <strong className="text-[#059669]">
                 {allPantryComparison.bestMarket}
               </strong>{' '}
@@ -198,8 +1501,8 @@ export function MetricsView({
         )}
       </section>
 
+      {/* Previsão 7 dias + Maior giro (preservado da aba Métricas) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        {/* Próximos 7 dias */}
         <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
@@ -263,11 +1566,10 @@ export function MetricsView({
           )}
         </section>
 
-        {/* Itens com maior giro */}
         <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
-              <TrendingUp className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+              <History className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -326,112 +1628,186 @@ export function MetricsView({
         </section>
       </div>
 
-      {/* Compras Avulsas (Fora da Rotina) */}
-      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-amber-50 text-[#F59E0B] flex items-center justify-center shrink-0">
-              <ShoppingBag className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                Compras Avulsas (Fora da Rotina)
-              </h2>
-              <p className="text-xs text-slate-500">
-                Gastos de notas fiscais registrados sem gerar alertas na despensa
-              </p>
-            </div>
-          </div>
-          <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
-            {formatCurrencyBR(totalCasualSpent)}
-          </span>
-        </div>
-
-        {recentCasual.length === 0 ? (
-          <p className="text-xs text-slate-500 py-2">
-            Nenhuma compra avulsa registrada ainda. Ao escanear uma nota fiscal, itens marcados como "Compra Avulsa" aparecem aqui.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 divide-y md:divide-y-0 divide-slate-100">
-            {recentCasual.map((ce) => (
-              <div
-                key={ce.id}
-                className="py-2.5 flex items-center justify-between gap-3 md:border-b md:border-slate-100"
-              >
-                <div className="min-w-0">
-                  <span className="block text-sm font-semibold text-slate-900 truncate">
-                    {ce.name}
-                  </span>
-                  <span className="block text-xs text-slate-500 truncate">
-                    {ce.marketName} · {formatQuantityBR(ce.quantity)} {ce.unit} ·{' '}
-                    <span className="font-mono tabular-nums">
-                      {formatShortDateBR(ce.date)}
-                    </span>
-                  </span>
-                </div>
-                <span className="font-mono text-xs font-bold tabular-nums text-slate-800 shrink-0">
-                  {formatCurrencyBR(ce.totalPrice)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Histórico de reposições recentes */}
-      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
-            <History className="w-5 h-5" />
-          </div>
+      {/* Add / Edit Avulso BottomSheet */}
+      <BottomSheet
+        open={editTarget !== null}
+        onClose={() => setEditTarget(null)}
+        title={
+          editTarget?.kind === 'new_casual'
+            ? 'Novo Gasto Avulso'
+            : editTarget?.kind === 'extra'
+            ? 'Editar Item Avulso da Lista'
+            : 'Editar Gasto Avulso'
+        }
+        subtitle="Alterações sincronizadas imediatamente com todos os celulares da casa"
+      >
+        <form onSubmit={handleSaveModal} className="space-y-3.5">
           <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Histórico de reposições recentes
-            </h2>
-            <p className="text-xs text-slate-500">
-              Últimos registros de compras e términos na despensa
-            </p>
+            <label
+              htmlFor="fin-edit-name"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Produto ou descrição
+            </label>
+            <input
+              id="fin-edit-name"
+              type="text"
+              required
+              value={formName}
+              onChange={(e) => setFormName(e.target.value)}
+              placeholder="Ex.: Galão de 20L de água"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
           </div>
-        </div>
 
-        {recentEvents.length === 0 ? (
-          <p className="text-xs text-slate-500 py-3">
-            Nenhuma movimentação registrada ainda.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 divide-y md:divide-y-0 divide-slate-100">
-            {recentEvents.map(({ item, record }) => (
-              <div
-                key={`${item.id}-${record.id}`}
-                className="py-2.5 flex items-center justify-between gap-3 md:border-b md:border-slate-100"
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="fin-edit-cat"
+                className="block text-xs font-semibold text-slate-700 mb-1"
               >
-                <div className="min-w-0">
-                  <span className="block text-sm font-semibold text-slate-900 truncate">
-                    {item.name}
-                  </span>
-                  <span className="block text-xs text-slate-500">
-                    {item.category} ·{' '}
-                    <span className="font-mono tabular-nums">
-                      {formatFullDateBR(record.date)}
-                    </span>
-                  </span>
-                </div>
-                <span
-                  className={`font-mono text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
-                    record.type === 'purchase'
-                      ? 'text-[#059669]'
-                      : 'text-[#EF4444]'
-                  }`}
-                >
-                  {record.type === 'purchase'
-                    ? `+${formatQuantityBR(record.quantity)} ${item.unit}`
-                    : 'Acabou'}
-                </span>
-              </div>
-            ))}
+                Categoria
+              </label>
+              <select
+                id="fin-edit-cat"
+                value={formCategory}
+                onChange={(e) => setFormCategory(e.target.value as Category)}
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              >
+                {CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="fin-edit-date"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Data
+              </label>
+              <input
+                id="fin-edit-date"
+                type="date"
+                max={todayISO}
+                value={formDate}
+                onChange={(e) => setFormDate(e.target.value)}
+                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+            </div>
           </div>
-        )}
-      </section>
+
+          <div>
+            <label
+              htmlFor="fin-edit-market"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Estabelecimento / Local
+            </label>
+            <input
+              id="fin-edit-market"
+              type="text"
+              value={formMarket}
+              onChange={(e) => setFormMarket(e.target.value)}
+              placeholder="Ex.: Distribuidora de Água / Mercado"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="fin-edit-qty"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Quantidade e unidade
+              </label>
+              <div className="flex">
+                <input
+                  id="fin-edit-qty"
+                  type="number"
+                  step="any"
+                  min="0.01"
+                  required
+                  value={formQty}
+                  onChange={(e) => setFormQty(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-l-xl border border-r-0 border-slate-300 text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+                <select
+                  value={formUnit}
+                  onChange={(e) => setFormUnit(e.target.value as Unit)}
+                  aria-label="Unidade"
+                  className="min-h-[44px] px-2.5 rounded-r-xl border border-slate-300 bg-slate-50 text-xs font-medium text-slate-800"
+                >
+                  {UNITS.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="fin-edit-price"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Valor unitário (R$)
+              </label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">
+                  R$
+                </span>
+                <input
+                  id="fin-edit-price"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={formUnitPrice}
+                  onChange={(e) => setFormUnitPrice(e.target.value)}
+                  placeholder="0,00"
+                  className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
+            </div>
+          </div>
+
+          {editTarget?.kind === 'extra' && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={markExtraAsPaid}
+                onChange={(e) => setMarkExtraAsPaid(e.target.checked)}
+                className="w-4 h-4 mt-0.5 accent-[#059669] rounded shrink-0"
+              />
+              <span className="text-xs text-slate-800 leading-snug">
+                <strong>Marcar como compra concluída/paga</strong> — registra no
+                histórico financeiro e remove da Lista de Compras.
+              </span>
+            </label>
+          )}
+
+          <div className="pt-2 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setEditTarget(null)}
+              className="flex-1 min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              className="flex-[1.5] min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 active:scale-[0.98] transition-all"
+            >
+              Salvar e Sincronizar
+            </button>
+          </div>
+        </form>
+      </BottomSheet>
     </div>
   );
 }

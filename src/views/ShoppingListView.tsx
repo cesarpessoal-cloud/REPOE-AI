@@ -41,6 +41,7 @@ interface ShoppingListViewProps {
     category: Category;
     quantity: number;
     unit: Unit;
+    unitPrice?: number | null;
   }) => void;
   onToggleExtraCheck: (extraId: string) => void;
   onChangeExtraQty: (extraId: string, qty: number) => void;
@@ -71,6 +72,7 @@ export function ShoppingListView({
   const [newCategory, setNewCategory] = useState<Category>('Mercearia');
   const [newQty, setNewQty] = useState<number>(1);
   const [newUnit, setNewUnit] = useState<Unit>('un');
+  const [newExtraPrice, setNewExtraPrice] = useState<string>('');
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [editingPriceInput, setEditingPriceInput] = useState<string>('');
 
@@ -122,14 +124,20 @@ export function ShoppingListView({
     e.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) return;
+    const parsedPrice = Number(newExtraPrice.replace(',', '.').trim());
     onAddExtraItem({
       name: trimmed,
       category: newCategory,
       quantity: Math.max(0.1, Number(newQty) || 1),
       unit: newUnit,
+      unitPrice:
+        Number.isFinite(parsedPrice) && parsedPrice > 0
+          ? Math.round(parsedPrice * 100) / 100
+          : null,
     });
     setNewName('');
     setNewQty(1);
+    setNewExtraPrice('');
     setShowAddForm(false);
   };
 
@@ -269,16 +277,16 @@ export function ShoppingListView({
             <input
               type="text"
               required
-              placeholder="Nome do item (ex.: Banana prata)"
+              placeholder="Nome do item (ex.: Galão de 20L de água)"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              className="sm:col-span-5 min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              className="sm:col-span-4 min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
             />
             <select
               value={newCategory}
               onChange={(e) => setNewCategory(e.target.value as Category)}
               aria-label="Categoria do item avulso"
-              className="sm:col-span-3 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              className="sm:col-span-2 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
             >
               {CATEGORIES.map((c) => (
                 <option key={c} value={c}>
@@ -309,6 +317,21 @@ export function ShoppingListView({
                   </option>
                 ))}
               </select>
+            </div>
+            <div className="sm:col-span-2 relative">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">
+                R$
+              </span>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Valor (opc.)"
+                value={newExtraPrice}
+                onChange={(e) => setNewExtraPrice(e.target.value)}
+                aria-label="Valor unitário opcional"
+                className="w-full min-h-[44px] pl-8 pr-2.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
             </div>
             <button
               type="submit"
@@ -660,6 +683,14 @@ export function ShoppingListView({
                           </span>
                           <span className="block text-xs text-slate-500">
                             Item avulso
+                            {extra.unitPrice != null && extra.unitPrice > 0 && (
+                              <>
+                                {' · '}
+                                <span className="font-mono tabular-nums text-slate-700">
+                                  {formatCurrencyBR(extra.unitPrice)}/{extra.unit}
+                                </span>
+                              </>
+                            )}
                           </span>
                         </div>
                       </button>
