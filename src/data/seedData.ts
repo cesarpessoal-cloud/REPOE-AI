@@ -3,8 +3,16 @@ import {
   FuelReferencePrices,
   PantryItem,
   PriceRecord,
+  Vehicle,
 } from '../types';
 import { addDaysISO, getTodayISO } from '../utils/dates';
+
+export function createDefaultVehicles(): Vehicle[] {
+  return [
+    { id: 'veh-clio', name: 'Renault Clio', plate: '' },
+    { id: 'veh-fastback', name: 'Fiat Fastback', plate: '' },
+  ];
+}
 
 export function createSeedItems(todayISO: string = getTodayISO()): PantryItem[] {
   const d = (offsetDays: number) => addDaysISO(todayISO, offsetDays);
@@ -283,7 +291,9 @@ export function createSeedFuelRecords(
       pricePerLiter: 5.79,
       liters: 40,
       totalAmount: 231.6,
-      odometerKm: 42150,
+      odometerKm: 82150,
+      vehicleId: 'veh-clio',
+      vehicleName: 'Renault Clio',
     },
     {
       id: 'fuel-seed-2',
@@ -293,7 +303,9 @@ export function createSeedFuelRecords(
       pricePerLiter: 3.74,
       liters: 38.5,
       totalAmount: 143.99,
-      odometerKm: 42610,
+      odometerKm: 18420,
+      vehicleId: 'veh-fastback',
+      vehicleName: 'Fiat Fastback',
     },
     {
       id: 'fuel-seed-3',
@@ -303,7 +315,9 @@ export function createSeedFuelRecords(
       pricePerLiter: 5.99,
       liters: 35,
       totalAmount: 209.65,
-      odometerKm: 42956,
+      odometerKm: 82560,
+      vehicleId: 'veh-clio',
+      vehicleName: 'Renault Clio',
     },
   ];
 }

@@ -335,7 +335,7 @@ export function MetricsView({
         id: `fuel-${fr.id}`,
         rawId: fr.id,
         source: 'fuel',
-        name: fr.fuelType,
+        name: fr.vehicleName ? `${fr.fuelType} · ${fr.vehicleName}` : fr.fuelType,
         categoryLabel: 'Combustível',
         establishment: fr.stationName.trim() || 'Posto de combustível',
         date: fr.date,

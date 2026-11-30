@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import {
   Calculator,
+  Calendar,
   Camera,
+  Car,
   Check,
   Fuel,
   Gauge,
@@ -22,6 +24,7 @@ import {
   FuelRecord,
   FuelReferencePrices,
   FuelType,
+  Vehicle,
 } from '../types';
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { formatCurrencyBR } from '../utils/pricing';
@@ -40,9 +43,12 @@ import { PriceComparisonTag } from '../components/PriceComparisonTag';
 interface FuelViewProps {
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
+  vehicles: Vehicle[];
   onAddFuelRecord: (record: Omit<FuelRecord, 'id' | 'createdAt'>) => void;
+  onUpdateFuelRecordOdometer?: (recordId: string, odometerKm: number) => void;
   onDeleteFuelRecord: (recordId: string) => void;
   onUpdateFuelReferencePrice: (fuelType: FuelType, price: number | null) => void;
+  onSaveVehicles: (vehicles: Vehicle[]) => void;
 }
 
 interface ComputedFuelStats {
@@ -56,10 +62,55 @@ const TANK_SIZE_LITERS = 45;
 export function FuelView({
   fuelRecords,
   fuelReferencePrices,
+  vehicles,
   onAddFuelRecord,
+  onUpdateFuelRecordOdometer,
   onDeleteFuelRecord,
   onUpdateFuelReferencePrice,
+  onSaveVehicles,
 }: FuelViewProps) {
+  const todayISO = getTodayISO();
+  const currentMonthKey = todayISO.slice(0, 7);
+
+  // Selected vehicle filter ('all' or vehicle.id)
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>('all');
+
+  useEffect(() => {
+    if (
+      selectedVehicleId !== 'all' &&
+      !vehicles.some((v) => v.id === selectedVehicleId)
+    ) {
+      setSelectedVehicleId('all');
+    }
+  }, [selectedVehicleId, vehicles]);
+
+  const getRecordVehicleKey = (rec: FuelRecord): string => {
+    if (rec.vehicleId) {
+      const found = vehicles.find((v) => v.id === rec.vehicleId);
+      if (found) return found.id;
+      return rec.vehicleId;
+    }
+    if (rec.vehicleName) {
+      const byName = vehicles.find(
+        (v) => v.name.trim().toLowerCase() === rec.vehicleName?.trim().toLowerCase()
+      );
+      if (byName) return byName.id;
+      return `name:${rec.vehicleName.trim().toLowerCase()}`;
+    }
+    return 'unassigned';
+  };
+
+  const getRecordVehicleLabel = (rec: FuelRecord): string => {
+    if (rec.vehicleId) {
+      const found = vehicles.find((v) => v.id === rec.vehicleId);
+      if (found) return found.name;
+    }
+    if (rec.vehicleName && rec.vehicleName.trim()) {
+      return rec.vehicleName.trim();
+    }
+    return 'Veículo não informado';
+  };
+
   const latestGas = useMemo(
     () =>
       [...fuelRecords]
@@ -108,18 +159,12 @@ export function FuelView({
       ? Math.round(Math.abs(gasNum - ethNum) * TANK_SIZE_LITERS * 100) / 100
       : 0;
 
-  // 2. Formulário de Abastecimento
-  const highestOdometer = useMemo(
-    () =>
-      fuelRecords.reduce(
-        (max, r) => (r.odometerKm > max ? r.odometerKm : max),
-        0
-      ),
-    [fuelRecords]
-  );
-
+  // 2. Formulário de Abastecimento + Veículo selecionado
   const [showForm, setShowForm] = useState(false);
-  const [formDate, setFormDate] = useState(getTodayISO());
+  const [formVehicleId, setFormVehicleId] = useState<string>(
+    vehicles[0]?.id ?? 'veh-clio'
+  );
+  const [formDate, setFormDate] = useState(todayISO);
   const [stationName, setStationName] = useState('');
   const [fuelType, setFuelType] = useState<FuelType>('Gasolina Comum');
   const [pricePerLiterInput, setPricePerLiterInput] = useState(
@@ -127,20 +172,55 @@ export function FuelView({
   );
   const [litersInput, setLitersInput] = useState('');
   const [totalAmountInput, setTotalAmountInput] = useState('');
-  const [odometerInput, setOdometerInput] = useState(
-    highestOdometer > 0 ? String(highestOdometer + 350) : ''
-  );
+  const [odometerInput, setOdometerInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedVehicleId !== 'all') {
+      setFormVehicleId(selectedVehicleId);
+    } else if (!vehicles.some((v) => v.id === formVehicleId) && vehicles[0]) {
+      setFormVehicleId(vehicles[0].id);
+    }
+  }, [selectedVehicleId, vehicles, formVehicleId]);
+
+  const highestOdometerForFormVehicle = useMemo(
+    () =>
+      fuelRecords
+        .filter((r) => getRecordVehicleKey(r) === formVehicleId)
+        .reduce(
+          (max, r) => (r.odometerKm > max ? r.odometerKm : max),
+          0
+        ),
+    [fuelRecords, formVehicleId, vehicles]
+  );
 
   // Reference price inline editing
   const [editingRefType, setEditingRefType] = useState<FuelType | null>(null);
   const [editingRefValue, setEditingRefValue] = useState('');
+
+  // Inline odometer edit for records without odometer (e.g. from NFC-e)
+  const [editingOdometerId, setEditingOdometerId] = useState<string | null>(null);
+  const [editingOdometerValue, setEditingOdometerValue] = useState('');
 
   // Confirm delete state
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string;
     payload: ConfirmDeletePayload;
   } | null>(null);
+
+  // Manage Vehicles modal state
+  const [vehiclesModalOpen, setVehiclesModalOpen] = useState(false);
+  const [vehicleDrafts, setVehicleDrafts] = useState<Vehicle[]>(vehicles);
+  const [newVehicleName, setNewVehicleName] = useState('');
+  const [newVehiclePlate, setNewVehiclePlate] = useState('');
+
+  useEffect(() => {
+    if (vehiclesModalOpen) {
+      setVehicleDrafts(vehicles.map((v) => ({ ...v })));
+      setNewVehicleName('');
+      setNewVehiclePlate('');
+    }
+  }, [vehiclesModalOpen, vehicles]);
 
   // Fuel NFC-e reader modal
   const [fuelScannerOpen, setFuelScannerOpen] = useState(false);
@@ -365,7 +445,9 @@ export function FuelView({
     const price = Number(pricePerLiterInput.replace(',', '.'));
     let liters = Number(litersInput.replace(',', '.'));
     let total = Number(totalAmountInput.replace(',', '.'));
-    const odometer = Number(odometerInput.replace(',', '.'));
+    const odometer = odometerInput.trim()
+      ? Number(odometerInput.replace(',', '.'))
+      : 0;
 
     if (!cleanStation) {
       setFormError('Informe o nome do posto.');
@@ -390,38 +472,49 @@ export function FuelView({
       return;
     }
 
+    const chosenVehicle =
+      vehicles.find((v) => v.id === formVehicleId) ?? vehicles[0];
+
     onAddFuelRecord({
-      date: formDate || getTodayISO(),
+      date: formDate || todayISO,
       stationName: cleanStation,
       fuelType,
       pricePerLiter: Math.round(price * 1000) / 1000,
       liters: Math.round(liters * 100) / 100,
       totalAmount: Math.round(total * 100) / 100,
       odometerKm: Math.round(odometer),
+      vehicleId: chosenVehicle?.id,
+      vehicleName: chosenVehicle?.name,
     });
 
     setStationName('');
     setLitersInput('');
     setTotalAmountInput('');
-    setOdometerInput(String(Math.round(odometer) + 350));
+    setOdometerInput('');
     setShowForm(false);
   };
 
-  // 3. Cálculo consecutivo de consumo (km/L) e custo por km
-  const { statsById, orderedNewestFirst, avgKmPerLiter, avgCostPerKm, totalKmMonitored, totalSpent } =
-    useMemo(() => {
-      const asc = [...fuelRecords].sort((a, b) => {
-        if (a.odometerKm !== b.odometerKm) return a.odometerKm - b.odometerKm;
-        return a.date.localeCompare(b.date);
-      });
+  // 3. Cálculo consecutivo de consumo (km/L) e custo por km agrupado ESTRITAMENTE por veículo
+  const statsByIdAllVehicles = useMemo(() => {
+    const grouped = new Map<string, FuelRecord[]>();
+    for (const rec of fuelRecords) {
+      const key = getRecordVehicleKey(rec);
+      const list = grouped.get(key) || [];
+      list.push(rec);
+      grouped.set(key, list);
+    }
 
-      const statsMap = new Map<string, ComputedFuelStats>();
-      let sumKm = 0;
-      let sumLitersForAvg = 0;
-      let sumCostForAvg = 0;
+    const statsMap = new Map<string, ComputedFuelStats>();
+    for (const [, list] of grouped.entries()) {
+      const withOdometer = list
+        .filter((r) => r.odometerKm > 0)
+        .sort((a, b) => {
+          if (a.odometerKm !== b.odometerKm) return a.odometerKm - b.odometerKm;
+          return a.date.localeCompare(b.date);
+        });
 
-      for (let i = 0; i < asc.length; i++) {
-        const curr = asc[i];
+      for (let i = 0; i < withOdometer.length; i++) {
+        const curr = withOdometer[i];
         if (i === 0) {
           statsMap.set(curr.id, {
             kmDriven: null,
@@ -430,16 +523,12 @@ export function FuelView({
           });
           continue;
         }
-
-        const prev = asc[i - 1];
+        const prev = withOdometer[i - 1];
         const kmDriven = curr.odometerKm - prev.odometerKm;
         if (kmDriven > 0 && curr.liters > 0) {
           const kmPerLiter = Math.round((kmDriven / curr.liters) * 100) / 100;
           const costPerKm = Math.round((curr.totalAmount / kmDriven) * 100) / 100;
           statsMap.set(curr.id, { kmDriven, kmPerLiter, costPerKm });
-          sumKm += kmDriven;
-          sumLitersForAvg += curr.liters;
-          sumCostForAvg += curr.totalAmount;
         } else {
           statsMap.set(curr.id, {
             kmDriven: null,
@@ -448,29 +537,75 @@ export function FuelView({
           });
         }
       }
+    }
 
-      const desc = [...fuelRecords].sort((a, b) => {
-        if (b.date !== a.date) return b.date.localeCompare(a.date);
-        return b.odometerKm - a.odometerKm;
-      });
+    return statsMap;
+  }, [fuelRecords, vehicles]);
 
-      return {
-        statsById: statsMap,
-        orderedNewestFirst: desc,
-        avgKmPerLiter:
-          sumKm > 0 && sumLitersForAvg > 0
-            ? Math.round((sumKm / sumLitersForAvg) * 100) / 100
-            : null,
-        avgCostPerKm:
-          sumKm > 0 && sumCostForAvg > 0
-            ? Math.round((sumCostForAvg / sumKm) * 100) / 100
-            : null,
-        totalKmMonitored: sumKm,
-        totalSpent:
-          Math.round(fuelRecords.reduce((acc, r) => acc + r.totalAmount, 0) * 100) /
-          100,
-      };
-    }, [fuelRecords]);
+  const filteredRecords = useMemo(() => {
+    if (selectedVehicleId === 'all') return fuelRecords;
+    return fuelRecords.filter(
+      (r) => getRecordVehicleKey(r) === selectedVehicleId
+    );
+  }, [fuelRecords, selectedVehicleId, vehicles]);
+
+  const {
+    orderedNewestFirst,
+    avgKmPerLiter,
+    avgCostPerKm,
+    totalKmMonitored,
+    totalSpent,
+    currentMonthSpent,
+    currentMonthCount,
+  } = useMemo(() => {
+    let sumKm = 0;
+    let sumLitersForAvg = 0;
+    let sumCostForAvg = 0;
+    let monthSpent = 0;
+    let monthCount = 0;
+
+    for (const rec of filteredRecords) {
+      if (rec.date.startsWith(`${currentMonthKey}-`)) {
+        monthSpent += rec.totalAmount;
+        monthCount += 1;
+      }
+      const st = statsByIdAllVehicles.get(rec.id);
+      if (st?.kmDriven != null && st.kmDriven > 0 && rec.liters > 0) {
+        sumKm += st.kmDriven;
+        sumLitersForAvg += rec.liters;
+        sumCostForAvg += rec.totalAmount;
+      }
+    }
+
+    const desc = [...filteredRecords].sort((a, b) => {
+      if (b.date !== a.date) return b.date.localeCompare(a.date);
+      return b.odometerKm - a.odometerKm;
+    });
+
+    return {
+      orderedNewestFirst: desc,
+      avgKmPerLiter:
+        sumKm > 0 && sumLitersForAvg > 0
+          ? Math.round((sumKm / sumLitersForAvg) * 100) / 100
+          : null,
+      avgCostPerKm:
+        sumKm > 0 && sumCostForAvg > 0
+          ? Math.round((sumCostForAvg / sumKm) * 100) / 100
+          : null,
+      totalKmMonitored: sumKm,
+      totalSpent:
+        Math.round(
+          filteredRecords.reduce((acc, r) => acc + r.totalAmount, 0) * 100
+        ) / 100,
+      currentMonthSpent: Math.round(monthSpent * 100) / 100,
+      currentMonthCount: monthCount,
+    };
+  }, [filteredRecords, statsByIdAllVehicles, currentMonthKey]);
+
+  const activeVehicleLabel =
+    selectedVehicleId === 'all'
+      ? 'Todos os veículos'
+      : vehicles.find((v) => v.id === selectedVehicleId)?.name ?? 'Veículo';
 
   // Menor preço de referência efetivo por tipo (menor entre o cadastrado e o histórico, ou editado manualmente)
   const getEffectiveReferencePrice = (type: FuelType): number | null => {
@@ -490,6 +625,43 @@ export function FuelView({
   const formRefPrice = getEffectiveReferencePrice(fuelType);
   const parsedFormPrice = Number(pricePerLiterInput.replace(',', '.')) || 0;
 
+  const handleAddDraftVehicle = () => {
+    const cleanName = newVehicleName.trim();
+    if (!cleanName) return;
+    const newVeh: Vehicle = {
+      id: `veh-${Date.now().toString(36)}`,
+      name: cleanName,
+      plate: newVehiclePlate.trim().toUpperCase(),
+    };
+    setVehicleDrafts((prev) => [...prev, newVeh]);
+    setNewVehicleName('');
+    setNewVehiclePlate('');
+  };
+
+  const handleConfirmSaveVehicles = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = vehicleDrafts
+      .map((v) => ({
+        ...v,
+        name: v.name.trim(),
+        plate: v.plate?.trim().toUpperCase() || '',
+      }))
+      .filter((v) => v.name.length > 0);
+
+    const pendingName = newVehicleName.trim();
+    if (pendingName) {
+      cleaned.push({
+        id: `veh-${Date.now().toString(36)}`,
+        name: pendingName,
+        plate: newVehiclePlate.trim().toUpperCase(),
+      });
+    }
+
+    if (cleaned.length === 0) return;
+    onSaveVehicles(cleaned);
+    setVehiclesModalOpen(false);
+  };
+
   return (
     <div className="space-y-5">
       {/* Header + Action Buttons */}
@@ -499,11 +671,20 @@ export function FuelView({
             Combustível
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Calculadora 70%, controle de abastecimentos e consumo médio
+            Controle por veículo, consumo médio (km/L), gasto mensal e calculadora 70%
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setVehiclesModalOpen(true)}
+            className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-slate-50 transition-all whitespace-nowrap shrink-0"
+          >
+            <Car className="w-4 h-4 text-slate-500" />
+            <span>Veículos ({vehicles.length})</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setFuelScannerOpen(true)}
@@ -524,10 +705,84 @@ export function FuelView({
         </div>
       </div>
 
-      {/* 1. Indicadores de Desempenho */}
+      {/* Quick Vehicle Selector Pills (Todos / Renault Clio / Fiat Fastback / ...) */}
+      <div
+        role="tablist"
+        aria-label="Filtrar abastecimentos por veículo"
+        className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={selectedVehicleId === 'all'}
+          onClick={() => setSelectedVehicleId('all')}
+          className={`min-h-[40px] px-3.5 rounded-full text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
+            selectedVehicleId === 'all'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+        >
+          <span>Todos</span>
+          <span
+            className={`font-mono text-[11px] tabular-nums ${
+              selectedVehicleId === 'all' ? 'text-emerald-300' : 'text-slate-400'
+            }`}
+          >
+            ({fuelRecords.length})
+          </span>
+        </button>
+
+        {vehicles.map((veh) => {
+          const isSelected = selectedVehicleId === veh.id;
+          const vehCount = fuelRecords.filter(
+            (r) => getRecordVehicleKey(r) === veh.id
+          ).length;
+
+          return (
+            <button
+              key={veh.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              onClick={() => setSelectedVehicleId(veh.id)}
+              className={`min-h-[40px] px-3.5 rounded-full text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
+                isSelected
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Car
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isSelected ? 'text-emerald-300' : 'text-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>{veh.name}</span>
+              {veh.plate && (
+                <span
+                  className={`font-mono text-[10px] ${
+                    isSelected ? 'text-slate-300' : 'text-slate-400'
+                  }`}
+                >
+                  · {veh.plate}
+                </span>
+              )}
+              <span
+                className={`font-mono text-[11px] tabular-nums ${
+                  isSelected ? 'text-emerald-300' : 'text-slate-400'
+                }`}
+              >
+                ({vehCount})
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 1. Indicadores de Desempenho por Veículo */}
       <section
         aria-label="Indicadores de combustível"
-        className="grid grid-cols-1 sm:grid-cols-3 gap-3"
+        className="grid grid-cols-2 lg:grid-cols-4 gap-3"
       >
         <div className="p-4 rounded-2xl bg-white border border-slate-200/80">
           <div className="flex items-center justify-between gap-2">
@@ -536,32 +791,49 @@ export function FuelView({
             </span>
             <Gauge className="w-4 h-4 text-[#059669]" aria-hidden="true" />
           </div>
-          <span className="block text-2xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
+          <span className="block text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
             {avgKmPerLiter !== null
               ? `${formatQuantityBR(avgKmPerLiter)} km/L`
               : '—'}
           </span>
-          <span className="block text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+          <span className="block text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums truncate">
             {totalKmMonitored > 0
-              ? `${totalKmMonitored.toLocaleString('pt-BR')} km medidos`
-              : 'Registre 2+ abastecimentos c/ odômetro'}
+              ? `${totalKmMonitored.toLocaleString('pt-BR')} km · ${activeVehicleLabel}`
+              : `2+ c/ odômetro (${activeVehicleLabel})`}
           </span>
         </div>
 
         <div className="p-4 rounded-2xl bg-white border border-slate-200/80">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-slate-500">
-              Custo por km rodado
+              Gasto no mês
+            </span>
+            <Calendar className="w-4 h-4 text-[#059669]" aria-hidden="true" />
+          </div>
+          <span className="block text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
+            {formatCurrencyBR(currentMonthSpent)}
+          </span>
+          <span className="block text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums truncate">
+            {currentMonthCount}{' '}
+            {currentMonthCount === 1 ? 'abastecimento' : 'abastecimentos'} ·{' '}
+            {activeVehicleLabel}
+          </span>
+        </div>
+
+        <div className="p-4 rounded-2xl bg-white border border-slate-200/80">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">
+              Custo por km
             </span>
             <Wallet className="w-4 h-4 text-[#F59E0B]" aria-hidden="true" />
           </div>
-          <span className="block text-2xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
+          <span className="block text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
             {avgCostPerKm !== null
               ? `${formatCurrencyBR(avgCostPerKm)}/km`
               : '—'}
           </span>
-          <span className="block text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
-            Total registrado: {formatCurrencyBR(totalSpent)}
+          <span className="block text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums truncate">
+            Total: {formatCurrencyBR(totalSpent)}
           </span>
         </div>
 
@@ -572,8 +844,8 @@ export function FuelView({
             </span>
             <Fuel className="w-4 h-4 text-slate-500" aria-hidden="true" />
           </div>
-          <div className="flex flex-wrap items-center gap-2 mt-1">
-            <span className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+            <span className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900">
               {latestRecord
                 ? `${formatCurrencyBR(latestRecord.pricePerLiter)}/L`
                 : '—'}
@@ -616,6 +888,48 @@ export function FuelView({
               <QrCode className="w-3.5 h-3.5" />
               <span>Preencher via NFC-e / Foto</span>
             </button>
+          </div>
+
+          {/* Seletor rápido de veículo */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-semibold text-slate-700">
+              Qual veículo foi abastecido?
+            </span>
+            <div
+              className="flex flex-wrap items-center gap-2"
+              role="radiogroup"
+              aria-label="Qual veículo foi abastecido?"
+            >
+              {vehicles.map((veh) => {
+                const isSelected = formVehicleId === veh.id;
+                return (
+                  <button
+                    key={veh.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => setFormVehicleId(veh.id)}
+                    className={`min-h-[42px] px-3.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-[#059669] text-white border-[#059669] shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Car className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{veh.name}</span>
+                    {veh.plate && (
+                      <span
+                        className={`font-mono text-[11px] ${
+                          isSelected ? 'text-emerald-100' : 'text-slate-400'
+                        }`}
+                      >
+                        ({veh.plate})
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -778,9 +1092,10 @@ export function FuelView({
                 type="number"
                 step="1"
                 min="0"
-                required
                 placeholder={
-                  highestOdometer > 0 ? `Último: ${highestOdometer}` : 'Ex.: 43200'
+                  highestOdometerForFormVehicle > 0
+                    ? `Último: ${highestOdometerForFormVehicle.toLocaleString('pt-BR')} km`
+                    : 'Opcional (ex.: 43200)'
                 }
                 value={odometerInput}
                 onChange={(e) => setOdometerInput(e.target.value)}
@@ -1022,11 +1337,11 @@ export function FuelView({
 
       {/* 5. Histórico de Abastecimentos */}
       <section className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden">
-        <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-slate-900">
-            Histórico de Abastecimentos
+        <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900 truncate">
+            Histórico de Abastecimentos · {activeVehicleLabel}
           </h3>
-          <span className="text-xs font-mono tabular-nums text-slate-500">
+          <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
             {orderedNewestFirst.length}{' '}
             {orderedNewestFirst.length === 1 ? 'registro' : 'registros'}
           </span>
@@ -1038,14 +1353,16 @@ export function FuelView({
               Nenhum abastecimento registrado ainda
             </p>
             <p className="text-xs text-slate-500">
-              Toque em "Abastecer" ou leia o QR Code / foto da NFC-e do posto para acompanhar seu consumo.
+              Toque em &ldquo;Abastecer&rdquo; ou leia o QR Code / foto da NFC-e do posto para acompanhar o consumo deste veículo.
             </p>
           </div>
         ) : (
           <ul className="divide-y divide-slate-100">
             {orderedNewestFirst.map((rec) => {
-              const stats = statsById.get(rec.id);
+              const stats = statsByIdAllVehicles.get(rec.id);
               const refPrice = getEffectiveReferencePrice(rec.fuelType);
+              const vehicleLabel = getRecordVehicleLabel(rec);
+              const isEditingOdom = editingOdometerId === rec.id;
 
               return (
                 <li
@@ -1053,23 +1370,97 @@ export function FuelView({
                   className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
                 >
                   <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span className="text-sm font-bold text-slate-900 truncate">
                         {rec.stationName}
                       </span>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
-                        {rec.fuelType}
-                      </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                      <span className="font-semibold text-slate-700">
+                        {vehicleLabel}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{rec.fuelType}</span>
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
                         {formatShortDateBR(rec.date)}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">
-                        {rec.odometerKm.toLocaleString('pt-BR')} km
-                      </span>
+                      {isEditingOdom ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const n = Number(
+                              editingOdometerValue.replace(',', '.')
+                            );
+                            if (
+                              onUpdateFuelRecordOdometer &&
+                              Number.isFinite(n) &&
+                              n > 0
+                            ) {
+                              onUpdateFuelRecordOdometer(
+                                rec.id,
+                                Math.round(n)
+                              );
+                            }
+                            setEditingOdometerId(null);
+                          }}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            autoFocus
+                            value={editingOdometerValue}
+                            onChange={(e) =>
+                              setEditingOdometerValue(e.target.value)
+                            }
+                            placeholder="km"
+                            className="w-24 min-h-[28px] px-2 rounded-md border border-emerald-400 text-xs font-mono tabular-nums text-slate-900"
+                          />
+                          <button
+                            type="submit"
+                            className="min-h-[28px] px-2 rounded-md bg-[#059669] text-white text-[11px] font-semibold"
+                          >
+                            Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingOdometerId(null)}
+                            className="min-h-[28px] px-1.5 rounded-md border border-slate-200 text-slate-500 text-[11px]"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      ) : rec.odometerKm > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onUpdateFuelRecordOdometer) return;
+                            setEditingOdometerId(rec.id);
+                            setEditingOdometerValue(String(rec.odometerKm));
+                          }}
+                          className="font-mono tabular-nums hover:text-[#059669] transition-colors"
+                          title="Editar odômetro"
+                        >
+                          {rec.odometerKm.toLocaleString('pt-BR')} km
+                        </button>
+                      ) : onUpdateFuelRecordOdometer ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingOdometerId(rec.id);
+                            setEditingOdometerValue('');
+                          }}
+                          className="text-[11px] font-semibold text-[#059669] hover:underline"
+                        >
+                          + Informar km
+                        </button>
+                      ) : (
+                        <span>Sem odômetro</span>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
                         {formatQuantityBR(rec.liters)} L
@@ -1117,8 +1508,8 @@ export function FuelView({
                         setDeleteTarget({
                           id: rec.id,
                           payload: {
-                            itemName: `${rec.stationName} · ${rec.fuelType}`,
-                            details: `${formatShortDateBR(
+                            itemName: `${rec.stationName} · ${vehicleLabel}`,
+                            details: `${rec.fuelType} · ${formatShortDateBR(
                               rec.date
                             )} · ${formatQuantityBR(rec.liters)} L · ${formatCurrencyBR(
                               rec.totalAmount
@@ -1144,7 +1535,7 @@ export function FuelView({
         open={fuelScannerOpen}
         onClose={() => setFuelScannerOpen(false)}
         title="Ler NFC-e do Posto"
-        subtitle="Leia o QR Code, cole a URL ou envie foto do cupom para preencher o abastecimento"
+        subtitle="Escolha o veículo e leia o QR Code, URL ou foto do cupom fiscal"
       >
         <input
           ref={fuelPhotoInputRef}
@@ -1163,6 +1554,31 @@ export function FuelView({
         />
 
         <div className="space-y-4">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-semibold text-slate-700">
+              Qual veículo foi abastecido?
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {vehicles.map((veh) => {
+                const isSelected = formVehicleId === veh.id;
+                return (
+                  <button
+                    key={veh.id}
+                    type="button"
+                    onClick={() => setFormVehicleId(veh.id)}
+                    className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-all ${
+                      isSelected
+                        ? 'bg-[#059669] text-white border-[#059669]'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Car className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{veh.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100">
             <button
               type="button"
@@ -1306,6 +1722,141 @@ export function FuelView({
             </div>
           )}
         </div>
+      </BottomSheet>
+
+      {/* Modal: Gerenciar Veículos da Casa */}
+      <BottomSheet
+        open={vehiclesModalOpen}
+        onClose={() => setVehiclesModalOpen(false)}
+        title="Veículos da Casa"
+        subtitle="Edite nomes/placas ou adicione outro veículo sincronizado na casa"
+      >
+        <form onSubmit={handleConfirmSaveVehicles} className="space-y-4">
+          <div className="space-y-2.5">
+            {vehicleDrafts.map((veh, idx) => (
+              <div
+                key={veh.id}
+                className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2"
+              >
+                <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <div className="sm:col-span-8">
+                    <label
+                      htmlFor={`veh-name-${veh.id}`}
+                      className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                    >
+                      Veículo {idx + 1}
+                    </label>
+                    <input
+                      id={`veh-name-${veh.id}`}
+                      type="text"
+                      required
+                      value={veh.name}
+                      onChange={(e) =>
+                        setVehicleDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === veh.id
+                              ? { ...item, name: e.target.value }
+                              : item
+                          )
+                        )
+                      }
+                      placeholder="Ex.: Renault Clio"
+                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                    />
+                  </div>
+                  <div className="sm:col-span-4">
+                    <label
+                      htmlFor={`veh-plate-${veh.id}`}
+                      className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                    >
+                      Placa (opcional)
+                    </label>
+                    <input
+                      id={`veh-plate-${veh.id}`}
+                      type="text"
+                      maxLength={10}
+                      value={veh.plate || ''}
+                      onChange={(e) =>
+                        setVehicleDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === veh.id
+                              ? { ...item, plate: e.target.value.toUpperCase() }
+                              : item
+                          )
+                        )
+                      }
+                      placeholder="ABC-1D23"
+                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                    />
+                  </div>
+                </div>
+
+                {vehicleDrafts.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVehicleDrafts((prev) =>
+                        prev.filter((item) => item.id !== veh.id)
+                      )
+                    }
+                    aria-label={`Remover ${veh.name}`}
+                    className="min-h-[40px] min-w-[40px] mt-4 rounded-lg text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-2 border-t border-slate-200 space-y-2">
+            <span className="block text-xs font-semibold text-slate-700">
+              Adicionar outro veículo
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <input
+                type="text"
+                value={newVehicleName}
+                onChange={(e) => setNewVehicleName(e.target.value)}
+                placeholder="Ex.: Honda CG 160 / Jeep"
+                className="sm:col-span-7 min-h-[42px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+              <input
+                type="text"
+                maxLength={10}
+                value={newVehiclePlate}
+                onChange={(e) => setNewVehiclePlate(e.target.value.toUpperCase())}
+                placeholder="Placa (opc.)"
+                className="sm:col-span-3 min-h-[42px] px-3 rounded-xl border border-slate-300 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+              <button
+                type="button"
+                disabled={!newVehicleName.trim()}
+                onClick={handleAddDraftVehicle}
+                className="sm:col-span-2 min-h-[42px] px-3 rounded-xl bg-slate-100 text-slate-800 text-xs font-semibold hover:bg-slate-200 disabled:opacity-50 inline-flex items-center justify-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Incluir</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-2 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setVehiclesModalOpen(false)}
+              className="flex-1 min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              className="flex-[1.5] min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 active:scale-[0.98] transition-all"
+            >
+              Salvar Veículos
+            </button>
+          </div>
+        </form>
       </BottomSheet>
 
       <ConfirmDeleteSheet

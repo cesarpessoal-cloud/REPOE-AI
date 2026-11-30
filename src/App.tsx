@@ -27,6 +27,7 @@ import {
   PantryItem,
   PriceRecord,
   Unit,
+  Vehicle,
 } from './types';
 import {
   canonicalizeCategory,
@@ -35,8 +36,14 @@ import {
 } from './utils/categories';
 import { getTodayISO } from './utils/dates';
 import { calculateForecast } from './utils/forecast';
-import { normalizeProductName } from './utils/nfce';
 import {
+  inferFuelTypeFromName,
+  isFuelProductLine,
+  isFuelReceiptDraft,
+  normalizeProductName,
+} from './utils/nfce';
+import {
+  createDefaultVehicles,
   createSeedFuelRecords,
   createSeedFuelReferencePrices,
   createSeedItems,
@@ -65,6 +72,13 @@ import { ItemDetailModal } from './components/ItemDetailModal';
 import { BackupModal } from './components/BackupModal';
 import { HouseholdSyncModal } from './components/HouseholdSyncModal';
 import { NfceScannerModal } from './components/NfceScannerModal';
+import { OfflineBanner, PWAInstallBanner } from './components/PWAInstallPrompt';
+import {
+  getNotificationStatus,
+  NotificationStatus,
+  notifyUrgentPantryItems,
+  requestPantryNotificationPermission,
+} from './utils/pantryNotifications';
 
 const STORAGE_KEY = 'repoe-ai:state:v1';
 const LEGACY_STORAGE_KEY = 'despensa-viva:state:v1';
@@ -77,6 +91,7 @@ interface StoredState {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
+  vehicles: Vehicle[];
   categories: string[];
   checkedPantryIds: string[];
   pantryQuantities: Record<string, number>;
@@ -158,6 +173,10 @@ function loadInitialState(): StoredState {
             ? parsed.fuelRecords
             : createSeedFuelRecords(todayISO),
           fuelReferencePrices: parsedFuelRefs,
+          vehicles:
+            Array.isArray(parsed.vehicles) && parsed.vehicles.length > 0
+              ? parsed.vehicles
+              : createDefaultVehicles(),
           categories: mergeAvailableCategories(
             Array.isArray(parsed.categories) ? parsed.categories : [],
             hydratedItems.map((i) => i.category),
@@ -193,6 +212,7 @@ function loadInitialState(): StoredState {
     casualExpenses: [],
     fuelRecords: createSeedFuelRecords(todayISO),
     fuelReferencePrices: createSeedFuelReferencePrices(),
+    vehicles: createDefaultVehicles(),
     categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
     checkedPantryIds: [],
     pantryQuantities: {},
@@ -226,6 +246,8 @@ export default function App() {
 
   // Toast feedback
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [notificationStatus, setNotificationStatus] =
+    useState<NotificationStatus>(() => getNotificationStatus());
 
   const supabaseEnabled = isSupabaseConfigured();
   const isRealtimeConnected = Boolean(
@@ -332,6 +354,7 @@ export default function App() {
                 casualExpenses: snapshotToPush.casualExpenses,
                 fuelRecords: snapshotToPush.fuelRecords,
                 fuelReferencePrices: snapshotToPush.fuelReferencePrices,
+                vehicles: snapshotToPush.vehicles,
                 categories: snapshotToPush.categories,
               });
               if (!result.ok) {
@@ -388,6 +411,12 @@ export default function App() {
             snapshot.fuelReferencePrices !== null
               ? snapshot.fuelReferencePrices
               : prev.fuelReferencePrices,
+          vehicles:
+            snapshot.vehicles !== null && snapshot.vehicles.length > 0
+              ? snapshot.vehicles
+              : prev.vehicles.length > 0
+              ? prev.vehicles
+              : createDefaultVehicles(),
           categories: mergeAvailableCategories(
             snapshot.categories,
             snapshot.items.map((i) => i.category),
@@ -428,6 +457,58 @@ export default function App() {
     );
     return unsubscribe;
   }, [supabaseEnabled, state.sync.householdId, refreshFromRemote]);
+
+  // Automatic pantry alerts on app open, Supabase sync, or item status transition (deduplicated per day)
+  useEffect(() => {
+    if (notificationStatus !== 'granted') return;
+    void notifyUrgentPantryItems(state.items);
+  }, [state.items, notificationStatus]);
+
+  const handleEnablePantryAlerts = useCallback(async () => {
+    const currentStatus = getNotificationStatus();
+    if (currentStatus === 'unsupported') {
+      setNotificationStatus('unsupported');
+      showToast(
+        'Notificações indisponíveis neste navegador. No iPhone, adicione o app à Tela de Início pelo Safari.'
+      );
+      return;
+    }
+
+    const nextStatus = await requestPantryNotificationPermission();
+    setNotificationStatus(nextStatus);
+
+    if (nextStatus === 'granted') {
+      const res = await notifyUrgentPantryItems(latestStateRef.current.items, {
+        force: true,
+      });
+      if (res.criticalCount + res.warningCount > 0) {
+        showToast(
+          `Alertas ativados! ${res.criticalCount + res.warningCount} item(ns) para repor notificado(s).`
+        );
+      } else {
+        showToast('Alertas da despensa ativados!');
+      }
+    } else if (nextStatus === 'denied') {
+      showToast(
+        'Permissão negada. Libere as notificações nas configurações do navegador.'
+      );
+    }
+  }, [showToast]);
+
+  const handleTestPantryAlerts = useCallback(async () => {
+    const res = await notifyUrgentPantryItems(latestStateRef.current.items, {
+      force: true,
+    });
+    if (res.notified) {
+      showToast(
+        res.criticalCount + res.warningCount > 0
+          ? 'Notificação de reposição enviada.'
+          : 'Notificação de confirmação enviada.'
+      );
+    } else {
+      showToast('Não foi possível exibir a notificação neste dispositivo.');
+    }
+  }, [showToast]);
 
   const todayISO = getTodayISO();
 
@@ -473,6 +554,10 @@ export default function App() {
         localCasualExpenses: current.casualExpenses,
         localFuelRecords: current.fuelRecords,
         localFuelReferencePrices: current.fuelReferencePrices,
+        localVehicles:
+          current.vehicles.length > 0
+            ? current.vehicles
+            : createDefaultVehicles(),
         localCategories: availableCategories,
       });
 
@@ -506,6 +591,12 @@ export default function App() {
           snapshot.fuelReferencePrices !== null
             ? snapshot.fuelReferencePrices
             : prev.fuelReferencePrices,
+        vehicles:
+          snapshot.vehicles !== null && snapshot.vehicles.length > 0
+            ? snapshot.vehicles
+            : prev.vehicles.length > 0
+            ? prev.vehicles
+            : createDefaultVehicles(),
         categories: mergeAvailableCategories(
           snapshot.categories,
           snapshot.items.map((i) => i.category),
@@ -1160,23 +1251,27 @@ export default function App() {
     );
   };
 
-  // NFC-e Receipt Confirmation with 3-way Triage (restock, add_routine, casual, ignore)
+  // NFC-e Receipt Confirmation with 3-way Triage (restock, add_routine, casual, ignore) + Fuel routing
   const handleConfirmNfceReceipt = (draft: NfceReceiptDraft) => {
     const validLines = draft.items.filter((line) => line.rawName.trim());
     if (validLines.length === 0) return;
 
     const marketName = draft.marketName.trim() || 'Supermercado';
     const purchaseDate = draft.date || todayISO;
+    const receiptIsFuel = isFuelReceiptDraft(draft);
 
     let restockedCount = 0;
     let addedRoutineCount = 0;
     let casualCount = 0;
+    let fuelAddedCount = 0;
     let newlyIgnoredCount = 0;
 
     commitState((prev) => {
       let nextItems = [...prev.items];
       const newPriceRecords: PriceRecord[] = [];
       const newCasualExpenses: CasualExpense[] = [];
+      const newFuelRecords: FuelRecord[] = [];
+      const nextFuelRefs: FuelReferencePrices = { ...prev.fuelReferencePrices };
       const nextIgnored = [...prev.ignoredItems];
       const restockedIds = new Set<string>();
       const nextQuantities = { ...prev.pantryQuantities };
@@ -1184,6 +1279,13 @@ export default function App() {
         prev.categories,
         validLines.map((l) => l.category)
       );
+
+      const fallbackVehicle =
+        prev.vehicles.find((v) => v.id === draft.vehicleId) ??
+        prev.vehicles[0] ??
+        createDefaultVehicles()[0];
+      const resolvedVehicleId = draft.vehicleId || fallbackVehicle?.id;
+      const resolvedVehicleName = draft.vehicleName || fallbackVehicle?.name;
 
       for (const line of validLines) {
         const qty = Math.max(0.01, Number(line.quantity) || 1);
@@ -1193,6 +1295,41 @@ export default function App() {
             inferCategoryFromName(line.rawName, marketName, batchCategories),
           batchCategories
         );
+
+        if (
+          receiptIsFuel &&
+          line.triageAction !== 'ignore' &&
+          isFuelProductLine(line.rawName, resolvedCat)
+        ) {
+          fuelAddedCount++;
+          const fuelType = inferFuelTypeFromName(line.rawName);
+          const totalAmount = Math.round(qty * unitPrice * 100) / 100;
+          newFuelRecords.push({
+            id: generateId('fuel'),
+            date: purchaseDate,
+            stationName: marketName,
+            fuelType,
+            pricePerLiter: unitPrice,
+            liters: qty,
+            totalAmount,
+            odometerKm:
+              draft.odometerKm != null && draft.odometerKm > 0
+                ? Math.round(draft.odometerKm)
+                : 0,
+            vehicleId: resolvedVehicleId,
+            vehicleName: resolvedVehicleName,
+            createdAt: new Date().toISOString(),
+          });
+
+          const currentRef = nextFuelRefs[fuelType];
+          if (
+            unitPrice > 0 &&
+            (currentRef == null || currentRef <= 0 || unitPrice < currentRef)
+          ) {
+            nextFuelRefs[fuelType] = unitPrice;
+          }
+          continue;
+        }
 
         if (line.triageAction === 'restock' && line.matchedItemId) {
           const targetId = line.matchedItemId;
@@ -1353,6 +1490,8 @@ export default function App() {
         extraItems: nextExtras,
         priceRecords: [...prev.priceRecords, ...newPriceRecords],
         casualExpenses: [...prev.casualExpenses, ...newCasualExpenses],
+        fuelRecords: [...newFuelRecords, ...prev.fuelRecords],
+        fuelReferencePrices: nextFuelRefs,
         ignoredItems: nextIgnored,
         checkedPantryIds: prev.checkedPantryIds.filter(
           (id) => !restockedIds.has(id)
@@ -1362,6 +1501,11 @@ export default function App() {
     });
 
     const summaryParts: string[] = [];
+    if (fuelAddedCount > 0) {
+      summaryParts.push(
+        `${fuelAddedCount} abastecimento${fuelAddedCount > 1 ? 's' : ''}`
+      );
+    }
     if (restockedCount > 0) summaryParts.push(`${restockedCount} reposto(s)`);
     if (addedRoutineCount > 0)
       summaryParts.push(`${addedRoutineCount} na rotina`);
@@ -1588,9 +1732,49 @@ export default function App() {
     showToast(`Preço de referência (${fuelType}) atualizado.`);
   };
 
+  const handleUpdateFuelRecordOdometer = (
+    recordId: string,
+    odometerKm: number
+  ) => {
+    const cleanOdo = Math.max(0, Math.round(odometerKm));
+    commitState((prev) => ({
+      ...prev,
+      fuelRecords: prev.fuelRecords.map((r) =>
+        r.id === recordId ? { ...r, odometerKm: cleanOdo } : r
+      ),
+    }));
+    showToast('Odômetro atualizado e consumo recalculado.');
+  };
+
+  const handleSaveVehicles = (nextVehicles: Vehicle[]) => {
+    const cleaned = nextVehicles
+      .map((v) => ({
+        id: v.id,
+        name: v.name.trim(),
+        plate: v.plate?.trim() ? v.plate.trim().toUpperCase() : undefined,
+      }))
+      .filter((v) => v.name.length > 0);
+    const finalVehicles =
+      cleaned.length > 0 ? cleaned : createDefaultVehicles();
+
+    commitState((prev) => {
+      const byId = new Map(finalVehicles.map((v) => [v.id, v]));
+      return {
+        ...prev,
+        vehicles: finalVehicles,
+        fuelRecords: prev.fuelRecords.map((r) => {
+          if (!r.vehicleId) return r;
+          const updated = byId.get(r.vehicleId);
+          return updated ? { ...r, vehicleName: updated.name } : r;
+        }),
+      };
+    });
+    showToast('Veículos da casa atualizados e sincronizados.');
+  };
+
   // Backup handlers
   const handleExportBackup = (): BackupPayload => ({
-    version: 4,
+    version: 5,
     exportedAt: new Date().toISOString(),
     items: state.items,
     extraItems: state.extraItems,
@@ -1599,6 +1783,7 @@ export default function App() {
     casualExpenses: state.casualExpenses,
     fuelRecords: state.fuelRecords,
     fuelReferencePrices: state.fuelReferencePrices,
+    vehicles: state.vehicles,
     categories: availableCategories,
   });
 
@@ -1630,6 +1815,12 @@ export default function App() {
         typeof payload.fuelReferencePrices === 'object'
           ? { ...prev.fuelReferencePrices, ...payload.fuelReferencePrices }
           : prev.fuelReferencePrices,
+      vehicles:
+        Array.isArray(payload.vehicles) && payload.vehicles.length > 0
+          ? payload.vehicles
+          : prev.vehicles.length > 0
+          ? prev.vehicles
+          : createDefaultVehicles(),
       categories: mergeAvailableCategories(
         Array.isArray(payload.categories) ? payload.categories : [],
         payload.items.map((i) => i.category),
@@ -1655,6 +1846,7 @@ export default function App() {
       casualExpenses: [],
       fuelRecords: createSeedFuelRecords(today),
       fuelReferencePrices: createSeedFuelReferencePrices(),
+      vehicles: createDefaultVehicles(),
       categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
       checkedPantryIds: [],
       pantryQuantities: {},
@@ -1776,8 +1968,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Household Sync Status Strip */}
-      <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3">
+      {/* Household Sync Status Strip + PWA Install / Offline Banners */}
+      <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-white border border-slate-200/80 text-xs">
           <div className="flex items-center gap-2 text-slate-600 min-w-0">
             {isRealtimeConnected ? (
@@ -1819,6 +2011,9 @@ export default function App() {
             <span>Casa Compartilhada / Sincronizar</span>
           </button>
         </div>
+
+        <OfflineBanner />
+        <PWAInstallBanner onInstalledToast={(msg) => showToast(msg)} />
       </div>
 
       {/* Main Content Canvas */}
@@ -1826,6 +2021,9 @@ export default function App() {
         {activeTab === 'painel' && (
           <DashboardView
             items={state.items}
+            notificationStatus={notificationStatus}
+            onEnablePantryAlerts={handleEnablePantryAlerts}
+            onTestPantryAlerts={handleTestPantryAlerts}
             onMarkFinished={handleMarkFinished}
             onOpenRestock={(item) => setRestockTarget(item)}
             onSelectItem={(item) => setDetailTarget(item)}
@@ -1874,9 +2072,12 @@ export default function App() {
           <FuelView
             fuelRecords={state.fuelRecords}
             fuelReferencePrices={state.fuelReferencePrices}
+            vehicles={state.vehicles}
             onAddFuelRecord={handleAddFuelRecord}
+            onUpdateFuelRecordOdometer={handleUpdateFuelRecordOdometer}
             onDeleteFuelRecord={handleDeleteFuelRecord}
             onUpdateFuelReferencePrice={handleUpdateFuelReferencePrice}
+            onSaveVehicles={handleSaveVehicles}
           />
         )}
 
@@ -2054,6 +2255,11 @@ export default function App() {
         isSyncing={isSyncing}
         syncError={syncError}
         syncWarning={syncWarning}
+        notificationStatus={notificationStatus}
+        urgentPantryCount={autoShoppingItems.length}
+        onEnablePantryAlerts={handleEnablePantryAlerts}
+        onTestPantryAlerts={handleTestPantryAlerts}
+        onInstalledToast={(msg) => showToast(msg)}
         onConnectHousehold={handleConnectHousehold}
         onDisconnectHousehold={handleDisconnectHousehold}
         onForceRefresh={refreshFromRemote}
@@ -2066,6 +2272,7 @@ export default function App() {
         ignoredItems={state.ignoredItems}
         priceRecords={state.priceRecords}
         availableCategories={availableCategories}
+        vehicles={state.vehicles}
         onConfirmReceipt={handleConfirmNfceReceipt}
       />
     </div>

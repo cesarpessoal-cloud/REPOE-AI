@@ -3,10 +3,12 @@ import { Html5Qrcode } from 'html5-qrcode';
 import {
   Ban,
   Camera,
+  Car,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Fuel,
   ImagePlus,
   Link2,
   Loader2,
@@ -27,7 +29,9 @@ import {
   PriceRecord,
   UNITS,
   Unit,
+  Vehicle,
 } from '../types';
+import { createDefaultVehicles } from '../data/seedData';
 import {
   canonicalizeCategory,
   inferCategoryFromName,
@@ -37,6 +41,8 @@ import {
 import { getTodayISO } from '../utils/dates';
 import {
   buildSimulatedReceiptDraft,
+  isFuelProductLine,
+  isFuelReceiptDraft,
   parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
 } from '../utils/nfce';
@@ -51,6 +57,7 @@ interface NfceScannerModalProps {
   ignoredItems: IgnoredItem[];
   priceRecords?: PriceRecord[];
   availableCategories?: string[];
+  vehicles?: Vehicle[];
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
 }
 
@@ -63,8 +70,12 @@ export function NfceScannerModal({
   ignoredItems,
   priceRecords = [],
   availableCategories = [],
+  vehicles = [],
   onConfirmReceipt,
 }: NfceScannerModalProps) {
+  const householdVehicles =
+    vehicles.length > 0 ? vehicles : createDefaultVehicles();
+
   const [step, setStep] = useState<'capture' | 'review'>('capture');
   const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
   const [urlInput, setUrlInput] = useState('');
@@ -80,6 +91,10 @@ export function NfceScannerModal({
   const [manualCategoryLineIds, setManualCategoryLineIds] = useState<
     Record<string, boolean>
   >({});
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>(
+    () => householdVehicles[0]?.id || 'veh-clio'
+  );
+  const [fuelOdometerInput, setFuelOdometerInput] = useState('');
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -121,8 +136,14 @@ export function NfceScannerModal({
       setCustomCatLineId(null);
       setCustomCatInput('');
       setManualCategoryLineIds({});
+      setFuelOdometerInput('');
+    } else if (
+      householdVehicles.length > 0 &&
+      !householdVehicles.some((v) => v.id === selectedVehicleId)
+    ) {
+      setSelectedVehicleId(householdVehicles[0].id);
     }
-  }, [open]);
+  }, [open, householdVehicles, selectedVehicleId]);
 
   useEffect(() => {
     if (!open || step !== 'capture' || captureMode !== 'camera') {
@@ -287,16 +308,35 @@ export function NfceScannerModal({
     [];
   const autoIgnoredLines = draft?.items.filter((i) => i.autoIgnored) ?? [];
 
+  const isFuelReceipt = isFuelReceiptDraft(draft);
+
+  const selectedVehicle =
+    householdVehicles.find((v) => v.id === selectedVehicleId) ??
+    householdVehicles[0];
+
+  const fuelLinesCount = isFuelReceipt
+    ? draft?.items.filter(
+        (i) =>
+          i.rawName.trim() &&
+          i.triageAction !== 'ignore' &&
+          isFuelProductLine(i.rawName, i.category)
+      ).length ?? 0
+    : 0;
+
   const restockOrAddCount =
     draft?.items.filter(
       (i) =>
         i.rawName.trim() &&
+        !(isFuelReceipt && isFuelProductLine(i.rawName, i.category)) &&
         (i.triageAction === 'restock' || i.triageAction === 'add_routine')
     ).length ?? 0;
 
   const casualCount =
     draft?.items.filter(
-      (i) => i.rawName.trim() && i.triageAction === 'casual'
+      (i) =>
+        i.rawName.trim() &&
+        !(isFuelReceipt && isFuelProductLine(i.rawName, i.category)) &&
+        i.triageAction === 'casual'
     ).length ?? 0;
 
   const receiptTotal =
@@ -309,7 +349,20 @@ export function NfceScannerModal({
 
   const handleConfirm = () => {
     if (!draft) return;
-    onConfirmReceipt(draft);
+    if (isFuelReceipt) {
+      const parsedOdo = Number(fuelOdometerInput.replace(',', '.'));
+      onConfirmReceipt({
+        ...draft,
+        vehicleId: selectedVehicle?.id,
+        vehicleName: selectedVehicle?.name,
+        odometerKm:
+          Number.isFinite(parsedOdo) && parsedOdo > 0
+            ? Math.round(parsedOdo)
+            : null,
+      });
+    } else {
+      onConfirmReceipt(draft);
+    }
     onClose();
   };
 
@@ -573,7 +626,19 @@ export function NfceScannerModal({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between text-xs text-slate-600 px-0.5">
               <span className="truncate">
-                <strong>{restockOrAddCount}</strong> p/ estoque
+                {fuelLinesCount > 0 && (
+                  <>
+                    <strong>{fuelLinesCount}</strong> abastecimento
+                    {fuelLinesCount > 1 ? 's' : ''}
+                    {selectedVehicle ? ` (${selectedVehicle.name})` : ''}
+                    {(restockOrAddCount > 0 || casualCount > 0) && ' · '}
+                  </>
+                )}
+                {(restockOrAddCount > 0 || fuelLinesCount === 0) && (
+                  <>
+                    <strong>{restockOrAddCount}</strong> p/ estoque
+                  </>
+                )}
                 {casualCount > 0 && (
                   <>
                     {' · '}
@@ -900,7 +965,7 @@ export function NfceScannerModal({
                   htmlFor="nfce-market-name"
                   className="block text-xs font-semibold text-slate-700 mb-1"
                 >
-                  Nome do Mercado
+                  {isFuelReceipt ? 'Nome do Posto' : 'Nome do Mercado'}
                 </label>
                 <input
                   id="nfce-market-name"
@@ -931,6 +996,77 @@ export function NfceScannerModal({
                 />
               </div>
             </div>
+
+            {isFuelReceipt && (
+              <section className="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Car className="w-4 h-4 text-[#059669] shrink-0" />
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Qual veículo foi abastecido?
+                    </h3>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#059669]">
+                    <Fuel className="w-3 h-3" />
+                    <span>Nota de Posto</span>
+                  </span>
+                </div>
+
+                <div
+                  className="flex flex-wrap gap-2"
+                  role="group"
+                  aria-label="Qual veículo foi abastecido?"
+                >
+                  {householdVehicles.map((vehicle) => {
+                    const isSelected = vehicle.id === selectedVehicle?.id;
+                    return (
+                      <button
+                        key={vehicle.id}
+                        type="button"
+                        onClick={() => setSelectedVehicleId(vehicle.id)}
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold border transition-all inline-flex items-center gap-1.5 ${
+                          isSelected
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <Car className="w-3.5 h-3.5 shrink-0" />
+                        <span>{vehicle.name}</span>
+                        {vehicle.plate && (
+                          <span
+                            className={`text-[10px] font-mono ${
+                              isSelected ? 'text-slate-300' : 'text-slate-400'
+                            }`}
+                          >
+                            ({vehicle.plate})
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="nfce-fuel-odometer"
+                    className="block text-[11px] font-semibold text-slate-700 mb-1"
+                  >
+                    Odômetro atual (km) — opcional para calcular km/L
+                  </label>
+                  <input
+                    id="nfce-fuel-odometer"
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    step="1"
+                    value={fuelOdometerInput}
+                    onChange={(e) => setFuelOdometerInput(e.target.value)}
+                    placeholder="Ex.: 82940"
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-emerald-200 bg-white text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                  />
+                </div>
+              </section>
+            )}
 
             {/* Group 1: Recognized Pantry Items */}
             <section className="space-y-2.5">

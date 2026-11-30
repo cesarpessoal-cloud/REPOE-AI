@@ -10,6 +10,7 @@ import {
   PantryItem,
   PriceRecord,
   Unit,
+  Vehicle,
 } from '../types';
 
 const DEFAULT_SUPABASE_URL = 'https://aiaisnzcutrhwtbdvwtv.supabase.co';
@@ -133,6 +134,7 @@ create table if not exists public.households (
   casual_expenses jsonb not null default '[]'::jsonb,
   fuel_records jsonb not null default '[]'::jsonb,
   fuel_reference_prices jsonb not null default '{}'::jsonb,
+  vehicles jsonb not null default '[]'::jsonb,
   categories jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
 );
@@ -142,6 +144,7 @@ alter table public.households add column if not exists extra_items jsonb not nul
 alter table public.households add column if not exists casual_expenses jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_records jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_reference_prices jsonb not null default '{}'::jsonb;
+alter table public.households add column if not exists vehicles jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists categories jsonb not null default '[]'::jsonb;
 
 create table if not exists public.items (
@@ -234,6 +237,7 @@ export interface RemoteSnapshot {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[] | null;
   fuelReferencePrices: FuelReferencePrices | null;
+  vehicles: Vehicle[] | null;
   categories: string[];
 }
 
@@ -364,6 +368,19 @@ export async function fetchHouseholdSnapshot(
       ? (household.fuel_reference_prices as FuelReferencePrices)
       : {};
 
+  const vehicles: Vehicle[] | null =
+    household.vehicles === undefined
+      ? null
+      : Array.isArray(household.vehicles)
+      ? household.vehicles.filter(
+          (v: unknown): v is Vehicle =>
+            Boolean(v) &&
+            typeof v === 'object' &&
+            typeof (v as Vehicle).id === 'string' &&
+            typeof (v as Vehicle).name === 'string'
+        )
+      : [];
+
   const categories: string[] = Array.isArray(household.categories)
     ? household.categories.filter((c: unknown): c is string => typeof c === 'string')
     : [];
@@ -380,6 +397,7 @@ export async function fetchHouseholdSnapshot(
     casualExpenses,
     fuelRecords,
     fuelReferencePrices,
+    vehicles,
     categories,
   };
 }
@@ -394,6 +412,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
   localCasualExpenses: CasualExpense[];
   localFuelRecords: FuelRecord[];
   localFuelReferencePrices: FuelReferencePrices;
+  localVehicles?: Vehicle[];
   localCategories?: string[];
 }): Promise<RemoteSnapshot | null> {
   const client = getSupabaseClient();
@@ -427,6 +446,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     casual_expenses: params.localCasualExpenses,
     fuel_records: params.localFuelRecords,
     fuel_reference_prices: params.localFuelReferencePrices,
+    vehicles: params.localVehicles ?? [],
     categories: params.localCategories ?? [],
   };
 
@@ -479,6 +499,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     casualExpenses: params.localCasualExpenses,
     fuelRecords: params.localFuelRecords,
     fuelReferencePrices: params.localFuelReferencePrices,
+    vehicles: params.localVehicles,
     categories: params.localCategories,
   });
 
@@ -503,6 +524,7 @@ export async function pushFullStateToSupabase(params: {
   casualExpenses: CasualExpense[];
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
+  vehicles?: Vehicle[];
   categories?: string[];
 }): Promise<SyncPushResult> {
   const client = getSupabaseClient();
@@ -518,12 +540,13 @@ export async function pushFullStateToSupabase(params: {
     casualExpenses,
     fuelRecords,
     fuelReferencePrices,
+    vehicles,
     categories,
   } = params;
   const nowISO = new Date().toISOString();
   let schemaWarning: string | undefined;
 
-  // 1. Update households row (extra_items, casual_expenses, fuel_records, fuel_reference_prices, categories)
+  // 1. Update households row (extra_items, casual_expenses, fuel_records, fuel_reference_prices, vehicles, categories)
   const { error: hFullErr } = await client
     .from('households')
     .update({
@@ -533,6 +556,7 @@ export async function pushFullStateToSupabase(params: {
       casual_expenses: casualExpenses,
       fuel_records: fuelRecords,
       fuel_reference_prices: fuelReferencePrices,
+      vehicles: vehicles ?? [],
       categories: categories ?? [],
     })
     .eq('id', householdId);
@@ -544,7 +568,7 @@ export async function pushFullStateToSupabase(params: {
         hFullErr.message
       );
       schemaWarning =
-        'Execute o SQL atualizado no Supabase para sincronizar também Combustível e Categorias dinâmicas entre celulares.';
+        'Execute o SQL atualizado no Supabase para sincronizar também Veículos, Combustível e Categorias dinâmicas entre celulares.';
 
       const { error: hMidErr } = await client
         .from('households')

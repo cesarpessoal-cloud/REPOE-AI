@@ -11,10 +11,15 @@ import {
 import { PantryItem, StockStatus } from '../types';
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { getForecastPhrase, sortItemsByPriority } from '../utils/forecast';
+import { NotificationStatus } from '../utils/pantryNotifications';
+import { PantryAlertsCard } from '../components/PantryAlertsCard';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface DashboardViewProps {
   items: PantryItem[];
+  notificationStatus: NotificationStatus;
+  onEnablePantryAlerts: () => void | Promise<void>;
+  onTestPantryAlerts: () => void | Promise<void>;
   onMarkFinished: (itemId: string) => void;
   onOpenRestock: (item: PantryItem) => void;
   onSelectItem: (item: PantryItem) => void;
@@ -24,6 +29,9 @@ interface DashboardViewProps {
 
 export function DashboardView({
   items,
+  notificationStatus,
+  onEnablePantryAlerts,
+  onTestPantryAlerts,
   onMarkFinished,
   onOpenRestock,
   onSelectItem,
@@ -150,6 +158,15 @@ export function DashboardView({
           Abrir leitor
         </span>
       </button>
+
+      {/* Smart Pantry Alerts */}
+      <PantryAlertsCard
+        compact
+        status={notificationStatus}
+        urgentCount={criticalCount + warningCount}
+        onEnableAlerts={onEnablePantryAlerts}
+        onTestAlerts={onTestPantryAlerts}
+      />
 
       {/* Section header */}
       <div className="flex items-center justify-between gap-3">

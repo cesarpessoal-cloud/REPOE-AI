@@ -111,6 +111,12 @@ export const FUEL_TYPES = [
 
 export type FuelType = (typeof FUEL_TYPES)[number];
 
+export interface Vehicle {
+  id: string;
+  name: string;
+  plate?: string;
+}
+
 export interface FuelRecord {
   id: string;
   date: string; // YYYY-MM-DD
@@ -120,6 +126,8 @@ export interface FuelRecord {
   liters: number;
   totalAmount: number;
   odometerKm: number;
+  vehicleId?: string;
+  vehicleName?: string;
   createdAt?: string;
 }
 
@@ -150,6 +158,7 @@ export interface BackupPayload {
   casualExpenses?: CasualExpense[];
   fuelRecords?: FuelRecord[];
   fuelReferencePrices?: FuelReferencePrices;
+  vehicles?: Vehicle[];
   categories?: string[];
 }
 
@@ -175,5 +184,8 @@ export interface NfceReceiptDraft {
   totalAmount?: number | null;
   sourceNote?: string;
   technicalError?: string | null;
+  vehicleId?: string;
+  vehicleName?: string;
+  odometerKm?: number | null;
   items: NfceDraftItem[];
 }

@@ -17,7 +17,10 @@ import {
   normalizeInviteCode,
   SUPABASE_SQL_SCHEMA,
 } from '../services/syncService';
+import { NotificationStatus } from '../utils/pantryNotifications';
 import { BottomSheet } from './BottomSheet';
+import { PantryAlertsCard } from './PantryAlertsCard';
+import { PWAInstallModalCard } from './PWAInstallPrompt';
 
 interface HouseholdSyncModalProps {
   open: boolean;
@@ -26,6 +29,11 @@ interface HouseholdSyncModalProps {
   isSyncing: boolean;
   syncError?: string | null;
   syncWarning?: string | null;
+  notificationStatus: NotificationStatus;
+  urgentPantryCount: number;
+  onEnablePantryAlerts: () => void | Promise<void>;
+  onTestPantryAlerts?: () => void | Promise<void>;
+  onInstalledToast?: (msg: string) => void;
   onConnectHousehold: (inviteCode: string, memberName: string) => Promise<void>;
   onDisconnectHousehold: () => void;
   onForceRefresh: () => Promise<void>;
@@ -38,6 +46,11 @@ export function HouseholdSyncModal({
   isSyncing,
   syncError,
   syncWarning,
+  notificationStatus,
+  urgentPantryCount,
+  onEnablePantryAlerts,
+  onTestPantryAlerts,
+  onInstalledToast,
   onConnectHousehold,
   onDisconnectHousehold,
   onForceRefresh,
@@ -271,6 +284,16 @@ export function HouseholdSyncModal({
             Desvincular código desta casa
           </button>
         )}
+
+        <div className="border-t border-slate-200 pt-3 space-y-2.5">
+          <PWAInstallModalCard onInstalledToast={onInstalledToast} />
+          <PantryAlertsCard
+            status={notificationStatus}
+            urgentCount={urgentPantryCount}
+            onEnableAlerts={onEnablePantryAlerts}
+            onTestAlerts={onTestPantryAlerts}
+          />
+        </div>
 
         {/* SQL Schema Drawer for Supabase Setup */}
         <div className="border-t border-slate-200 pt-3">

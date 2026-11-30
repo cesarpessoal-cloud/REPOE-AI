@@ -444,6 +444,36 @@ export function inferFuelTypeFromName(
   return 'Gasolina Comum';
 }
 
+const GAS_STATION_NAME_REGEX =
+  /\b(posto|auto posto|autoposto|combustivel|combustiveis|abastecimento|shell|ipiranga|petrobras|br mania|raizen|texaco|vibra|sim rede|ale combustiveis|roda brasil)\b/;
+
+const FUEL_PRODUCT_NAME_REGEX =
+  /\b(gasolina|etanol|alcool|diesel|gnv|v power|podium|dtclean|gasolina c|gasolina comum|gasolina aditivada|etanol hidratado)\b/;
+
+export function isFuelStationName(marketName: string): boolean {
+  const norm = normalizeProductName(marketName);
+  return norm.length > 0 && GAS_STATION_NAME_REGEX.test(norm);
+}
+
+export function isFuelProductLine(rawName: string, category?: string): boolean {
+  const catNorm = normalizeProductName(category || '');
+  if (catNorm === 'combustivel' || catNorm === 'combustiveis') {
+    return true;
+  }
+  const norm = normalizeProductName(rawName);
+  return norm.length > 0 && FUEL_PRODUCT_NAME_REGEX.test(norm);
+}
+
+export function isFuelReceiptDraft(draft: NfceReceiptDraft | null): boolean {
+  if (!draft) return false;
+  if (isFuelStationName(draft.marketName)) return true;
+  return draft.items.some(
+    (line) =>
+      line.triageAction !== 'ignore' &&
+      isFuelProductLine(line.rawName, line.category)
+  );
+}
+
 /**
  * Generates a realistic Brazilian NFC-e draft containing both recognized
  * pantry items and out-of-routine items to demonstrate triage immediately.
