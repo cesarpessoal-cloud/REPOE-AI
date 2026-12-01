@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
+  Car,
   Cloud,
-  Fuel,
   HardDrive,
   LayoutGrid,
   Package,
@@ -29,6 +29,8 @@ import {
   PriceRecord,
   Unit,
   Vehicle,
+  VehicleDocument,
+  VehicleMaintenance,
 } from './types';
 import {
   canonicalizeCategory,
@@ -53,6 +55,7 @@ import {
   createSeedPriceRecords,
 } from './data/seedData';
 import {
+  clearHouseholdSessionCredentials,
   deleteRemoteIgnoredItem,
   deleteRemoteItem,
   deleteRemotePriceRecord,
@@ -62,10 +65,14 @@ import {
   isValidPin,
   joinOrCreateSupabaseHousehold,
   normalizeInviteCode,
+  pinsMatch,
   pushFullStateToSupabase,
+  readSavedHouseholdCredentials,
   sanitizePinInput,
+  saveHouseholdSessionCredentials,
   subscribeHouseholdRealtime,
   updateHouseholdPin,
+  verifyHouseholdAccess,
 } from './services/syncService';
 import { DashboardView } from './views/DashboardView';
 import { ShoppingListView } from './views/ShoppingListView';
@@ -76,6 +83,7 @@ import { RestockModal } from './components/RestockModal';
 import { ItemFormModal, ItemFormValues } from './components/ItemFormModal';
 import { ItemDetailModal } from './components/ItemDetailModal';
 import { BackupModal } from './components/BackupModal';
+import { HouseholdLoginScreen } from './components/HouseholdLoginScreen';
 import { HouseholdSyncModal } from './components/HouseholdSyncModal';
 import { NfceScannerModal } from './components/NfceScannerModal';
 import { OfflineBanner, PWAInstallBanner } from './components/PWAInstallPrompt';
@@ -85,6 +93,7 @@ import {
   notifyUrgentPantryItems,
   requestPantryNotificationPermission,
 } from './utils/pantryNotifications';
+import { collectUrgentVehicleAlerts } from './utils/vehicles';
 
 const STORAGE_KEY = 'repoe-ai:state:v1';
 const LEGACY_STORAGE_KEY = 'despensa-viva:state:v1';
@@ -98,6 +107,8 @@ interface StoredState {
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
   vehicles: Vehicle[];
+  vehicleMaintenances: VehicleMaintenance[];
+  vehicleDocuments: VehicleDocument[];
   categories: string[];
   importedReceiptKeys: ImportedReceiptEntry[];
   checkedPantryIds: string[];
@@ -171,6 +182,15 @@ function loadInitialState(): StoredState {
           ? parsed.casualExpenses
           : [];
 
+        const savedCreds = readSavedHouseholdCredentials();
+        const rawSync =
+          parsed.sync && typeof parsed.sync === 'object'
+            ? { ...defaultSync, ...parsed.sync }
+            : defaultSync;
+
+        const resolvedInviteCode = savedCreds.code || rawSync.inviteCode;
+        const resolvedPin = savedCreds.pin;
+
         return {
           items: hydratedItems,
           extraItems: parsedExtras,
@@ -185,6 +205,12 @@ function loadInitialState(): StoredState {
             Array.isArray(parsed.vehicles) && parsed.vehicles.length > 0
               ? parsed.vehicles
               : createDefaultVehicles(),
+          vehicleMaintenances: Array.isArray(parsed.vehicleMaintenances)
+            ? parsed.vehicleMaintenances
+            : [],
+          vehicleDocuments: Array.isArray(parsed.vehicleDocuments)
+            ? parsed.vehicleDocuments
+            : [],
           categories: mergeAvailableCategories(
             Array.isArray(parsed.categories) ? parsed.categories : [],
             hydratedItems.map((i) => i.category),
@@ -202,10 +228,11 @@ function loadInitialState(): StoredState {
             parsed.pantryQuantities && typeof parsed.pantryQuantities === 'object'
               ? parsed.pantryQuantities
               : {},
-          sync:
-            parsed.sync && typeof parsed.sync === 'object'
-              ? { ...defaultSync, ...parsed.sync }
-              : defaultSync,
+          sync: {
+            ...rawSync,
+            inviteCode: resolvedInviteCode,
+            accessPin: resolvedPin,
+          },
         };
       }
     }
@@ -224,6 +251,8 @@ function loadInitialState(): StoredState {
     fuelRecords: createSeedFuelRecords(todayISO),
     fuelReferencePrices: createSeedFuelReferencePrices(),
     vehicles: createDefaultVehicles(),
+    vehicleMaintenances: [],
+    vehicleDocuments: [],
     categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
     importedReceiptKeys: [],
     checkedPantryIds: [],
@@ -305,6 +334,19 @@ export default function App() {
   const latestStateRef = useRef<StoredState>(state);
   const syncChainRef = useRef<Promise<void>>(Promise.resolve());
   const [activeTab, setActiveTab] = useState<AppTab>('painel');
+
+  // Session gate state
+  const [sessionStatus, setSessionStatus] = useState<
+    'checking' | 'ready' | 'login_required'
+  >(() =>
+    isSupabaseConfigured() && Boolean(state.sync.householdId)
+      ? 'checking'
+      : 'ready'
+  );
+  const [loginReasonMessage, setLoginReasonMessage] = useState<string | null>(
+    null
+  );
+  const [loginPromptCode, setLoginPromptCode] = useState<string | null>(null);
 
   // Modals
   const [restockTarget, setRestockTarget] = useState<PantryItem | null>(null);
@@ -431,6 +473,8 @@ export default function App() {
                 fuelRecords: snapshotToPush.fuelRecords,
                 fuelReferencePrices: snapshotToPush.fuelReferencePrices,
                 vehicles: snapshotToPush.vehicles,
+                vehicleMaintenances: snapshotToPush.vehicleMaintenances,
+                vehicleDocuments: snapshotToPush.vehicleDocuments,
                 categories: snapshotToPush.categories,
                 importedReceiptKeys: snapshotToPush.importedReceiptKeys,
               });
@@ -463,15 +507,129 @@ export default function App() {
     [showToast]
   );
 
+  const invalidateHouseholdSession = useCallback(
+    (reason: string, suggestedCode?: string | null) => {
+      clearHouseholdSessionCredentials();
+
+      setRestockTarget(null);
+      setDetailTarget(null);
+      setFormOpen(false);
+      setEditingItem(null);
+      setBackupOpen(false);
+      setSyncOpen(false);
+      setScannerOpen(false);
+      setFocusedReceiptEntry(null);
+      setSyncError(null);
+      setSyncWarning(null);
+
+      updateLocalState((prev) => ({
+        ...prev,
+        items: [],
+        extraItems: [],
+        priceRecords: [],
+        ignoredItems: [],
+        casualExpenses: [],
+        fuelRecords: [],
+        fuelReferencePrices: {},
+        vehicles: createDefaultVehicles(),
+        vehicleMaintenances: [],
+        vehicleDocuments: [],
+        categories: mergeAvailableCategories([]),
+        importedReceiptKeys: [],
+        checkedPantryIds: [],
+        pantryQuantities: {},
+        sync: {
+          inviteCode: null,
+          householdId: null,
+          accessPin: null,
+          memberName: prev.sync.memberName || 'Você',
+          lastUpdatedBy: null,
+          lastUpdatedAt: null,
+        },
+      }));
+
+      setLoginPromptCode(suggestedCode ?? null);
+      setLoginReasonMessage(reason);
+      setSessionStatus('login_required');
+    },
+    [updateLocalState]
+  );
+
   const refreshFromRemote = useCallback(async () => {
     const householdId = latestStateRef.current.sync.householdId;
-    if (!supabaseEnabled || !householdId) return;
+    if (!supabaseEnabled || !householdId) {
+      setSessionStatus((prev) => (prev === 'checking' ? 'ready' : prev));
+      return;
+    }
+
     setIsSyncing(true);
     try {
       // Wait for any pending local write to land before reading back
       await syncChainRef.current.catch(() => {});
+
+      const accessCheck = await verifyHouseholdAccess(householdId);
+
+      if (accessCheck.status === 'not_found') {
+        invalidateHouseholdSession(
+          'Esta casa não foi encontrada. Entre novamente com o Código da Casa e o PIN.',
+          latestStateRef.current.sync.inviteCode
+        );
+        return;
+      }
+
+      if (accessCheck.status === 'network_error') {
+        setSyncError(accessCheck.error);
+        const saved = readSavedHouseholdCredentials();
+        if (saved.pin) {
+          setSessionStatus('ready');
+        } else {
+          invalidateHouseholdSession(
+            'Não foi possível validar o acesso à casa. Informe o Código da Casa e o PIN atual para continuar.',
+            latestStateRef.current.sync.inviteCode
+          );
+        }
+        return;
+      }
+
+      if (accessCheck.status === 'ok') {
+        const savedCreds = readSavedHouseholdCredentials();
+        const savedPin = savedCreds.pin || '';
+
+        if (
+          accessCheck.accessPin &&
+          (!savedPin || !pinsMatch(accessCheck.accessPin, savedPin))
+        ) {
+          invalidateHouseholdSession(
+            'Acesso desconectado: o PIN da casa foi alterado ou este aparelho não possui um PIN válido salvo. Informe o Código da Casa e o PIN atual para continuar.',
+            accessCheck.inviteCode
+          );
+          return;
+        }
+      }
+
       const snapshot = await fetchHouseholdSnapshot(householdId);
+      if (latestStateRef.current.sync.householdId !== householdId) {
+        return;
+      }
+
       if (snapshot) {
+        const latestSavedCreds = readSavedHouseholdCredentials();
+        const latestSavedPin = latestSavedCreds.pin || '';
+        if (
+          snapshot.accessPin &&
+          (!latestSavedPin || !pinsMatch(snapshot.accessPin, latestSavedPin))
+        ) {
+          invalidateHouseholdSession(
+            'Acesso desconectado: o PIN da casa foi alterado ou não confere com este dispositivo.',
+            snapshot.inviteCode
+          );
+          return;
+        }
+
+        if (snapshot.accessPin && latestSavedPin) {
+          saveHouseholdSessionCredentials(snapshot.inviteCode, latestSavedPin);
+        }
+
         setSyncError(null);
         updateLocalState((prev) => ({
           ...prev,
@@ -494,6 +652,14 @@ export default function App() {
               : prev.vehicles.length > 0
               ? prev.vehicles
               : createDefaultVehicles(),
+          vehicleMaintenances:
+            snapshot.vehicleMaintenances !== null
+              ? snapshot.vehicleMaintenances
+              : prev.vehicleMaintenances,
+          vehicleDocuments:
+            snapshot.vehicleDocuments !== null
+              ? snapshot.vehicleDocuments
+              : prev.vehicleDocuments,
           categories: mergeAvailableCategories(
             snapshot.categories,
             snapshot.items.map((i) => i.category),
@@ -509,14 +675,12 @@ export default function App() {
             ...prev.sync,
             householdId: snapshot.householdId,
             inviteCode: snapshot.inviteCode,
-            accessPin:
-              snapshot.accessPin !== null
-                ? snapshot.accessPin
-                : prev.sync.accessPin ?? null,
+            accessPin: latestSavedPin || null,
             lastUpdatedBy: snapshot.lastUpdatedBy,
             lastUpdatedAt: snapshot.lastUpdatedAt,
           },
         }));
+        setSessionStatus('ready');
       }
     } catch (err) {
       const msg =
@@ -525,14 +689,26 @@ export default function App() {
           : 'Erro ao atualizar dados da casa no Supabase.';
       console.error('[Repõe Aí / Sync] Erro ao atualizar dados remotos:', err);
       setSyncError(msg);
+      const saved = readSavedHouseholdCredentials();
+      if (saved.pin) {
+        setSessionStatus('ready');
+      } else {
+        invalidateHouseholdSession(
+          'Não foi possível validar o PIN salvo neste dispositivo. Informe o Código da Casa e o PIN atual para continuar.',
+          latestStateRef.current.sync.inviteCode
+        );
+      }
     } finally {
       setIsSyncing(false);
     }
-  }, [supabaseEnabled, updateLocalState]);
+  }, [supabaseEnabled, updateLocalState, invalidateHouseholdSession]);
 
-  // Pull latest household state on startup and subscribe to Supabase Realtime
+  // Pull latest household state on startup and subscribe to Supabase Realtime + focus revalidation
   useEffect(() => {
-    if (!supabaseEnabled || !state.sync.householdId) return;
+    if (!supabaseEnabled || !state.sync.householdId) {
+      setSessionStatus((prev) => (prev === 'checking' ? 'ready' : prev));
+      return;
+    }
     void refreshFromRemote();
     const unsubscribe = subscribeHouseholdRealtime(
       state.sync.householdId,
@@ -540,14 +716,40 @@ export default function App() {
         void refreshFromRemote();
       }
     );
-    return unsubscribe;
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromRemote();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, [supabaseEnabled, state.sync.householdId, refreshFromRemote]);
 
-  // Automatic pantry alerts on app open, Supabase sync, or item status transition (deduplicated per day)
+  // Automatic pantry & vehicle alerts on app open, Supabase sync, or status transition (deduplicated per day)
   useEffect(() => {
-    if (notificationStatus !== 'granted') return;
-    void notifyUrgentPantryItems(state.items);
-  }, [state.items, notificationStatus]);
+    if (sessionStatus !== 'ready' || notificationStatus !== 'granted') return;
+    void notifyUrgentPantryItems(state.items, {
+      vehicles: state.vehicles,
+      fuelRecords: state.fuelRecords,
+      maintenances: state.vehicleMaintenances,
+      documents: state.vehicleDocuments,
+    });
+  }, [
+    state.items,
+    state.vehicles,
+    state.fuelRecords,
+    state.vehicleMaintenances,
+    state.vehicleDocuments,
+    notificationStatus,
+    sessionStatus,
+  ]);
 
   const handleEnablePantryAlerts = useCallback(async () => {
     const currentStatus = getNotificationStatus();
@@ -563,15 +765,20 @@ export default function App() {
     setNotificationStatus(nextStatus);
 
     if (nextStatus === 'granted') {
-      const res = await notifyUrgentPantryItems(latestStateRef.current.items, {
+      const current = latestStateRef.current;
+      const res = await notifyUrgentPantryItems(current.items, {
         force: true,
+        vehicles: current.vehicles,
+        fuelRecords: current.fuelRecords,
+        maintenances: current.vehicleMaintenances,
+        documents: current.vehicleDocuments,
       });
       if (res.criticalCount + res.warningCount > 0) {
         showToast(
-          `Alertas ativados! ${res.criticalCount + res.warningCount} item(ns) para repor notificado(s).`
+          `Alertas ativados! ${res.criticalCount + res.warningCount} alerta(s) da despensa/veículos notificado(s).`
         );
       } else {
-        showToast('Alertas da despensa ativados!');
+        showToast('Alertas da despensa e veículos ativados!');
       }
     } else if (nextStatus === 'denied') {
       showToast(
@@ -581,13 +788,18 @@ export default function App() {
   }, [showToast]);
 
   const handleTestPantryAlerts = useCallback(async () => {
-    const res = await notifyUrgentPantryItems(latestStateRef.current.items, {
+    const current = latestStateRef.current;
+    const res = await notifyUrgentPantryItems(current.items, {
       force: true,
+      vehicles: current.vehicles,
+      fuelRecords: current.fuelRecords,
+      maintenances: current.vehicleMaintenances,
+      documents: current.vehicleDocuments,
     });
     if (res.notified) {
       showToast(
         res.criticalCount + res.warningCount > 0
-          ? 'Notificação de reposição enviada.'
+          ? 'Notificação de reposição e veículos enviada.'
           : 'Notificação de confirmação enviada.'
       );
     } else {
@@ -597,12 +809,30 @@ export default function App() {
 
   const todayISO = getTodayISO();
 
-  // Compute shopping list count for badge
+  // Compute shopping list & vehicle alert counts for badges
   const autoShoppingItems = state.items.filter((item) => {
     const f = calculateForecast(item, todayISO);
     return f.status === 'critical' || f.status === 'warning';
   });
   const shoppingCount = autoShoppingItems.length + state.extraItems.length;
+
+  const urgentVehicleAlerts = useMemo(
+    () =>
+      collectUrgentVehicleAlerts({
+        vehicles: state.vehicles,
+        fuelRecords: state.fuelRecords,
+        maintenances: state.vehicleMaintenances,
+        documents: state.vehicleDocuments,
+        todayISO,
+      }),
+    [
+      state.vehicles,
+      state.fuelRecords,
+      state.vehicleMaintenances,
+      state.vehicleDocuments,
+      todayISO,
+    ]
+  );
 
   // Household sync actions
   const handleConnectHousehold = async (params: {
@@ -620,6 +850,7 @@ export default function App() {
     }
 
     if (!supabaseEnabled) {
+      saveHouseholdSessionCredentials(code, pin);
       updateLocalState((prev) => ({
         ...prev,
         sync: {
@@ -631,6 +862,9 @@ export default function App() {
           lastUpdatedAt: new Date().toISOString(),
         },
       }));
+      setSessionStatus('ready');
+      setLoginReasonMessage(null);
+      setLoginPromptCode(null);
       showToast(`Casa "${code}" configurada em modo local.`);
       return;
     }
@@ -639,27 +873,44 @@ export default function App() {
     setSyncError(null);
     try {
       const current = latestStateRef.current;
+      const seedFallback =
+        current.items.length > 0 ? current.items : createSeedItems(todayISO);
       const snapshot = await joinOrCreateSupabaseHousehold({
         inviteCode: code,
         accessPin: pin,
         mode: params.mode,
         memberName,
-        localItems: current.items,
+        localItems: seedFallback,
         localExtraItems: current.extraItems,
-        localPriceRecords: current.priceRecords,
+        localPriceRecords:
+          current.items.length > 0
+            ? current.priceRecords
+            : createSeedPriceRecords(todayISO),
         localIgnoredItems: current.ignoredItems,
         localCasualExpenses: current.casualExpenses,
-        localFuelRecords: current.fuelRecords,
-        localFuelReferencePrices: current.fuelReferencePrices,
+        localFuelRecords:
+          current.items.length > 0
+            ? current.fuelRecords
+            : createSeedFuelRecords(todayISO),
+        localFuelReferencePrices:
+          Object.keys(current.fuelReferencePrices).length > 0
+            ? current.fuelReferencePrices
+            : createSeedFuelReferencePrices(),
         localVehicles:
           current.vehicles.length > 0
             ? current.vehicles
             : createDefaultVehicles(),
-        localCategories: availableCategories,
+        localVehicleMaintenances: current.vehicleMaintenances,
+        localVehicleDocuments: current.vehicleDocuments,
+        localCategories: mergeAvailableCategories(
+          availableCategories,
+          seedFallback.map((i) => i.category)
+        ),
         localImportedReceiptKeys: current.importedReceiptKeys,
       });
 
       if (!snapshot) {
+        saveHouseholdSessionCredentials(code, pin);
         updateLocalState((prev) => ({
           ...prev,
           sync: {
@@ -671,9 +922,15 @@ export default function App() {
             lastUpdatedAt: new Date().toISOString(),
           },
         }));
+        setSessionStatus('ready');
+        setLoginReasonMessage(null);
+        setLoginPromptCode(null);
         showToast(`Casa "${code}" configurada em modo local.`);
         return;
       }
+
+      const verifiedPin = snapshot.accessPin ?? pin;
+      saveHouseholdSessionCredentials(snapshot.inviteCode, verifiedPin);
 
       updateLocalState((prev) => ({
         ...prev,
@@ -696,6 +953,14 @@ export default function App() {
             : prev.vehicles.length > 0
             ? prev.vehicles
             : createDefaultVehicles(),
+        vehicleMaintenances:
+          snapshot.vehicleMaintenances !== null
+            ? snapshot.vehicleMaintenances
+            : prev.vehicleMaintenances,
+        vehicleDocuments:
+          snapshot.vehicleDocuments !== null
+            ? snapshot.vehicleDocuments
+            : prev.vehicleDocuments,
         categories: mergeAvailableCategories(
           snapshot.categories,
           snapshot.items.map((i) => i.category),
@@ -710,15 +975,23 @@ export default function App() {
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
-          accessPin: snapshot.accessPin ?? pin,
+          accessPin: verifiedPin,
           memberName,
           lastUpdatedBy: snapshot.lastUpdatedBy,
           lastUpdatedAt: snapshot.lastUpdatedAt,
         },
       }));
+      setSessionStatus('ready');
+      setLoginReasonMessage(null);
+      setLoginPromptCode(null);
+
       if (snapshot.fuelRecords === null) {
         setSyncWarning(
-          'Execute o SQL atualizado no Supabase para sincronizar também a aba Combustível entre celulares.'
+          'Execute o SQL atualizado no Supabase para sincronizar também a aba Veículos entre celulares.'
+        );
+      } else if (snapshot.vehicleMaintenances === null) {
+        setSyncWarning(
+          'Execute o SQL atualizado no Supabase para sincronizar também Manutenções e Documentos dos veículos.'
         );
       } else {
         setSyncWarning(null);
@@ -747,20 +1020,16 @@ export default function App() {
       throw new Error('O PIN deve ter entre 4 e 6 dígitos numéricos.');
     }
 
+    const currentCode = latestStateRef.current.sync.inviteCode || '';
     const householdId = latestStateRef.current.sync.householdId;
     const memberName = latestStateRef.current.sync.memberName || 'Você';
+    const previousSaved = readSavedHouseholdCredentials();
+    const previousStatePin = latestStateRef.current.sync.accessPin ?? null;
 
-    if (supabaseEnabled && householdId) {
-      const res = await updateHouseholdPin({
-        householdId,
-        newPin: cleanPin,
-        memberName,
-      });
-      if (!res.ok) {
-        throw new Error(res.error || 'Erro ao atualizar PIN no Supabase.');
-      }
+    // Update ONLY this device's local credentials before pushing so Realtime echoes do not lock this device out
+    if (currentCode) {
+      saveHouseholdSessionCredentials(currentCode, cleanPin);
     }
-
     updateLocalState((prev) => ({
       ...prev,
       sync: {
@@ -770,10 +1039,38 @@ export default function App() {
         lastUpdatedAt: new Date().toISOString(),
       },
     }));
-    showToast('PIN de acesso da casa atualizado e salvo!');
+
+    if (supabaseEnabled && householdId) {
+      const res = await updateHouseholdPin({
+        householdId,
+        newPin: cleanPin,
+        memberName,
+      });
+      if (!res.ok) {
+        // Rollback local credential on remote failure
+        if (previousSaved.code && previousSaved.pin) {
+          saveHouseholdSessionCredentials(previousSaved.code, previousSaved.pin);
+        } else {
+          clearHouseholdSessionCredentials();
+        }
+        updateLocalState((prev) => ({
+          ...prev,
+          sync: {
+            ...prev.sync,
+            accessPin: previousStatePin,
+          },
+        }));
+        throw new Error(res.error || 'Erro ao atualizar PIN no Supabase.');
+      }
+    }
+
+    showToast(
+      'PIN atualizado! Outros dispositivos conectados precisarão entrar com o novo PIN.'
+    );
   };
 
   const handleDisconnectHousehold = () => {
+    clearHouseholdSessionCredentials();
     setSyncError(null);
     setSyncWarning(null);
     updateLocalState((prev) => ({
@@ -786,6 +1083,40 @@ export default function App() {
       },
     }));
     showToast('Casa compartilhada desvinculada.');
+  };
+
+  const handleContinueLocalFromLogin = () => {
+    clearHouseholdSessionCredentials();
+    const today = getTodayISO();
+    const seedItems = createSeedItems(today);
+    updateLocalState((prev) => ({
+      ...prev,
+      items: seedItems,
+      extraItems: [],
+      priceRecords: createSeedPriceRecords(today),
+      ignoredItems: [],
+      casualExpenses: [],
+      fuelRecords: createSeedFuelRecords(today),
+      fuelReferencePrices: createSeedFuelReferencePrices(),
+      vehicles: createDefaultVehicles(),
+      vehicleMaintenances: [],
+      vehicleDocuments: [],
+      categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
+      importedReceiptKeys: [],
+      checkedPantryIds: [],
+      pantryQuantities: {},
+      sync: {
+        inviteCode: null,
+        householdId: null,
+        accessPin: null,
+        memberName: prev.sync.memberName || 'Você',
+        lastUpdatedBy: null,
+        lastUpdatedAt: null,
+      },
+    }));
+    setLoginReasonMessage(null);
+    setLoginPromptCode(null);
+    setSessionStatus('ready');
   };
 
   // Pantry & Shopping Handlers
@@ -1685,6 +2016,19 @@ export default function App() {
           ]
         : prev.importedReceiptKeys;
 
+      const nfceOdo =
+        draft.odometerKm != null && draft.odometerKm > 0
+          ? Math.round(draft.odometerKm)
+          : 0;
+      const nextVehiclesFromNfce =
+        nfceOdo > 0 && resolvedVehicleId && newFuelRecords.length > 0
+          ? prev.vehicles.map((v) =>
+              v.id === resolvedVehicleId && nfceOdo > (v.odometerKm ?? 0)
+                ? { ...v, odometerKm: nfceOdo }
+                : v
+            )
+          : prev.vehicles;
+
       return {
         ...prev,
         categories: mergeAvailableCategories(
@@ -1699,6 +2043,7 @@ export default function App() {
         casualExpenses: [...prev.casualExpenses, ...newCasualExpenses],
         fuelRecords: [...newFuelRecords, ...prev.fuelRecords],
         fuelReferencePrices: nextFuelRefs,
+        vehicles: nextVehiclesFromNfce,
         ignoredItems: nextIgnored,
         importedReceiptKeys: nextImportedReceiptKeys,
         checkedPantryIds: prev.checkedPantryIds.filter(
@@ -1787,6 +2132,16 @@ export default function App() {
           ]
         : prev.importedReceiptKeys;
 
+      const recordOdo = payload.odometerKm > 0 ? Math.round(payload.odometerKm) : 0;
+      const nextVehicles =
+        recordOdo > 0 && payload.vehicleId
+          ? prev.vehicles.map((v) =>
+              v.id === payload.vehicleId && recordOdo > (v.odometerKm ?? 0)
+                ? { ...v, odometerKm: recordOdo }
+                : v
+            )
+          : prev.vehicles;
+
       return {
         ...prev,
         fuelRecords: [newRecord, ...prev.fuelRecords],
@@ -1794,6 +2149,7 @@ export default function App() {
           ...prev.fuelReferencePrices,
           [payload.fuelType]: nextRef,
         },
+        vehicles: nextVehicles,
         importedReceiptKeys: nextImportedReceiptKeys,
       };
     });
@@ -1934,11 +2290,15 @@ export default function App() {
     priceRecordIds: string[];
     casualExpenseIds: string[];
     fuelRecordIds: string[];
+    maintenanceIds?: string[];
+    documentIds?: string[];
   }) => {
     const previousSnapshot = state;
     const priceSet = new Set(payload.priceRecordIds);
     const casualSet = new Set(payload.casualExpenseIds);
     const fuelSet = new Set(payload.fuelRecordIds);
+    const maintenanceSet = new Set(payload.maintenanceIds ?? []);
+    const documentSet = new Set(payload.documentIds ?? []);
     const targetMarketNorm = payload.establishment.trim().toLowerCase();
 
     const householdId = state.sync.householdId;
@@ -1958,6 +2318,12 @@ export default function App() {
       );
       const nextFuelRecords = prev.fuelRecords.filter(
         (f) => !fuelSet.has(f.id)
+      );
+      const nextMaintenances = prev.vehicleMaintenances.filter(
+        (m) => !maintenanceSet.has(m.id)
+      );
+      const nextDocuments = prev.vehicleDocuments.filter(
+        (d) => !documentSet.has(d.id)
       );
 
       const nextItems = prev.items.map((item) => {
@@ -2023,6 +2389,8 @@ export default function App() {
         priceRecords: nextPriceRecords,
         casualExpenses: nextCasualExpenses,
         fuelRecords: nextFuelRecords,
+        vehicleMaintenances: nextMaintenances,
+        vehicleDocuments: nextDocuments,
         fuelReferencePrices: nextFuelRefs,
         importedReceiptKeys: nextImportedReceiptKeys,
       };
@@ -2128,21 +2496,38 @@ export default function App() {
     odometerKm: number
   ) => {
     const cleanOdo = Math.max(0, Math.round(odometerKm));
-    commitState((prev) => ({
-      ...prev,
-      fuelRecords: prev.fuelRecords.map((r) =>
-        r.id === recordId ? { ...r, odometerKm: cleanOdo } : r
-      ),
-    }));
+    commitState((prev) => {
+      const targetRecord = prev.fuelRecords.find((r) => r.id === recordId);
+      const nextVehicles =
+        cleanOdo > 0 && targetRecord?.vehicleId
+          ? prev.vehicles.map((v) =>
+              v.id === targetRecord.vehicleId && cleanOdo > (v.odometerKm ?? 0)
+                ? { ...v, odometerKm: cleanOdo }
+                : v
+            )
+          : prev.vehicles;
+
+      return {
+        ...prev,
+        fuelRecords: prev.fuelRecords.map((r) =>
+          r.id === recordId ? { ...r, odometerKm: cleanOdo } : r
+        ),
+        vehicles: nextVehicles,
+      };
+    });
     showToast('Odômetro atualizado e consumo recalculado.');
   };
 
   const handleSaveVehicles = (nextVehicles: Vehicle[]) => {
-    const cleaned = nextVehicles
+    const cleaned: Vehicle[] = nextVehicles
       .map((v) => ({
         id: v.id,
         name: v.name.trim(),
         plate: v.plate?.trim() ? v.plate.trim().toUpperCase() : undefined,
+        odometerKm:
+          v.odometerKm != null && v.odometerKm > 0
+            ? Math.round(v.odometerKm)
+            : undefined,
       }))
       .filter((v) => v.name.length > 0);
     const finalVehicles =
@@ -2158,14 +2543,124 @@ export default function App() {
           const updated = byId.get(r.vehicleId);
           return updated ? { ...r, vehicleName: updated.name } : r;
         }),
+        vehicleMaintenances: prev.vehicleMaintenances.map((m) => {
+          const updated = byId.get(m.vehicleId);
+          return updated ? { ...m, vehicleName: updated.name } : m;
+        }),
+        vehicleDocuments: prev.vehicleDocuments.map((d) => {
+          if (!d.vehicleId) return d;
+          const updated = byId.get(d.vehicleId);
+          return updated ? { ...d, vehicleName: updated.name } : d;
+        }),
       };
     });
     showToast('Veículos da casa atualizados e sincronizados.');
   };
 
+  // Vehicle maintenance & document handlers
+  const handleAddVehicleMaintenance = (
+    payload: Omit<VehicleMaintenance, 'id' | 'createdAt'>
+  ) => {
+    const newMaintenance: VehicleMaintenance = {
+      ...payload,
+      id: generateId('maint'),
+      createdAt: new Date().toISOString(),
+    };
+
+    commitState((prev) => {
+      const maintOdo = payload.odometerKm > 0 ? Math.round(payload.odometerKm) : 0;
+      const nextVehicles =
+        maintOdo > 0
+          ? prev.vehicles.map((v) =>
+              v.id === payload.vehicleId && maintOdo > (v.odometerKm ?? 0)
+                ? { ...v, odometerKm: maintOdo }
+                : v
+            )
+          : prev.vehicles;
+
+      return {
+        ...prev,
+        vehicleMaintenances: [newMaintenance, ...prev.vehicleMaintenances],
+        vehicles: nextVehicles,
+      };
+    });
+
+    showToast(
+      `${payload.type} (${payload.vehicleName || 'Veículo'}) registrado e sincronizado.`
+    );
+  };
+
+  const handleDeleteVehicleMaintenance = (maintenanceId: string) => {
+    const previousSnapshot = state;
+    const target = state.vehicleMaintenances.find((m) => m.id === maintenanceId);
+    commitState((prev) => ({
+      ...prev,
+      vehicleMaintenances: prev.vehicleMaintenances.filter(
+        (m) => m.id !== maintenanceId
+      ),
+    }));
+    showToast(
+      target
+        ? `Manutenção "${target.type}" (${target.vehicleName || 'Veículo'}) excluída.`
+        : 'Manutenção excluída.',
+      previousSnapshot
+    );
+  };
+
+  const handleAddVehicleDocument = (
+    payload: Omit<VehicleDocument, 'id' | 'createdAt'>
+  ) => {
+    const newDoc: VehicleDocument = {
+      ...payload,
+      id: generateId('vdoc'),
+      createdAt: new Date().toISOString(),
+    };
+    commitState((prev) => ({
+      ...prev,
+      vehicleDocuments: [newDoc, ...prev.vehicleDocuments],
+    }));
+    showToast(
+      `${payload.docType} (${payload.vehicleName || 'Motorista'}) salvo.`
+    );
+  };
+
+  const handleUpdateVehicleDocument = (
+    docId: string,
+    patch: Partial<Omit<VehicleDocument, 'id'>>
+  ) => {
+    commitState((prev) => ({
+      ...prev,
+      vehicleDocuments: prev.vehicleDocuments.map((d) =>
+        d.id === docId ? { ...d, ...patch } : d
+      ),
+    }));
+    if (patch.paid !== undefined) {
+      showToast(
+        patch.paid
+          ? 'Obrigação marcada como paga.'
+          : 'Obrigação reaberta para acompanhamento.'
+      );
+    }
+  };
+
+  const handleDeleteVehicleDocument = (docId: string) => {
+    const previousSnapshot = state;
+    const target = state.vehicleDocuments.find((d) => d.id === docId);
+    commitState((prev) => ({
+      ...prev,
+      vehicleDocuments: prev.vehicleDocuments.filter((d) => d.id !== docId),
+    }));
+    showToast(
+      target
+        ? `${target.docType} (${target.vehicleName || 'Motorista'}) excluído.`
+        : 'Documento excluído.',
+      previousSnapshot
+    );
+  };
+
   // Backup handlers
   const handleExportBackup = (): BackupPayload => ({
-    version: 5,
+    version: 6,
     exportedAt: new Date().toISOString(),
     items: state.items,
     extraItems: state.extraItems,
@@ -2175,6 +2670,8 @@ export default function App() {
     fuelRecords: state.fuelRecords,
     fuelReferencePrices: state.fuelReferencePrices,
     vehicles: state.vehicles,
+    vehicleMaintenances: state.vehicleMaintenances,
+    vehicleDocuments: state.vehicleDocuments,
     categories: availableCategories,
     importedReceiptKeys: state.importedReceiptKeys,
   });
@@ -2213,6 +2710,12 @@ export default function App() {
           : prev.vehicles.length > 0
           ? prev.vehicles
           : createDefaultVehicles(),
+      vehicleMaintenances: Array.isArray(payload.vehicleMaintenances)
+        ? payload.vehicleMaintenances
+        : prev.vehicleMaintenances,
+      vehicleDocuments: Array.isArray(payload.vehicleDocuments)
+        ? payload.vehicleDocuments
+        : prev.vehicleDocuments,
       categories: mergeAvailableCategories(
         Array.isArray(payload.categories) ? payload.categories : [],
         payload.items.map((i) => i.category),
@@ -2242,6 +2745,8 @@ export default function App() {
       fuelRecords: createSeedFuelRecords(today),
       fuelReferencePrices: createSeedFuelReferencePrices(),
       vehicles: createDefaultVehicles(),
+      vehicleMaintenances: [],
+      vehicleDocuments: [],
       categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
       importedReceiptKeys: [],
       checkedPantryIds: [],
@@ -2268,12 +2773,43 @@ export default function App() {
     { id: 'despensa', label: 'Despensa', shortLabel: 'Despensa', icon: Package },
     {
       id: 'combustivel',
-      label: 'Combustível',
-      shortLabel: 'Combust.',
-      icon: Fuel,
+      label: 'Veículos',
+      shortLabel: 'Veículos',
+      icon: Car,
+      badge:
+        urgentVehicleAlerts.length > 0 ? urgentVehicleAlerts.length : undefined,
     },
     { id: 'metricas', label: 'Finanças', shortLabel: 'Finanças', icon: Wallet },
   ];
+
+  if (sessionStatus === 'checking') {
+    return (
+      <div className="min-h-dvh bg-[#F8FAFC] flex items-center justify-center px-4">
+        <div className="p-6 rounded-2xl bg-white border border-slate-200/80 shadow-xs text-center space-y-2 max-w-xs w-full">
+          <div className="w-8 h-8 border-2 border-[#059669] border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-sm font-bold text-slate-900">
+            Verificando acesso à casa...
+          </p>
+          <p className="text-xs text-slate-500">
+            Validando código e PIN salvos neste dispositivo.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (sessionStatus === 'login_required') {
+    return (
+      <HouseholdLoginScreen
+        initialMemberName={state.sync.memberName}
+        initialInviteCode={loginPromptCode}
+        reasonMessage={loginReasonMessage}
+        isSubmitting={isSyncing}
+        onConnectHousehold={handleConnectHousehold}
+        onContinueLocal={handleContinueLocalFromLogin}
+      />
+    );
+  }
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#F8FAFC] text-slate-900">
@@ -2417,6 +2953,7 @@ export default function App() {
         {activeTab === 'painel' && (
           <DashboardView
             items={state.items}
+            vehicleAlertCount={urgentVehicleAlerts.length}
             notificationStatus={notificationStatus}
             onEnablePantryAlerts={handleEnablePantryAlerts}
             onTestPantryAlerts={handleTestPantryAlerts}
@@ -2469,12 +3006,19 @@ export default function App() {
             fuelRecords={state.fuelRecords}
             fuelReferencePrices={state.fuelReferencePrices}
             vehicles={state.vehicles}
+            vehicleMaintenances={state.vehicleMaintenances}
+            vehicleDocuments={state.vehicleDocuments}
             importedReceiptKeys={state.importedReceiptKeys}
             onAddFuelRecord={handleAddFuelRecord}
             onUpdateFuelRecordOdometer={handleUpdateFuelRecordOdometer}
             onDeleteFuelRecord={handleDeleteFuelRecord}
             onUpdateFuelReferencePrice={handleUpdateFuelReferencePrice}
             onSaveVehicles={handleSaveVehicles}
+            onAddVehicleMaintenance={handleAddVehicleMaintenance}
+            onDeleteVehicleMaintenance={handleDeleteVehicleMaintenance}
+            onAddVehicleDocument={handleAddVehicleDocument}
+            onUpdateVehicleDocument={handleUpdateVehicleDocument}
+            onDeleteVehicleDocument={handleDeleteVehicleDocument}
             onViewExistingReceipt={handleViewExistingReceipt}
           />
         )}
@@ -2486,6 +3030,8 @@ export default function App() {
             casualExpenses={state.casualExpenses}
             extraItems={state.extraItems}
             fuelRecords={state.fuelRecords}
+            vehicleMaintenances={state.vehicleMaintenances}
+            vehicleDocuments={state.vehicleDocuments}
             availableCategories={availableCategories}
             importedReceiptKeys={state.importedReceiptKeys}
             focusedReceiptEntry={focusedReceiptEntry}
@@ -2499,6 +3045,8 @@ export default function App() {
             onDeleteExtraItem={handleRemoveExtraItem}
             onDeletePriceRecord={handleDeletePriceRecord}
             onDeleteFuelRecord={handleDeleteFuelRecord}
+            onDeleteVehicleMaintenance={handleDeleteVehicleMaintenance}
+            onDeleteVehicleDocument={handleDeleteVehicleDocument}
             onDeletePurchaseGroup={handleDeletePurchaseGroup}
             onConvertExtraToCasual={handleConvertExtraToCasual}
           />
@@ -2658,7 +3206,7 @@ export default function App() {
         syncError={syncError}
         syncWarning={syncWarning}
         notificationStatus={notificationStatus}
-        urgentPantryCount={autoShoppingItems.length}
+        urgentPantryCount={autoShoppingItems.length + urgentVehicleAlerts.length}
         onEnablePantryAlerts={handleEnablePantryAlerts}
         onTestPantryAlerts={handleTestPantryAlerts}
         onInstalledToast={(msg) => showToast(msg)}

@@ -27,14 +27,14 @@ export function PantryAlertsCard({
           <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
           <div className="min-w-0">
             <span className="block text-xs font-semibold text-slate-900 truncate">
-              Alertas da despensa ativos
+              Alertas da despensa e veículos ativos
             </span>
             <span className="block text-[11px] text-slate-500 truncate">
               {urgentCount > 0
                 ? `${urgentCount} ${
-                    urgentCount === 1 ? 'item crítico' : 'itens críticos'
-                  } monitorado${urgentCount === 1 ? '' : 's'} (1 alerta/dia)`
-                : 'Avisaremos quando algum item estiver acabando ou em falta.'}
+                    urgentCount === 1 ? 'alerta ativo' : 'alertas ativos'
+                  } monitorado${urgentCount === 1 ? '' : 's'} (1 aviso/dia)`
+                : 'Avisaremos sobre itens acabando, revisões e documentos próximos.'}
             </span>
           </div>
         </div>
@@ -60,7 +60,7 @@ export function PantryAlertsCard({
       >
         <BellOff className="w-4 h-4 text-amber-600 shrink-0" />
         <span className="leading-snug">
-          Notificações bloqueadas no navegador. Para receber alertas da despensa,
+          Notificações bloqueadas no navegador. Para receber alertas da despensa e veículos,
           libere as permissões do site no cadeado da barra de endereços.
         </span>
       </div>
@@ -81,12 +81,12 @@ export function PantryAlertsCard({
         </span>
         <div className="min-w-0">
           <span className="block text-xs font-bold text-slate-900 truncate">
-            Alertas inteligentes de reposição
+            Alertas inteligentes de reposição e veículos
           </span>
           <span className="block text-[11px] text-slate-500 leading-snug">
             {status === 'unsupported'
               ? 'No iPhone, adicione à Tela de Início pelo Safari para ativar notificações.'
-              : 'Receba um aviso quando itens ficarem em "Acabando" ou "Em falta".'}
+              : 'Receba avisos de itens acabando, trocas de óleo e vencimento de documentos.'}
           </span>
         </div>
       </div>

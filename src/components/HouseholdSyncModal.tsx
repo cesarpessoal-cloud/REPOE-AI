@@ -496,6 +496,9 @@ export function HouseholdSyncModal({
                     {isSavingPin ? 'Salvando...' : 'Salvar PIN'}
                   </button>
                 </div>
+                <p className="text-[11px] text-slate-600 leading-snug">
+                  Ao salvar, apenas este aparelho permanece conectado. Todos os outros dispositivos serão desconectados automaticamente até digitarem o novo PIN.
+                </p>
               </form>
             )}
 

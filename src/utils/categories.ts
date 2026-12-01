@@ -25,6 +25,10 @@ const CANONICAL_ALIASES: Record<string, string> = {
   farmacia: 'Saúde/Farmácia',
   saude: 'Saúde/Farmácia',
   combustivel: 'Combustível',
+  'veiculos / manutencao': 'Veículos / Manutenção',
+  'veiculos manutencao': 'Veículos / Manutenção',
+  veiculos: 'Veículos / Manutenção',
+  manutencao: 'Veículos / Manutenção',
   outros: 'Outros',
   pet: 'Pet',
   'pet shop': 'Pet',
@@ -116,6 +120,15 @@ export function inferCategoryFromName(
     )
   ) {
     return canonicalizeCategory('Combustível', existingCategories);
+  }
+
+  // 1b. Veículos / Manutenção
+  if (
+    /\b(troca de oleo|oleo motor|filtro de oleo|alinhamento|balanceamento|pastilha de freio|revisao veicular|ipva|licenciamento|seguro auto|dpvat|pneu|oficina)\b/.test(
+      prod
+    )
+  ) {
+    return canonicalizeCategory('Veículos / Manutenção', existingCategories);
   }
 
   // 2. Limpeza (check before Bebidas so "água sanitária" & "sabão líquido" don't misclassify)

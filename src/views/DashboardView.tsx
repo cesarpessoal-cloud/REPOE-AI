@@ -17,6 +17,7 @@ import { StatusIndicator } from '../components/StatusIndicator';
 
 interface DashboardViewProps {
   items: PantryItem[];
+  vehicleAlertCount?: number;
   notificationStatus: NotificationStatus;
   onEnablePantryAlerts: () => void | Promise<void>;
   onTestPantryAlerts: () => void | Promise<void>;
@@ -29,6 +30,7 @@ interface DashboardViewProps {
 
 export function DashboardView({
   items,
+  vehicleAlertCount = 0,
   notificationStatus,
   onEnablePantryAlerts,
   onTestPantryAlerts,
@@ -159,11 +161,11 @@ export function DashboardView({
         </span>
       </button>
 
-      {/* Smart Pantry Alerts */}
+      {/* Smart Pantry & Vehicle Alerts */}
       <PantryAlertsCard
         compact
         status={notificationStatus}
-        urgentCount={criticalCount + warningCount}
+        urgentCount={criticalCount + warningCount + vehicleAlertCount}
         onEnableAlerts={onEnablePantryAlerts}
         onTestAlerts={onTestPantryAlerts}
       />

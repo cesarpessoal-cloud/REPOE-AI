@@ -16,6 +16,7 @@ import {
   TrendingDown,
   TrendingUp,
   Wallet,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -28,6 +29,8 @@ import {
   PriceRecord,
   UNITS,
   Unit,
+  VehicleDocument,
+  VehicleMaintenance,
 } from '../types';
 import {
   canonicalizeCategory,
@@ -61,6 +64,8 @@ interface MetricsViewProps {
   casualExpenses: CasualExpense[];
   extraItems: ExtraShoppingItem[];
   fuelRecords: FuelRecord[];
+  vehicleMaintenances?: VehicleMaintenance[];
+  vehicleDocuments?: VehicleDocument[];
   availableCategories?: string[];
   importedReceiptKeys?: ImportedReceiptEntry[];
   focusedReceiptEntry?: ImportedReceiptEntry | null;
@@ -79,12 +84,16 @@ interface MetricsViewProps {
   onDeleteExtraItem: (id: string) => void;
   onDeletePriceRecord: (priceRecordId: string) => void;
   onDeleteFuelRecord: (recordId: string) => void;
+  onDeleteVehicleMaintenance?: (maintenanceId: string) => void;
+  onDeleteVehicleDocument?: (documentId: string) => void;
   onDeletePurchaseGroup?: (payload: {
     establishment: string;
     date: string;
     priceRecordIds: string[];
     casualExpenseIds: string[];
     fuelRecordIds: string[];
+    maintenanceIds?: string[];
+    documentIds?: string[];
   }) => void;
   onConvertExtraToCasual: (
     extraId: string,
@@ -102,12 +111,23 @@ interface MetricsViewProps {
 
 type HistoryFilterTab = 'all' | 'receipts' | 'casual';
 
-type SpendingBucket = 'mercado' | 'avulsos' | 'combustivel' | 'outros';
+type SpendingBucket =
+  | 'mercado'
+  | 'avulsos'
+  | 'combustivel'
+  | 'veiculos_manutencao'
+  | 'outros';
 
 interface SpendingLineItem {
   id: string;
   rawId: string;
-  source: 'pantry_price' | 'casual' | 'extra' | 'fuel';
+  source:
+    | 'pantry_price'
+    | 'casual'
+    | 'extra'
+    | 'fuel'
+    | 'vehicle_maintenance'
+    | 'vehicle_document';
   name: string;
   categoryLabel: string;
   establishment: string;
@@ -126,7 +146,7 @@ interface PurchaseGroup {
   establishment: string;
   date: string;
   addedBy: string;
-  kind: 'mercado' | 'combustivel';
+  kind: 'mercado' | 'combustivel' | 'manutencao';
   totalAmount: number;
   lines: SpendingLineItem[];
 }
@@ -185,6 +205,8 @@ export function MetricsView({
   casualExpenses,
   extraItems,
   fuelRecords,
+  vehicleMaintenances = [],
+  vehicleDocuments = [],
   availableCategories = [],
   lastUpdatedBy,
   focusedReceiptEntry,
@@ -197,6 +219,8 @@ export function MetricsView({
   onDeleteExtraItem,
   onDeletePriceRecord,
   onDeleteFuelRecord,
+  onDeleteVehicleMaintenance,
+  onDeleteVehicleDocument,
   onDeletePurchaseGroup,
   onConvertExtraToCasual,
 }: MetricsViewProps & { lastUpdatedBy?: string | null }) {
@@ -251,7 +275,14 @@ export function MetricsView({
 
   // Quick delete confirmation sheet state
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: 'extra' | 'casual' | 'price' | 'fuel' | 'purchase_group';
+    kind:
+      | 'extra'
+      | 'casual'
+      | 'price'
+      | 'fuel'
+      | 'vehicle_maintenance'
+      | 'vehicle_document'
+      | 'purchase_group';
     id: string;
     groupPayload?: {
       establishment: string;
@@ -259,6 +290,8 @@ export function MetricsView({
       priceRecordIds: string[];
       casualExpenseIds: string[];
       fuelRecordIds: string[];
+      maintenanceIds?: string[];
+      documentIds?: string[];
     };
     payload: ConfirmDeletePayload;
   } | null>(null);
@@ -273,6 +306,16 @@ export function MetricsView({
       onDeletePriceRecord(deleteTarget.id);
     } else if (deleteTarget.kind === 'fuel') {
       onDeleteFuelRecord(deleteTarget.id);
+    } else if (
+      deleteTarget.kind === 'vehicle_maintenance' &&
+      onDeleteVehicleMaintenance
+    ) {
+      onDeleteVehicleMaintenance(deleteTarget.id);
+    } else if (
+      deleteTarget.kind === 'vehicle_document' &&
+      onDeleteVehicleDocument
+    ) {
+      onDeleteVehicleDocument(deleteTarget.id);
     } else if (
       deleteTarget.kind === 'purchase_group' &&
       deleteTarget.groupPayload &&
@@ -396,12 +439,55 @@ export function MetricsView({
       });
     }
 
+    for (const vm of vehicleMaintenances) {
+      if (!(vm.amount > 0)) continue;
+      lines.push({
+        id: `vmaint-${vm.id}`,
+        rawId: vm.id,
+        source: 'vehicle_maintenance',
+        name: vm.vehicleName ? `${vm.type} · ${vm.vehicleName}` : vm.type,
+        categoryLabel: 'Veículos / Manutenção',
+        establishment: vm.workshop?.trim() || 'Manutenção de veículo',
+        date: vm.date,
+        quantity: 1,
+        unit: 'serv',
+        unitPrice: vm.amount,
+        totalAmount: vm.amount,
+        bucket: 'veiculos_manutencao',
+        addedBy: fallbackMember,
+      });
+    }
+
+    for (const vd of vehicleDocuments) {
+      const amt = vd.amount ?? 0;
+      if (!(amt > 0)) continue;
+      const targetName = vd.vehicleName?.trim() || vd.holderOrLabel?.trim();
+      lines.push({
+        id: `vdoc-${vd.id}`,
+        rawId: vd.id,
+        source: 'vehicle_document',
+        name: targetName ? `${vd.docType} · ${targetName}` : vd.docType,
+        categoryLabel: 'Veículos / Manutenção',
+        establishment:
+          vd.holderOrLabel?.trim() || 'Documentação e obrigações',
+        date: vd.paidDate || vd.dueDate,
+        quantity: 1,
+        unit: 'doc',
+        unitPrice: amt,
+        totalAmount: amt,
+        bucket: 'veiculos_manutencao',
+        addedBy: fallbackMember,
+      });
+    }
+
     return lines;
   }, [
     priceRecords,
     casualExpenses,
     extraItems,
     fuelRecords,
+    vehicleMaintenances,
+    vehicleDocuments,
     itemsById,
     mergedCategories,
     fallbackMember,
@@ -554,12 +640,13 @@ export function MetricsView({
     mergedCategories,
   ]);
 
-  // Monthly breakdown by 4 requested categories
+  // Monthly breakdown by 5 requested categories
   const categoryBreakdown = useMemo(() => {
     const totals: Record<SpendingBucket, { amount: number; count: number }> = {
       mercado: { amount: 0, count: 0 },
       avulsos: { amount: 0, count: 0 },
       combustivel: { amount: 0, count: 0 },
+      veiculos_manutencao: { amount: 0, count: 0 },
       outros: { amount: 0, count: 0 },
     };
 
@@ -573,6 +660,7 @@ export function MetricsView({
         (totals.mercado.amount +
           totals.avulsos.amount +
           totals.combustivel.amount +
+          totals.veiculos_manutencao.amount +
           totals.outros.amount) *
           100
       ) / 100;
@@ -617,6 +705,17 @@ export function MetricsView({
             ? Math.round((totals.combustivel.amount / grandTotal) * 100)
             : 0,
         barColor: 'bg-slate-800',
+      },
+      {
+        id: 'veiculos_manutencao',
+        label: 'Veículos / Manutenção',
+        amount: Math.round(totals.veiculos_manutencao.amount * 100) / 100,
+        count: totals.veiculos_manutencao.count,
+        percent:
+          grandTotal > 0
+            ? Math.round((totals.veiculos_manutencao.amount / grandTotal) * 100)
+            : 0,
+        barColor: 'bg-sky-600',
       },
       {
         id: 'outros',
@@ -750,8 +849,13 @@ export function MetricsView({
 
     for (const line of filteredLines) {
       if (line.source === 'extra') continue; // extra_items live in the dedicated Avulsos list until registered as paid
-      const kind: 'mercado' | 'combustivel' =
-        line.source === 'fuel' ? 'combustivel' : 'mercado';
+      const kind: PurchaseGroup['kind'] =
+        line.source === 'fuel'
+          ? 'combustivel'
+          : line.source === 'vehicle_maintenance' ||
+            line.source === 'vehicle_document'
+          ? 'manutencao'
+          : 'mercado';
       const key = `${kind}::${line.date}::${normalizeText(line.establishment)}`;
       const existing = groupsMap.get(key);
       if (existing) {
@@ -1597,11 +1701,15 @@ export function MetricsView({
                               className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                                 group.kind === 'combustivel'
                                   ? 'bg-slate-100 text-slate-700'
+                                  : group.kind === 'manutencao'
+                                  ? 'bg-sky-50 text-sky-700'
                                   : 'bg-emerald-50 text-[#059669]'
                               }`}
                             >
                               {group.kind === 'combustivel' ? (
                                 <Fuel className="w-4 h-4" />
+                              ) : group.kind === 'manutencao' ? (
+                                <Wrench className="w-4 h-4" />
                               ) : (
                                 <ReceiptText className="w-4 h-4" />
                               )}
@@ -1648,6 +1756,14 @@ export function MetricsView({
                               const fuelRecordIds = group.lines
                                 .filter((l) => l.source === 'fuel')
                                 .map((l) => l.rawId);
+                              const maintenanceIds = group.lines
+                                .filter(
+                                  (l) => l.source === 'vehicle_maintenance'
+                                )
+                                .map((l) => l.rawId);
+                              const documentIds = group.lines
+                                .filter((l) => l.source === 'vehicle_document')
+                                .map((l) => l.rawId);
 
                               setDeleteTarget({
                                 kind: 'purchase_group',
@@ -1658,9 +1774,11 @@ export function MetricsView({
                                   priceRecordIds,
                                   casualExpenseIds,
                                   fuelRecordIds,
+                                  maintenanceIds,
+                                  documentIds,
                                 },
                                 payload: {
-                                  itemName: `Compra em ${group.establishment}`,
+                                  itemName: `Lançamento em ${group.establishment}`,
                                   details: `${formatFullDateBR(group.date)} · ${
                                     group.lines.length
                                   } ${
@@ -1669,8 +1787,8 @@ export function MetricsView({
                                 },
                               });
                             }}
-                            aria-label={`Excluir compra completa em ${group.establishment}`}
-                            title="Excluir compra completa"
+                            aria-label={`Excluir lançamento em ${group.establishment}`}
+                            title="Excluir lançamento completo"
                             className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors shrink-0"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1741,6 +1859,10 @@ export function MetricsView({
                                             ? 'price'
                                             : line.source === 'casual'
                                             ? 'casual'
+                                            : line.source === 'vehicle_maintenance'
+                                            ? 'vehicle_maintenance'
+                                            : line.source === 'vehicle_document'
+                                            ? 'vehicle_document'
                                             : 'fuel';
                                         setDeleteTarget({
                                           kind,

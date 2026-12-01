@@ -12,6 +12,8 @@ import {
   PriceRecord,
   Unit,
   Vehicle,
+  VehicleDocument,
+  VehicleMaintenance,
 } from '../types';
 
 const DEFAULT_SUPABASE_URL = 'https://aiaisnzcutrhwtbdvwtv.supabase.co';
@@ -135,13 +137,56 @@ export function isValidPin(raw: string): boolean {
   return /^\d{4,6}$/.test(raw.trim());
 }
 
-function pinsMatch(expected: string, candidate: string): boolean {
+export function pinsMatch(expected: string, candidate: string): boolean {
   if (expected.length !== candidate.length) return false;
   let diff = 0;
   for (let i = 0; i < expected.length; i++) {
     diff |= expected.charCodeAt(i) ^ candidate.charCodeAt(i);
   }
   return diff === 0;
+}
+
+export const HOUSEHOLD_CODE_STORAGE_KEY = 'household_code';
+export const HOUSEHOLD_PIN_STORAGE_KEY = 'household_pin';
+
+export function saveHouseholdSessionCredentials(code: string, pin: string): void {
+  try {
+    const cleanCode = normalizeInviteCode(code);
+    const cleanPin = sanitizePinInput(pin);
+    if (cleanCode) {
+      localStorage.setItem(HOUSEHOLD_CODE_STORAGE_KEY, cleanCode);
+    }
+    if (cleanPin) {
+      localStorage.setItem(HOUSEHOLD_PIN_STORAGE_KEY, cleanPin);
+    }
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+export function readSavedHouseholdCredentials(): {
+  code: string | null;
+  pin: string | null;
+} {
+  try {
+    const code = localStorage.getItem(HOUSEHOLD_CODE_STORAGE_KEY);
+    const pin = localStorage.getItem(HOUSEHOLD_PIN_STORAGE_KEY);
+    return {
+      code: code?.trim() ? normalizeInviteCode(code) : null,
+      pin: pin?.trim() ? sanitizePinInput(pin) : null,
+    };
+  } catch {
+    return { code: null, pin: null };
+  }
+}
+
+export function clearHouseholdSessionCredentials(): void {
+  try {
+    localStorage.removeItem(HOUSEHOLD_CODE_STORAGE_KEY);
+    localStorage.removeItem(HOUSEHOLD_PIN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export const SUPABASE_SQL_SCHEMA = `-- Repõe Aí — Estrutura SQL para Sincronização em Tempo Real (Supabase)
@@ -160,6 +205,8 @@ create table if not exists public.households (
   fuel_records jsonb not null default '[]'::jsonb,
   fuel_reference_prices jsonb not null default '{}'::jsonb,
   vehicles jsonb not null default '[]'::jsonb,
+  vehicle_maintenances jsonb not null default '[]'::jsonb,
+  vehicle_documents jsonb not null default '[]'::jsonb,
   categories jsonb not null default '[]'::jsonb,
   imported_receipt_keys jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
@@ -172,6 +219,8 @@ alter table public.households add column if not exists casual_expenses jsonb not
 alter table public.households add column if not exists fuel_records jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_reference_prices jsonb not null default '{}'::jsonb;
 alter table public.households add column if not exists vehicles jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists vehicle_maintenances jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists vehicle_documents jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists categories jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists imported_receipt_keys jsonb not null default '[]'::jsonb;
 
@@ -267,6 +316,8 @@ export interface RemoteSnapshot {
   fuelRecords: FuelRecord[] | null;
   fuelReferencePrices: FuelReferencePrices | null;
   vehicles: Vehicle[] | null;
+  vehicleMaintenances: VehicleMaintenance[] | null;
+  vehicleDocuments: VehicleDocument[] | null;
   categories: string[];
   importedReceiptKeys: ImportedReceiptEntry[] | null;
 }
@@ -287,6 +338,58 @@ function isMissingColumnError(err: { code?: string; message?: string } | null): 
     msg.includes('column') ||
     msg.includes('schema cache')
   );
+}
+
+export type VerifyHouseholdAccessResult =
+  | {
+      status: 'ok';
+      inviteCode: string;
+      accessPin: string | null;
+    }
+  | {
+      status: 'not_found';
+    }
+  | {
+      status: 'missing_pin_column';
+    }
+  | {
+      status: 'network_error';
+      error: string;
+    };
+
+export async function verifyHouseholdAccess(
+  householdId: string
+): Promise<VerifyHouseholdAccessResult> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { status: 'network_error', error: 'Supabase não configurado.' };
+  }
+
+  const { data, error } = await client
+    .from('households')
+    .select('id, invite_code, access_pin')
+    .eq('id', householdId)
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingColumnError(error)) {
+      return { status: 'missing_pin_column' };
+    }
+    return { status: 'network_error', error: error.message };
+  }
+
+  if (!data?.id) {
+    return { status: 'not_found' };
+  }
+
+  return {
+    status: 'ok',
+    inviteCode: String(data.invite_code),
+    accessPin:
+      typeof data.access_pin === 'string' && data.access_pin.trim()
+        ? data.access_pin.trim()
+        : null,
+  };
 }
 
 export async function fetchHouseholdSnapshot(
@@ -411,6 +514,32 @@ export async function fetchHouseholdSnapshot(
         )
       : [];
 
+  const vehicleMaintenances: VehicleMaintenance[] | null =
+    household.vehicle_maintenances === undefined
+      ? null
+      : Array.isArray(household.vehicle_maintenances)
+      ? household.vehicle_maintenances.filter(
+          (m: unknown): m is VehicleMaintenance =>
+            Boolean(m) &&
+            typeof m === 'object' &&
+            typeof (m as VehicleMaintenance).id === 'string' &&
+            typeof (m as VehicleMaintenance).vehicleId === 'string'
+        )
+      : [];
+
+  const vehicleDocuments: VehicleDocument[] | null =
+    household.vehicle_documents === undefined
+      ? null
+      : Array.isArray(household.vehicle_documents)
+      ? household.vehicle_documents.filter(
+          (d: unknown): d is VehicleDocument =>
+            Boolean(d) &&
+            typeof d === 'object' &&
+            typeof (d as VehicleDocument).id === 'string' &&
+            typeof (d as VehicleDocument).docType === 'string'
+        )
+      : [];
+
   const categories: string[] = Array.isArray(household.categories)
     ? household.categories.filter((c: unknown): c is string => typeof c === 'string')
     : [];
@@ -447,6 +576,8 @@ export async function fetchHouseholdSnapshot(
     fuelRecords,
     fuelReferencePrices,
     vehicles,
+    vehicleMaintenances,
+    vehicleDocuments,
     categories,
     importedReceiptKeys,
   };
@@ -465,6 +596,8 @@ export async function joinOrCreateSupabaseHousehold(params: {
   localFuelRecords: FuelRecord[];
   localFuelReferencePrices: FuelReferencePrices;
   localVehicles?: Vehicle[];
+  localVehicleMaintenances?: VehicleMaintenance[];
+  localVehicleDocuments?: VehicleDocument[];
   localCategories?: string[];
   localImportedReceiptKeys?: ImportedReceiptEntry[];
 }): Promise<RemoteSnapshot | null> {
@@ -548,6 +681,8 @@ export async function joinOrCreateSupabaseHousehold(params: {
     fuel_records: params.localFuelRecords,
     fuel_reference_prices: params.localFuelReferencePrices,
     vehicles: params.localVehicles ?? [],
+    vehicle_maintenances: params.localVehicleMaintenances ?? [],
+    vehicle_documents: params.localVehicleDocuments ?? [],
     categories: params.localCategories ?? [],
     imported_receipt_keys: params.localImportedReceiptKeys ?? [],
   };
@@ -603,6 +738,8 @@ export async function joinOrCreateSupabaseHousehold(params: {
     fuelRecords: params.localFuelRecords,
     fuelReferencePrices: params.localFuelReferencePrices,
     vehicles: params.localVehicles,
+    vehicleMaintenances: params.localVehicleMaintenances,
+    vehicleDocuments: params.localVehicleDocuments,
     categories: params.localCategories,
     importedReceiptKeys: params.localImportedReceiptKeys,
   });
@@ -671,6 +808,8 @@ export async function pushFullStateToSupabase(params: {
   fuelRecords: FuelRecord[];
   fuelReferencePrices: FuelReferencePrices;
   vehicles?: Vehicle[];
+  vehicleMaintenances?: VehicleMaintenance[];
+  vehicleDocuments?: VehicleDocument[];
   categories?: string[];
   importedReceiptKeys?: ImportedReceiptEntry[];
 }): Promise<SyncPushResult> {
@@ -688,13 +827,15 @@ export async function pushFullStateToSupabase(params: {
     fuelRecords,
     fuelReferencePrices,
     vehicles,
+    vehicleMaintenances,
+    vehicleDocuments,
     categories,
     importedReceiptKeys,
   } = params;
   const nowISO = new Date().toISOString();
   let schemaWarning: string | undefined;
 
-  // 1. Update households row (including imported_receipt_keys, vehicles, categories)
+  // 1. Update households row (including vehicle_maintenances, vehicle_documents, vehicles, categories, imported_receipt_keys)
   const { error: hFullErr } = await client
     .from('households')
     .update({
@@ -705,6 +846,8 @@ export async function pushFullStateToSupabase(params: {
       fuel_records: fuelRecords,
       fuel_reference_prices: fuelReferencePrices,
       vehicles: vehicles ?? [],
+      vehicle_maintenances: vehicleMaintenances ?? [],
+      vehicle_documents: vehicleDocuments ?? [],
       categories: categories ?? [],
       imported_receipt_keys: importedReceiptKeys ?? [],
     })
@@ -717,7 +860,7 @@ export async function pushFullStateToSupabase(params: {
         hFullErr.message
       );
       schemaWarning =
-        'Execute o SQL atualizado no Supabase para sincronizar também Chaves de Notas (anti-duplicidade), Veículos, Combustível e Categorias dinâmicas.';
+        'Execute o SQL atualizado no Supabase para sincronizar também Manutenções, Documentos de Veículos, Chaves de Notas e Categorias.';
 
       const { error: hMidErr } = await client
         .from('households')
@@ -728,59 +871,81 @@ export async function pushFullStateToSupabase(params: {
           casual_expenses: casualExpenses,
           fuel_records: fuelRecords,
           fuel_reference_prices: fuelReferencePrices,
+          vehicles: vehicles ?? [],
+          categories: categories ?? [],
+          imported_receipt_keys: importedReceiptKeys ?? [],
         })
         .eq('id', householdId);
 
-      if (hMidErr && !isMissingColumnError(hMidErr)) {
-        return {
-          ok: false,
-          error: `Falha ao sincronizar com Supabase: ${hMidErr.message}`,
-        };
-      }
-
       if (hMidErr && isMissingColumnError(hMidErr)) {
-        const { error: hCompatErr } = await client
+        const { error: hMidFuelErr } = await client
           .from('households')
           .update({
             last_updated_by: memberName,
             last_updated_at: nowISO,
             extra_items: extraItems,
             casual_expenses: casualExpenses,
+            fuel_records: fuelRecords,
+            fuel_reference_prices: fuelReferencePrices,
           })
           .eq('id', householdId);
 
-        if (hCompatErr) {
-          if (isMissingColumnError(hCompatErr)) {
-            const { error: hMinErr } = await client
-              .from('households')
-              .update({
-                last_updated_by: memberName,
-                last_updated_at: nowISO,
-                extra_items: extraItems,
-              })
-              .eq('id', householdId);
+        if (hMidFuelErr && !isMissingColumnError(hMidFuelErr)) {
+          return {
+            ok: false,
+            error: `Falha ao sincronizar com Supabase: ${hMidFuelErr.message}`,
+          };
+        }
 
-            if (hMinErr) {
+        if (hMidFuelErr && isMissingColumnError(hMidFuelErr)) {
+          const { error: hCompatErr } = await client
+            .from('households')
+            .update({
+              last_updated_by: memberName,
+              last_updated_at: nowISO,
+              extra_items: extraItems,
+              casual_expenses: casualExpenses,
+            })
+            .eq('id', householdId);
+
+          if (hCompatErr) {
+            if (isMissingColumnError(hCompatErr)) {
+              const { error: hMinErr } = await client
+                .from('households')
+                .update({
+                  last_updated_by: memberName,
+                  last_updated_at: nowISO,
+                  extra_items: extraItems,
+                })
+                .eq('id', householdId);
+
+              if (hMinErr) {
+                console.error(
+                  '[Repõe Aí / Supabase] Erro crítico ao salvar extra_items em households:',
+                  hMinErr
+                );
+                return {
+                  ok: false,
+                  error: `Falha ao salvar lançamentos avulsos no Supabase: ${hMinErr.message}`,
+                };
+              }
+            } else {
               console.error(
-                '[Repõe Aí / Supabase] Erro crítico ao salvar extra_items em households:',
-                hMinErr
+                '[Repõe Aí / Supabase] Erro ao atualizar households:',
+                hCompatErr
               );
               return {
                 ok: false,
-                error: `Falha ao salvar lançamentos avulsos no Supabase: ${hMinErr.message}`,
+                error: `Falha ao sincronizar com Supabase: ${hCompatErr.message}`,
               };
             }
-          } else {
-            console.error(
-              '[Repõe Aí / Supabase] Erro ao atualizar households:',
-              hCompatErr
-            );
-            return {
-              ok: false,
-              error: `Falha ao sincronizar com Supabase: ${hCompatErr.message}`,
-            };
           }
         }
+      } else if (hMidErr) {
+        return {
+          ok: false,
+          error: `Falha ao sincronizar com Supabase: ${hMidErr.message}`,
+        };
       }
     } else {
       console.error(

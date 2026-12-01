@@ -1,6 +1,13 @@
-import { PantryItem } from '../types';
+import {
+  FuelRecord,
+  PantryItem,
+  Vehicle,
+  VehicleDocument,
+  VehicleMaintenance,
+} from '../types';
 import { getTodayISO } from './dates';
 import { sortItemsByPriority } from './forecast';
+import { collectUrgentVehicleAlerts } from './vehicles';
 
 const ALERT_STORAGE_KEY = 'repoe-ai:pantry-alerts:v1';
 
@@ -104,16 +111,29 @@ export interface PantryAlertResult {
   notified: boolean;
   criticalCount: number;
   warningCount: number;
+  vehicleAlertCount: number;
   message?: string;
 }
 
 export async function notifyUrgentPantryItems(
   items: PantryItem[],
-  options?: { force?: boolean; todayISO?: string }
+  options?: {
+    force?: boolean;
+    todayISO?: string;
+    vehicles?: Vehicle[];
+    fuelRecords?: FuelRecord[];
+    maintenances?: VehicleMaintenance[];
+    documents?: VehicleDocument[];
+  }
 ): Promise<PantryAlertResult> {
   const status = getNotificationStatus();
   if (status !== 'granted') {
-    return { notified: false, criticalCount: 0, warningCount: 0 };
+    return {
+      notified: false,
+      criticalCount: 0,
+      warningCount: 0,
+      vehicleAlertCount: 0,
+    };
   }
 
   const todayISO = options?.todayISO || getTodayISO();
@@ -122,33 +142,51 @@ export async function notifyUrgentPantryItems(
   const warning = prioritized.filter((e) => e.forecast.status === 'warning');
   const urgent = [...critical, ...warning];
 
-  if (urgent.length === 0) {
+  const vehicleAlerts = collectUrgentVehicleAlerts({
+    vehicles: options?.vehicles ?? [],
+    fuelRecords: options?.fuelRecords ?? [],
+    maintenances: options?.maintenances ?? [],
+    documents: options?.documents ?? [],
+    todayISO,
+  });
+
+  if (urgent.length === 0 && vehicleAlerts.length === 0) {
     if (options?.force) {
       const sent = await showLocalNotification(
-        'Alertas da Despensa ativados',
-        'Tudo em dia no momento. Você será avisado assim que algum item estiver acabando ou em falta.'
+        'Alertas ativados no Repõe Aí',
+        'Despensa e veículos em dia no momento. Você será avisado quando algum item estiver acabando ou houver revisão/documento próximo do vencimento.'
       );
       return {
         notified: sent,
         criticalCount: 0,
         warningCount: 0,
+        vehicleAlertCount: 0,
       };
     }
-    return { notified: false, criticalCount: 0, warningCount: 0 };
+    return {
+      notified: false,
+      criticalCount: 0,
+      warningCount: 0,
+      vehicleAlertCount: 0,
+    };
   }
 
   const stored = readDailyAlertStorage(todayISO);
   const alreadySet = new Set(stored.notifiedKeys);
-  const urgentKeys = urgent.map(
+  const pantryKeys = urgent.map(
     (entry) => `${entry.item.id}:${entry.forecast.status}`
   );
-  const hasNewUrgentToday = urgentKeys.some((key) => !alreadySet.has(key));
+  const vehicleKeys = vehicleAlerts.map((v) => v.key);
+  const allUrgentKeys = [...pantryKeys, ...vehicleKeys];
+
+  const hasNewUrgentToday = allUrgentKeys.some((key) => !alreadySet.has(key));
 
   if (!options?.force && !hasNewUrgentToday) {
     return {
       notified: false,
       criticalCount: critical.length,
       warningCount: warning.length,
+      vehicleAlertCount: vehicleAlerts.length,
     };
   }
 
@@ -158,8 +196,21 @@ export async function notifyUrgentPantryItems(
     return extra > 0 ? `${names.join(', ')} (+${extra})` : names.join(', ');
   };
 
-  let title = 'Repõe Aí · Alerta da Despensa';
-  if (critical.length > 0 && warning.length === 0) {
+  const formatVehicleLabels = (max = 2) => {
+    const labels = vehicleAlerts.slice(0, max).map((v) => v.label);
+    const extra = vehicleAlerts.length - labels.length;
+    return extra > 0 ? `${labels.join(', ')} (+${extra})` : labels.join(', ');
+  };
+
+  const totalAlerts = urgent.length + vehicleAlerts.length;
+  let title = 'Repõe Aí · Alertas da Casa';
+  if (urgent.length > 0 && vehicleAlerts.length > 0) {
+    title = `Repõe Aí · ${totalAlerts} alertas (Despensa e Veículos)`;
+  } else if (vehicleAlerts.length > 0) {
+    title = `Repõe Aí · ${vehicleAlerts.length} ${
+      vehicleAlerts.length === 1 ? 'aviso de veículo' : 'avisos de veículos'
+    }`;
+  } else if (critical.length > 0 && warning.length === 0) {
     title = `Repõe Aí · ${critical.length} ${
       critical.length === 1 ? 'item em falta' : 'itens em falta'
     }`;
@@ -178,11 +229,16 @@ export async function notifyUrgentPantryItems(
   if (warning.length > 0) {
     bodyParts.push(`Acabando: ${formatNames(warning)}`);
   }
+  if (vehicleAlerts.length > 0) {
+    bodyParts.push(`Veículos: ${formatVehicleLabels()}`);
+  }
   const body = bodyParts.join(' · ');
 
   const sent = await showLocalNotification(title, body);
   if (sent) {
-    const mergedKeys = Array.from(new Set([...stored.notifiedKeys, ...urgentKeys]));
+    const mergedKeys = Array.from(
+      new Set([...stored.notifiedKeys, ...allUrgentKeys])
+    );
     writeDailyAlertStorage({
       date: todayISO,
       notifiedKeys: mergedKeys,
@@ -193,6 +249,7 @@ export async function notifyUrgentPantryItems(
     notified: sent,
     criticalCount: critical.length,
     warningCount: warning.length,
+    vehicleAlertCount: vehicleAlerts.length,
     message: body,
   };
 }
