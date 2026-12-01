@@ -109,9 +109,15 @@ export function getSupabaseClient(): SupabaseClient | null {
   return cachedClient;
 }
 
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
 export function generateInviteCode(): string {
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return `CASA-${num}`;
+  let suffix = '';
+  for (let i = 0; i < 6; i++) {
+    const idx = Math.floor(Math.random() * CODE_ALPHABET.length);
+    suffix += CODE_ALPHABET[idx];
+  }
+  return `CASA-${suffix}`;
 }
 
 export function normalizeInviteCode(raw: string): string {
@@ -119,6 +125,23 @@ export function normalizeInviteCode(raw: string): string {
     .toUpperCase()
     .trim()
     .replace(/\s+/g, '-');
+}
+
+export function sanitizePinInput(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 6);
+}
+
+export function isValidPin(raw: string): boolean {
+  return /^\d{4,6}$/.test(raw.trim());
+}
+
+function pinsMatch(expected: string, candidate: string): boolean {
+  if (expected.length !== candidate.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ candidate.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 export const SUPABASE_SQL_SCHEMA = `-- Repõe Aí — Estrutura SQL para Sincronização em Tempo Real (Supabase)
@@ -129,6 +152,7 @@ create extension if not exists "pgcrypto";
 create table if not exists public.households (
   id uuid primary key default gen_random_uuid(),
   invite_code text unique not null,
+  access_pin text,
   last_updated_by text,
   last_updated_at timestamptz default now(),
   extra_items jsonb not null default '[]'::jsonb,
@@ -142,6 +166,7 @@ create table if not exists public.households (
 );
 
 -- Migração segura caso a tabela households já exista no projeto
+alter table public.households add column if not exists access_pin text;
 alter table public.households add column if not exists extra_items jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists casual_expenses jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists fuel_records jsonb not null default '[]'::jsonb;
@@ -231,6 +256,7 @@ create policy "Allow ignored access" on public.ignored_items for all using (true
 export interface RemoteSnapshot {
   householdId: string;
   inviteCode: string;
+  accessPin: string | null;
   lastUpdatedBy: string | null;
   lastUpdatedAt: string | null;
   items: PantryItem[];
@@ -402,9 +428,15 @@ export async function fetchHouseholdSnapshot(
         )
       : [];
 
+  const accessPin: string | null =
+    typeof household.access_pin === 'string' && household.access_pin.trim()
+      ? household.access_pin.trim()
+      : null;
+
   return {
     householdId: String(household.id),
     inviteCode: String(household.invite_code),
+    accessPin,
     lastUpdatedBy: household.last_updated_by || null,
     lastUpdatedAt: household.last_updated_at || null,
     items,
@@ -422,6 +454,8 @@ export async function fetchHouseholdSnapshot(
 
 export async function joinOrCreateSupabaseHousehold(params: {
   inviteCode: string;
+  accessPin: string;
+  mode: 'join' | 'create';
   memberName: string;
   localItems: PantryItem[];
   localExtraItems: ExtraShoppingItem[];
@@ -440,25 +474,73 @@ export async function joinOrCreateSupabaseHousehold(params: {
   }
 
   const code = normalizeInviteCode(params.inviteCode);
+  const pin = sanitizePinInput(params.accessPin);
+
+  if (!code) {
+    throw new Error('Informe o código da casa.');
+  }
+  if (!isValidPin(pin)) {
+    throw new Error('Informe um PIN numérico de 4 a 6 dígitos.');
+  }
 
   const { data: existing, error: findErr } = await client
     .from('households')
-    .select('id')
+    .select('id, access_pin')
     .eq('invite_code', code)
     .maybeSingle();
 
   if (findErr) {
+    if (isMissingColumnError(findErr)) {
+      throw new Error(
+        'A coluna access_pin ainda não existe no Supabase. Execute o SQL atualizado em "Estrutura SQL das tabelas Supabase".'
+      );
+    }
     console.error('[Repõe Aí / Supabase] Erro ao buscar código da casa:', findErr);
+    throw new Error('Não foi possível verificar o código da casa no Supabase.');
   }
 
-  if (existing?.id) {
+  if (params.mode === 'join') {
+    if (!existing?.id) {
+      throw new Error(
+        'Casa não encontrada com este código. Confira o código ou gere um novo código de casa.'
+      );
+    }
+
+    const storedPin =
+      typeof existing.access_pin === 'string'
+        ? existing.access_pin.trim()
+        : '';
+
+    if (!storedPin) {
+      throw new Error(
+        'Esta casa ainda não possui um PIN definido. Peça para alguém já conectado na casa definir o PIN em "Casa Compartilhada / Sincronizar".'
+      );
+    }
+
+    if (!pinsMatch(storedPin, pin)) {
+      throw new Error(
+        'PIN incorreto para esta casa. Confira o PIN com quem compartilhou o convite.'
+      );
+    }
+
     const snapshot = await fetchHouseholdSnapshot(String(existing.id));
-    if (snapshot) return snapshot;
+    if (!snapshot) {
+      throw new Error('Falha ao carregar os dados da casa.');
+    }
+    return snapshot;
+  }
+
+  // mode === 'create'
+  if (existing?.id) {
+    throw new Error(
+      'Este código de casa já está em uso. Clique em "Gerar outro" para criar um código único.'
+    );
   }
 
   const nowISO = new Date().toISOString();
   const fullInsertPayload = {
     invite_code: code,
+    access_pin: pin,
     last_updated_by: params.memberName,
     last_updated_at: nowISO,
     extra_items: params.localExtraItems,
@@ -490,6 +572,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
       .from('households')
       .insert({
         invite_code: code,
+        access_pin: pin,
         last_updated_by: params.memberName,
         last_updated_at: nowISO,
         extra_items: params.localExtraItems,
@@ -533,6 +616,48 @@ export async function joinOrCreateSupabaseHousehold(params: {
     throw new Error('Falha ao confirmar sincronização inicial.');
   }
   return snapshot;
+}
+
+export async function updateHouseholdPin(params: {
+  householdId: string;
+  newPin: string;
+  memberName: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: true };
+
+  const pin = sanitizePinInput(params.newPin);
+  if (!isValidPin(pin)) {
+    return {
+      ok: false,
+      error: 'O PIN deve conter entre 4 e 6 números.',
+    };
+  }
+
+  const { error } = await client
+    .from('households')
+    .update({
+      access_pin: pin,
+      last_updated_by: params.memberName,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', params.householdId);
+
+  if (error) {
+    if (isMissingColumnError(error)) {
+      return {
+        ok: false,
+        error:
+          'A coluna access_pin ainda não existe no Supabase. Execute o SQL atualizado primeiro.',
+      };
+    }
+    return {
+      ok: false,
+      error: `Falha ao atualizar PIN no Supabase: ${error.message}`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export async function pushFullStateToSupabase(params: {

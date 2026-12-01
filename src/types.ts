@@ -143,6 +143,7 @@ export type AppTab =
 export interface HouseholdSyncState {
   inviteCode: string | null;
   householdId: string | null;
+  accessPin?: string | null;
   memberName: string;
   lastUpdatedBy: string | null;
   lastUpdatedAt: string | null;

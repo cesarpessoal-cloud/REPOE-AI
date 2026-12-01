@@ -59,10 +59,13 @@ import {
   deleteRemotePurchaseHistoryRecord,
   fetchHouseholdSnapshot,
   isSupabaseConfigured,
+  isValidPin,
   joinOrCreateSupabaseHousehold,
   normalizeInviteCode,
   pushFullStateToSupabase,
+  sanitizePinInput,
   subscribeHouseholdRealtime,
+  updateHouseholdPin,
 } from './services/syncService';
 import { DashboardView } from './views/DashboardView';
 import { ShoppingListView } from './views/ShoppingListView';
@@ -113,6 +116,7 @@ function loadInitialState(): StoredState {
   const defaultSync: HouseholdSyncState = {
     inviteCode: null,
     householdId: null,
+    accessPin: null,
     memberName: 'Você',
     lastUpdatedBy: null,
     lastUpdatedAt: null,
@@ -505,6 +509,10 @@ export default function App() {
             ...prev.sync,
             householdId: snapshot.householdId,
             inviteCode: snapshot.inviteCode,
+            accessPin:
+              snapshot.accessPin !== null
+                ? snapshot.accessPin
+                : prev.sync.accessPin ?? null,
             lastUpdatedBy: snapshot.lastUpdatedBy,
             lastUpdatedAt: snapshot.lastUpdatedAt,
           },
@@ -597,17 +605,27 @@ export default function App() {
   const shoppingCount = autoShoppingItems.length + state.extraItems.length;
 
   // Household sync actions
-  const handleConnectHousehold = async (
-    rawCode: string,
-    memberName: string
-  ) => {
-    const code = normalizeInviteCode(rawCode);
+  const handleConnectHousehold = async (params: {
+    inviteCode: string;
+    accessPin: string;
+    memberName: string;
+    mode: 'join' | 'create';
+  }) => {
+    const code = normalizeInviteCode(params.inviteCode);
+    const pin = sanitizePinInput(params.accessPin);
+    const memberName = params.memberName.trim() || 'Você';
+
+    if (!isValidPin(pin)) {
+      throw new Error('Informe um PIN numérico de 4 a 6 dígitos.');
+    }
+
     if (!supabaseEnabled) {
       updateLocalState((prev) => ({
         ...prev,
         sync: {
           inviteCode: code,
           householdId: null,
+          accessPin: pin,
           memberName,
           lastUpdatedBy: memberName,
           lastUpdatedAt: new Date().toISOString(),
@@ -623,6 +641,8 @@ export default function App() {
       const current = latestStateRef.current;
       const snapshot = await joinOrCreateSupabaseHousehold({
         inviteCode: code,
+        accessPin: pin,
+        mode: params.mode,
         memberName,
         localItems: current.items,
         localExtraItems: current.extraItems,
@@ -645,6 +665,7 @@ export default function App() {
           sync: {
             inviteCode: code,
             householdId: null,
+            accessPin: pin,
             memberName,
             lastUpdatedBy: memberName,
             lastUpdatedAt: new Date().toISOString(),
@@ -689,6 +710,7 @@ export default function App() {
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
+          accessPin: snapshot.accessPin ?? pin,
           memberName,
           lastUpdatedBy: snapshot.lastUpdatedBy,
           lastUpdatedAt: snapshot.lastUpdatedAt,
@@ -701,18 +723,54 @@ export default function App() {
       } else {
         setSyncWarning(null);
       }
-      showToast(`Conectado à casa ${snapshot.inviteCode} em tempo real!`);
+      showToast(
+        params.mode === 'create'
+          ? `Casa ${snapshot.inviteCode} criada com PIN e sincronizada!`
+          : `Conectado à casa ${snapshot.inviteCode} em tempo real!`
+      );
     } catch (err) {
       const msg =
         err instanceof Error
           ? err.message
           : 'Erro ao conectar à casa compartilhada no Supabase.';
-      console.error('[Repõe Aí / Sync] Erro ao conectar casa:', err);
+      console.error('[Repõe Aí / Sync] Erro ao conectar casa:', msg);
       setSyncError(msg);
-      showToast(`Falha na sincronização: ${msg}`);
+      throw err;
     } finally {
       setIsSyncing(false);
     }
+  };
+
+  const handleUpdateHouseholdPin = async (newPin: string) => {
+    const cleanPin = sanitizePinInput(newPin);
+    if (!isValidPin(cleanPin)) {
+      throw new Error('O PIN deve ter entre 4 e 6 dígitos numéricos.');
+    }
+
+    const householdId = latestStateRef.current.sync.householdId;
+    const memberName = latestStateRef.current.sync.memberName || 'Você';
+
+    if (supabaseEnabled && householdId) {
+      const res = await updateHouseholdPin({
+        householdId,
+        newPin: cleanPin,
+        memberName,
+      });
+      if (!res.ok) {
+        throw new Error(res.error || 'Erro ao atualizar PIN no Supabase.');
+      }
+    }
+
+    updateLocalState((prev) => ({
+      ...prev,
+      sync: {
+        ...prev.sync,
+        accessPin: cleanPin,
+        lastUpdatedBy: memberName,
+        lastUpdatedAt: new Date().toISOString(),
+      },
+    }));
+    showToast('PIN de acesso da casa atualizado e salvo!');
   };
 
   const handleDisconnectHousehold = () => {
@@ -724,6 +782,7 @@ export default function App() {
         ...prev.sync,
         inviteCode: null,
         householdId: null,
+        accessPin: null,
       },
     }));
     showToast('Casa compartilhada desvinculada.');
@@ -2604,6 +2663,7 @@ export default function App() {
         onTestPantryAlerts={handleTestPantryAlerts}
         onInstalledToast={(msg) => showToast(msg)}
         onConnectHousehold={handleConnectHousehold}
+        onUpdateHouseholdPin={handleUpdateHouseholdPin}
         onDisconnectHousehold={handleDisconnectHousehold}
         onForceRefresh={refreshFromRemote}
       />
