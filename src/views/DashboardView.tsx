@@ -12,15 +12,18 @@ import { PantryItem, StockStatus } from '../types';
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { getForecastPhrase, sortItemsByPriority } from '../utils/forecast';
 import { NotificationStatus } from '../utils/pantryNotifications';
+import { UrgentVehicleAlertItem } from '../utils/vehicles';
 import { PantryAlertsCard } from '../components/PantryAlertsCard';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface DashboardViewProps {
   items: PantryItem[];
   vehicleAlertCount?: number;
+  vehicleAlerts?: UrgentVehicleAlertItem[];
   notificationStatus: NotificationStatus;
   onEnablePantryAlerts: () => void | Promise<void>;
   onTestPantryAlerts: () => void | Promise<void>;
+  onOpenVehicles?: () => void;
   onMarkFinished: (itemId: string) => void;
   onOpenRestock: (item: PantryItem) => void;
   onSelectItem: (item: PantryItem) => void;
@@ -31,9 +34,11 @@ interface DashboardViewProps {
 export function DashboardView({
   items,
   vehicleAlertCount = 0,
+  vehicleAlerts = [],
   notificationStatus,
   onEnablePantryAlerts,
   onTestPantryAlerts,
+  onOpenVehicles,
   onMarkFinished,
   onOpenRestock,
   onSelectItem,
@@ -165,9 +170,11 @@ export function DashboardView({
       <PantryAlertsCard
         compact
         status={notificationStatus}
-        urgentCount={criticalCount + warningCount + vehicleAlertCount}
+        urgentCount={criticalCount + warningCount + Math.max(vehicleAlertCount, vehicleAlerts.length)}
+        vehicleAlerts={vehicleAlerts}
         onEnableAlerts={onEnablePantryAlerts}
         onTestAlerts={onTestPantryAlerts}
+        onOpenVehicles={onOpenVehicles}
       />
 
       {/* Section header */}

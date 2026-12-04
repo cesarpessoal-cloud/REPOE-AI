@@ -154,7 +154,7 @@ export function getAllVehicleOdometersMap(
 
 export interface VehicleStatusEvaluation {
   status: StockStatus;
-  badgeLabel: 'Em dia' | 'Próximo do vencimento' | 'Vencido';
+  badgeLabel: 'Em dia' | 'Próximo' | 'Vencido';
   detailLabel: string;
 }
 
@@ -230,7 +230,7 @@ export function evaluateMaintenanceStatus(
     finalStatus === 'critical'
       ? 'Vencido'
       : finalStatus === 'warning'
-      ? 'Próximo do vencimento'
+      ? 'Próximo'
       : 'Em dia';
 
   const parts = [kmDetail, dateDetail].filter(Boolean);
@@ -272,10 +272,10 @@ export function evaluateDocumentStatus(
     };
   }
 
-  if (daysLeft < DOCUMENT_WARNING_DAYS) {
+  if (daysLeft <= DOCUMENT_WARNING_DAYS) {
     return {
       status: 'warning',
-      badgeLabel: 'Próximo do vencimento',
+      badgeLabel: 'Próximo',
       detailLabel:
         daysLeft === 1
           ? 'Vence amanhã'

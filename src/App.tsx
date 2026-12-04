@@ -2049,9 +2049,11 @@ export default function App() {
         if (/(oleo|lubrificante|filtro)/.test(lowerCombined)) {
           inferredType = 'Troca de Óleo e Filtros';
         } else if (/(alinhamento|balanceamento|cambagem|geometria)/.test(lowerCombined)) {
-          inferredType = 'Alinhamento/Balanceamento';
-        } else if (/pneu/.test(lowerCombined)) {
-          inferredType = 'Pneus';
+          inferredType = 'Alinhamento e Balanceamento';
+        } else if (/(pneu|rodizio)/.test(lowerCombined)) {
+          inferredType = 'Pneus / Rodízio';
+        } else if (/(correia|dentada|radiador|arrefecimento|aditivo)/.test(lowerCombined)) {
+          inferredType = 'Correia / Arrefecimento';
         } else if (/(freio|pastilha|disco de freio)/.test(lowerCombined)) {
           inferredType = 'Freios';
         } else if (/bateria/.test(lowerCombined)) {
@@ -3003,9 +3005,11 @@ export default function App() {
           <DashboardView
             items={state.items}
             vehicleAlertCount={urgentVehicleAlerts.length}
+            vehicleAlerts={urgentVehicleAlerts}
             notificationStatus={notificationStatus}
             onEnablePantryAlerts={handleEnablePantryAlerts}
             onTestPantryAlerts={handleTestPantryAlerts}
+            onOpenVehicles={() => setActiveTab('combustivel')}
             onMarkFinished={handleMarkFinished}
             onOpenRestock={(item) => setRestockTarget(item)}
             onSelectItem={(item) => setDetailTarget(item)}
@@ -3256,8 +3260,10 @@ export default function App() {
         syncWarning={syncWarning}
         notificationStatus={notificationStatus}
         urgentPantryCount={autoShoppingItems.length + urgentVehicleAlerts.length}
+        vehicleAlerts={urgentVehicleAlerts}
         onEnablePantryAlerts={handleEnablePantryAlerts}
         onTestPantryAlerts={handleTestPantryAlerts}
+        onOpenVehicles={() => setActiveTab('combustivel')}
         onInstalledToast={(msg) => showToast(msg)}
         onConnectHousehold={handleConnectHousehold}
         onUpdateHouseholdPin={handleUpdateHouseholdPin}

@@ -26,6 +26,7 @@ import {
   SUPABASE_SQL_SCHEMA,
 } from '../services/syncService';
 import { NotificationStatus } from '../utils/pantryNotifications';
+import { UrgentVehicleAlertItem } from '../utils/vehicles';
 import { BottomSheet } from './BottomSheet';
 import { PantryAlertsCard } from './PantryAlertsCard';
 import { PWAInstallModalCard } from './PWAInstallPrompt';
@@ -39,8 +40,10 @@ interface HouseholdSyncModalProps {
   syncWarning?: string | null;
   notificationStatus: NotificationStatus;
   urgentPantryCount: number;
+  vehicleAlerts?: UrgentVehicleAlertItem[];
   onEnablePantryAlerts: () => void | Promise<void>;
   onTestPantryAlerts?: () => void | Promise<void>;
+  onOpenVehicles?: () => void;
   onInstalledToast?: (msg: string) => void;
   onConnectHousehold: (params: {
     inviteCode: string;
@@ -62,8 +65,10 @@ export function HouseholdSyncModal({
   syncWarning,
   notificationStatus,
   urgentPantryCount,
+  vehicleAlerts = [],
   onEnablePantryAlerts,
   onTestPantryAlerts,
+  onOpenVehicles,
   onInstalledToast,
   onConnectHousehold,
   onUpdateHouseholdPin,
@@ -768,8 +773,17 @@ export function HouseholdSyncModal({
           <PantryAlertsCard
             status={notificationStatus}
             urgentCount={urgentPantryCount}
+            vehicleAlerts={vehicleAlerts}
             onEnableAlerts={onEnablePantryAlerts}
             onTestAlerts={onTestPantryAlerts}
+            onOpenVehicles={
+              onOpenVehicles
+                ? () => {
+                    onClose();
+                    onOpenVehicles();
+                  }
+                : undefined
+            }
           />
         </div>
 

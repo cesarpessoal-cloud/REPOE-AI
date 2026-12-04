@@ -1110,7 +1110,7 @@ export function FuelView({
           }`}
         >
           <FileText className="w-4 h-4 shrink-0 text-[#F59E0B]" />
-          <span className="truncate">Documentos/Alertas</span>
+          <span className="truncate">Documentos e Alertas</span>
           {documentAlertCount > 0 && (
             <span className="font-mono text-[11px] font-bold tabular-nums text-[#DC2626]">
               ({documentAlertCount})

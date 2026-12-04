@@ -135,10 +135,11 @@ export interface FuelRecord {
 
 export const MAINTENANCE_TYPES = [
   'Troca de Óleo e Filtros',
-  'Alinhamento/Balanceamento',
-  'Pneus',
+  'Alinhamento e Balanceamento',
+  'Pneus / Rodízio',
   'Freios',
   'Bateria',
+  'Correia / Arrefecimento',
   'Revisão Geral',
   'Outro',
 ] as const;

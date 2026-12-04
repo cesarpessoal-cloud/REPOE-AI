@@ -525,7 +525,7 @@ export function VehicleMaintenancePanel({
                 type="text"
                 value={formNotes}
                 onChange={(e) => setFormNotes(e.target.value)}
-                placeholder="Ex.: Óleo 5W-30 + filtros"
+                placeholder="Ex.: Óleo 0W30 ou 5W30, filtro, O.S. 1234"
                 className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
               />
             </div>
