@@ -595,10 +595,14 @@ export function FuelView({
         accessKey: effectiveAccessKey,
       });
     } else {
-      setScanStatusMsg(
+      const baseErr =
         error ||
-          draft.sourceNote ||
-          'Não foi possível ler o cupom ou PDF. Tente uma imagem mais nítida ou outro arquivo.'
+        draft.sourceNote ||
+        'Não foi possível ler o cupom ou PDF. Tente uma imagem mais nítida ou outro arquivo.';
+      setScanStatusMsg(
+        draft.technicalError && !baseErr.includes(draft.technicalError)
+          ? `${baseErr} (${draft.technicalError})`
+          : baseErr
       );
     }
   };

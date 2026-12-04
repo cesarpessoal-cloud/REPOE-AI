@@ -314,15 +314,36 @@ export function NfceScannerModal({
       availableCategories
     );
     setIsLoadingPhoto(false);
-    if (error && photoDraft.items.length === 0) {
-      setPhotoError(error);
-    }
-
     const preservedAccessKey =
       photoDraft.accessKey ||
       draft?.accessKey ||
       extractNfceAccessKey(urlInput) ||
       null;
+
+    if (photoDraft.items.length === 0) {
+      const displayErr =
+        error ||
+        photoDraft.sourceNote ||
+        'Não foi possível extrair os itens da nota.';
+      setPhotoError(displayErr);
+      if (step === 'capture' && captureMode === 'photo') {
+        if (preservedAccessKey && !draft?.accessKey) {
+          setDraft({
+            ...photoDraft,
+            accessKey: preservedAccessKey,
+            sourceUrl: draft?.sourceUrl || null,
+          });
+        }
+        return;
+      }
+      setDraft({
+        ...photoDraft,
+        accessKey: preservedAccessKey,
+        sourceUrl: draft?.sourceUrl || null,
+      });
+      setStep('review');
+      return;
+    }
 
     const mergedDraft: NfceReceiptDraft = {
       ...photoDraft,
@@ -1019,9 +1040,15 @@ export function NfceScannerModal({
                 </div>
               </div>
               {photoError && (
-                <p className="text-xs font-medium text-[#DC2626] px-1">
-                  {photoError}
-                </p>
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2 text-xs text-red-900"
+                >
+                  <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                  <span className="leading-relaxed font-medium break-words">
+                    {photoError}
+                  </span>
+                </div>
               )}
             </div>
           )}

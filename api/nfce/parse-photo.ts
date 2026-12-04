@@ -1,0 +1,494 @@
+import { GoogleGenAI, Type } from '@google/genai';
+
+export interface ApiRequest {
+  method?: string;
+  body?: unknown;
+  query?: Record<string, string | string[] | undefined>;
+}
+
+export interface ApiResponse {
+  status: (code: number) => ApiResponse;
+  json: (payload: unknown) => void;
+  setHeader?: (name: string, value: string) => void;
+  end?: () => void;
+}
+
+interface ParsedNfceItem {
+  name: string;
+  quantity: number;
+  unit: 'un' | 'kg' | 'g' | 'L' | 'ml' | 'pct';
+  unitPrice: number;
+  totalPrice: number;
+  suggestedCategory?: string;
+}
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'application/pdf',
+]);
+
+const GEMINI_TIMEOUT_MS = 26_000;
+
+function normalizeUnit(
+  rawUnit: string
+): 'un' | 'kg' | 'g' | 'L' | 'ml' | 'pct' {
+  const u = rawUnit.toLowerCase().trim();
+  if (u === 'kg' || u === 'kilo' || u === 'quilo') return 'kg';
+  if (u === 'g' || u === 'gr' || u === 'grama') return 'g';
+  if (u === 'l' || u === 'lt' || u === 'litro') return 'L';
+  if (u === 'ml') return 'ml';
+  if (u === 'pct' || u === 'pc' || u === 'pt' || u === 'fardo') return 'pct';
+  return 'un';
+}
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function parseBodyObject(body: unknown): Record<string, unknown> {
+  if (!body) return {};
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  if (typeof body === 'object') {
+    return body as Record<string, unknown>;
+  }
+  return {};
+}
+
+const EXTRACTION_INSTRUCTIONS =
+  'Analise este documento fiscal ou recibo brasileiro (NFC-e de supermercado/farmácia/posto, DANFE NF-e modelo 55, NFS-e de serviços/oficina mecânica ou recibo simples). ' +
+  'Extraia com precisão:\n' +
+  '- marketName: nome fantasia ou razão social do estabelecimento, prestador de serviço, oficina ou posto.\n' +
+  '- date: data da emissão no formato YYYY-MM-DD (ou string vazia se ilegível).\n' +
+  '- accessKey: se houver chave de acesso NF-e/NFC-e de 44 dígitos visível no documento/texto/código de barras, retorne apenas os 44 dígitos numéricos; caso contrário string vazia.\n' +
+  '- totalAmount: valor total da nota/serviço em reais.\n' +
+  '- isFuelReceipt: true se for abastecimento de combustível em posto.\n' +
+  '- isVehicleService: true se for nota/NFS-e/recibo de oficina mecânica, troca de óleo, revisão automotiva, autopeças, funilaria, alinhamento, pneus ou manutenção de veículo.\n' +
+  '- vehiclePlate: se constar placa de veículo na discriminação, observações ou dados adicionais (ex: ABC1D23 ou ABC-1234), extraia a placa; caso contrário string vazia.\n' +
+  '- vehicleModel: se constar marca/modelo de veículo (ex: Renault Clio, Fiat Fastback, Clio, Fastback, etc.), extraia o modelo; caso contrário string vazia.\n' +
+  '- odometerKm: se constar quilometragem / KM / odômetro do veículo na observação ou texto da nota, extraia apenas o número inteiro (ex: 84200); caso contrário 0.\n' +
+  '- items: lista de todos os produtos, peças, combustíveis ou serviços discriminados. Caso seja uma NFS-e de serviço com apenas uma descrição geral e um valor total, crie 1 item com o nome do serviço, quantidade 1, unidade "un", unitPrice e totalPrice iguais ao valor total. Para cada item, informe também suggestedCategory escolhendo a categoria mais adequada entre: "Mercearia", "Hortifruti", "Açougue e Frios", "Padaria", "Bebidas", "Limpeza", "Higiene", "Saúde/Farmácia", "Combustível", "Veículos / Manutenção" ou "Outros".';
+
+const RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    marketName: {
+      type: Type.STRING,
+      description:
+        'Nome fantasia ou razão social do estabelecimento ou prestador.',
+    },
+    date: {
+      type: Type.STRING,
+      description: 'Data da emissão em YYYY-MM-DD, ou vazio se ilegível.',
+    },
+    accessKey: {
+      type: Type.STRING,
+      description:
+        'Chave de acesso NF-e/NFC-e com 44 dígitos numéricos, ou vazio.',
+    },
+    totalAmount: {
+      type: Type.NUMBER,
+      description: 'Valor total da nota ou recibo em reais.',
+    },
+    isFuelReceipt: {
+      type: Type.BOOLEAN,
+      description: 'True se for abastecimento de combustível em posto.',
+    },
+    isVehicleService: {
+      type: Type.BOOLEAN,
+      description:
+        'True se for oficina, revisão, troca de óleo, autopeças ou serviço veicular.',
+    },
+    vehiclePlate: {
+      type: Type.STRING,
+      description:
+        'Placa do veículo identificada nas observações/dados adicionais, ou vazio.',
+    },
+    vehicleModel: {
+      type: Type.STRING,
+      description:
+        'Modelo do veículo identificado (ex.: Renault Clio, Fiat Fastback), ou vazio.',
+    },
+    odometerKm: {
+      type: Type.NUMBER,
+      description:
+        'Quilometragem / odômetro (KM) identificado no documento, ou 0.',
+    },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: {
+            type: Type.STRING,
+            description: 'Nome do produto, peça, combustível ou serviço.',
+          },
+          quantity: {
+            type: Type.NUMBER,
+            description:
+              'Quantidade comprada (ex.: litros, kg, unidades, horas).',
+          },
+          unit: {
+            type: Type.STRING,
+            description: 'Unidade: un, kg, g, L, ml ou pct.',
+          },
+          unitPrice: {
+            type: Type.NUMBER,
+            description: 'Preço unitário ou por litro em reais.',
+          },
+          totalPrice: {
+            type: Type.NUMBER,
+            description: 'Valor total deste item/serviço em reais.',
+          },
+          suggestedCategory: {
+            type: Type.STRING,
+            description: 'Categoria sugerida para o item ou serviço.',
+          },
+        },
+      },
+    },
+  },
+};
+
+function classifyGeminiError(
+  err: unknown,
+  isTextMode: boolean,
+  isPdf: boolean
+): { status: number; message: string } {
+  const rawMessage =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const lower = rawMessage.toLowerCase();
+  const statusProp =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : NaN;
+
+  if (
+    lower.includes('timeout') ||
+    lower.includes('tempo esgotado') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('etimedout') ||
+    statusProp === 504
+  ) {
+    return {
+      status: 504,
+      message: 'Tempo esgotado ao aguardar resposta da IA (504). Tente novamente.',
+    };
+  }
+
+  if (
+    statusProp === 401 ||
+    statusProp === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid')
+  ) {
+    return {
+      status: 403,
+      message:
+        'Chave GEMINI_API_KEY inválida ou sem permissão no servidor (Vercel / Secrets).',
+    };
+  }
+
+  if (
+    statusProp === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  ) {
+    return {
+      status: 429,
+      message:
+        'Limite de requisições da IA atingido (429). Aguarde alguns segundos e tente novamente.',
+    };
+  }
+
+  if (statusProp === 404 || lower.includes('not_found')) {
+    return {
+      status: 502,
+      message: 'Modelo de IA indisponível no momento (404).',
+    };
+  }
+
+  const label = isTextMode
+    ? 'o texto do PDF'
+    : isPdf
+    ? 'a página do PDF'
+    : 'a imagem do cupom';
+
+  return {
+    status: 502,
+    message: `Falha ao processar ${label} com a IA.${
+      rawMessage ? ` Detalhe: ${rawMessage.slice(0, 140)}` : ''
+    }`,
+  };
+}
+
+export default async function handler(req: ApiRequest, res: ApiResponse) {
+  if (typeof res.setHeader === 'function') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end?.();
+    return;
+  }
+
+  if (req.method !== 'POST') {
+    res.status(405).json({
+      success: false,
+      message: 'Método não permitido. Use POST.',
+    });
+    return;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(503).json({
+      success: false,
+      message:
+        'Chave GEMINI_API_KEY ausente na Vercel ou não configurada no servidor (Settings > Secrets).',
+    });
+    return;
+  }
+
+  const body = parseBodyObject(req.body);
+  const extractedText =
+    typeof body.extractedText === 'string' ? body.extractedText.trim() : '';
+  const sourceType =
+    typeof body.sourceType === 'string' ? body.sourceType.trim() : '';
+  const rawBase64 =
+    typeof body.imageBase64 === 'string'
+      ? body.imageBase64.trim()
+      : typeof body.fileBase64 === 'string'
+      ? body.fileBase64.trim()
+      : '';
+  const mimeType =
+    typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+
+  const isTextMode = extractedText.length > 0;
+  const isPdf = isTextMode || mimeType === 'application/pdf' || sourceType === 'pdf_canvas';
+
+  if (!isTextMode) {
+    if (!rawBase64 || !ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+      res.status(400).json({
+        success: false,
+        message:
+          'Envie o texto extraído do PDF ou uma imagem comprimida (JPEG/PNG/WEBP) válida.',
+      });
+      return;
+    }
+  }
+
+  const cleanBase64 = isTextMode
+    ? ''
+    : rawBase64.replace(/^data:[^;]+;base64,/i, '');
+
+  if (!isTextMode && cleanBase64.length > 5_200_000) {
+    res.status(413).json({
+      success: false,
+      message:
+        'A imagem enviada excedeu o limite do servidor (HTTP 413). Tire a foto novamente ou use um arquivo menor.',
+    });
+    return;
+  }
+
+  try {
+    const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
+    const parts = isTextMode
+      ? [
+          {
+            text:
+              `${EXTRACTION_INSTRUCTIONS}\n\n` +
+              `=== TEXTO EXTRAÍDO DO PDF DA NOTA FISCAL ===\n` +
+              extractedText.slice(0, 50_000),
+          },
+        ]
+      : [
+          {
+            inlineData: {
+              mimeType: normalizedMime,
+              data: cleanBase64,
+            },
+          },
+          {
+            text: EXTRACTION_INSTRUCTIONS,
+          },
+        ];
+
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: { parts },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: RESPONSE_SCHEMA,
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('TIMEOUT: Tempo esgotado ao aguardar a IA.')),
+          GEMINI_TIMEOUT_MS
+        )
+      ),
+    ]);
+
+    const rawText = (response.text ?? '').trim();
+    if (!rawText) {
+      res.status(502).json({
+        success: false,
+        message: isPdf
+          ? 'A IA não retornou dados legíveis para este PDF.'
+          : 'A IA não retornou dados legíveis para esta foto.',
+      });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText) as {
+      marketName?: string;
+      date?: string;
+      accessKey?: string;
+      totalAmount?: number;
+      isFuelReceipt?: boolean;
+      isVehicleService?: boolean;
+      vehiclePlate?: string;
+      vehicleModel?: string;
+      odometerKm?: number;
+      items?: Array<{
+        name?: string;
+        quantity?: number;
+        unit?: string;
+        unitPrice?: number;
+        totalPrice?: number;
+        suggestedCategory?: string;
+      }>;
+    };
+
+    const extractedKeyDigits =
+      typeof parsed.accessKey === 'string'
+        ? parsed.accessKey.replace(/\D/g, '')
+        : '';
+    const validAccessKey =
+      extractedKeyDigits.length === 44 ? extractedKeyDigits : null;
+
+    const cleanPlate =
+      typeof parsed.vehiclePlate === 'string' && parsed.vehiclePlate.trim()
+        ? parsed.vehiclePlate.trim().toUpperCase()
+        : null;
+    const cleanModel =
+      typeof parsed.vehicleModel === 'string' && parsed.vehicleModel.trim()
+        ? parsed.vehicleModel.trim()
+        : null;
+    const cleanOdo =
+      typeof parsed.odometerKm === 'number' &&
+      Number.isFinite(parsed.odometerKm) &&
+      parsed.odometerKm > 0
+        ? Math.round(parsed.odometerKm)
+        : null;
+
+    const normalizedItems: ParsedNfceItem[] = Array.isArray(parsed.items)
+      ? parsed.items
+          .filter(
+            (it) => typeof it.name === 'string' && it.name.trim().length > 0
+          )
+          .map((it) => {
+            const qty =
+              typeof it.quantity === 'number' && it.quantity > 0
+                ? Math.round(it.quantity * 1000) / 1000
+                : 1;
+            const tot =
+              typeof it.totalPrice === 'number' && it.totalPrice >= 0
+                ? Math.round(it.totalPrice * 100) / 100
+                : 0;
+            const unitPrice =
+              typeof it.unitPrice === 'number' && it.unitPrice > 0
+                ? Math.round(it.unitPrice * 1000) / 1000
+                : qty > 0 && tot > 0
+                ? Math.round((tot / qty) * 1000) / 1000
+                : 0;
+
+            return {
+              name: String(it.name).trim(),
+              quantity: qty,
+              unit: normalizeUnit(String(it.unit || 'un')),
+              unitPrice,
+              totalPrice:
+                tot > 0 ? tot : Math.round(qty * unitPrice * 100) / 100,
+              suggestedCategory:
+                typeof it.suggestedCategory === 'string' &&
+                it.suggestedCategory.trim()
+                  ? it.suggestedCategory.trim()
+                  : undefined,
+            };
+          })
+      : [];
+
+    if (normalizedItems.length === 0) {
+      res.status(200).json({
+        success: false,
+        partial: {
+          marketName: parsed.marketName || null,
+          date:
+            parsed.date && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
+              ? parsed.date
+              : null,
+          accessKey: validAccessKey,
+          totalAmount: parsed.totalAmount ?? null,
+        },
+        message: isPdf
+          ? 'O PDF foi lido, mas nenhum item ou serviço ficou legível. Tente outro arquivo ou adicione manualmente.'
+          : 'A imagem foi lida, mas nenhum item ficou legível. Tente aproximar a câmera dos produtos ou adicione manualmente.',
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      marketName:
+        parsed.marketName?.trim() ||
+        (isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)'),
+      date:
+        parsed.date && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
+          ? parsed.date
+          : null,
+      accessKey: validAccessKey,
+      totalAmount:
+        typeof parsed.totalAmount === 'number' && parsed.totalAmount > 0
+          ? Math.round(parsed.totalAmount * 100) / 100
+          : null,
+      isFuelReceipt: Boolean(parsed.isFuelReceipt),
+      isVehicleService: Boolean(parsed.isVehicleService),
+      vehiclePlate: cleanPlate,
+      vehicleModel: cleanModel,
+      odometerKm: cleanOdo,
+      items: normalizedItems,
+    });
+  } catch (err) {
+    console.error('[Repõe Aí / Gemini OCR]', err);
+    const mapped = classifyGeminiError(err, isTextMode, isPdf);
+    res.status(mapped.status).json({
+      success: false,
+      message: mapped.message,
+    });
+  }
+}

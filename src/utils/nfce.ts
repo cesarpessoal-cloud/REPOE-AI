@@ -1,3 +1,5 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   Category,
   IgnoredItem,
@@ -9,6 +11,8 @@ import {
 } from '../types';
 import { canonicalizeCategory, inferCategoryFromName } from './categories';
 import { getTodayISO } from './dates';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export { inferCategoryFromName };
 
@@ -436,86 +440,314 @@ export async function parseNfceUrlWithFallback(
   }
 }
 
-async function prepareReceiptFileForGemini(file: File): Promise<{
-  imageBase64: string;
-  mimeType: string;
-  isPdf: boolean;
-}> {
+type PreparedReceiptPayload =
+  | {
+      mode: 'text';
+      extractedText: string;
+      isPdf: true;
+    }
+  | {
+      mode: 'image';
+      imageBase64: string;
+      mimeType: string;
+      isPdf: boolean;
+      sourceType: 'photo_canvas' | 'pdf_canvas';
+    };
+
+const MAX_IMAGE_PAYLOAD_BYTES = 300 * 1024; // 300 KB target
+
+function estimateBase64Bytes(dataUrlOrBase64: string): number {
+  const clean = dataUrlOrBase64.replace(/^data:[^;]+;base64,/i, '');
+  return Math.ceil((clean.length * 3) / 4);
+}
+
+function encodeCanvasToBoundedJpeg(
+  canvas: HTMLCanvasElement,
+  initialQuality = 0.75
+): string {
+  const qualities = [initialQuality, 0.65, 0.55, 0.45];
+  let best = canvas.toDataURL('image/jpeg', initialQuality);
+  if (estimateBase64Bytes(best) <= MAX_IMAGE_PAYLOAD_BYTES) {
+    return best;
+  }
+
+  for (let i = 1; i < qualities.length; i++) {
+    const attempt = canvas.toDataURL('image/jpeg', qualities[i]);
+    best = attempt;
+    if (estimateBase64Bytes(attempt) <= MAX_IMAGE_PAYLOAD_BYTES) {
+      return attempt;
+    }
+  }
+
+  // If still above 300 KB (e.g. ultra-noisy 1280px photo), scale canvas down 75%
+  const scaledCanvas = document.createElement('canvas');
+  scaledCanvas.width = Math.max(400, Math.round(canvas.width * 0.75));
+  scaledCanvas.height = Math.max(400, Math.round(canvas.height * 0.75));
+  const sCtx = scaledCanvas.getContext('2d');
+  if (sCtx) {
+    sCtx.fillStyle = '#FFFFFF';
+    sCtx.fillRect(0, 0, scaledCanvas.width, scaledCanvas.height);
+    sCtx.drawImage(canvas, 0, 0, scaledCanvas.width, scaledCanvas.height);
+    const smaller = scaledCanvas.toDataURL('image/jpeg', 0.68);
+    if (estimateBase64Bytes(smaller) < estimateBase64Bytes(best)) {
+      return smaller;
+    }
+  }
+
+  return best;
+}
+
+async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPayload> {
+  const objectUrl = URL.createObjectURL(file);
+
+  const loadImage = (src: string) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('IMAGE_DECODE_ERROR'));
+      img.src = src;
+    });
+
+  try {
+    let img: HTMLImageElement;
+    try {
+      img = await loadImage(objectUrl);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+
+    const maxDim = 1280;
+    let width = img.naturalWidth || img.width;
+    let height = img.naturalHeight || img.height;
+    if (width > maxDim || height > maxDim) {
+      if (width >= height) {
+        height = Math.max(1, Math.round((height * maxDim) / width));
+        width = maxDim;
+      } else {
+        width = Math.max(1, Math.round((width * maxDim) / height));
+        height = maxDim;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, width);
+    canvas.height = Math.max(1, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Não foi possível preparar o canvas para comprimir a imagem.');
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    const compressed = encodeCanvasToBoundedJpeg(canvas, 0.75);
+    return {
+      mode: 'image',
+      imageBase64: compressed,
+      mimeType: 'image/jpeg',
+      isPdf: false,
+      sourceType: 'photo_canvas',
+    };
+  } catch (err) {
+    // Only fall back to raw data URL if small enough and decodable isn't available (e.g., HEIC)
+    if (err instanceof Error && err.message === 'IMAGE_DECODE_ERROR') {
+      if (file.size <= 1_800_000) {
+        const rawDataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () =>
+            reject(new Error('Falha ao ler o arquivo da imagem selecionada.'));
+          reader.onload = () =>
+            resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.readAsDataURL(file);
+        });
+        if (rawDataUrl) {
+          return {
+            mode: 'image',
+            imageBase64: rawDataUrl,
+            mimeType: file.type || 'image/jpeg',
+            isPdf: false,
+            sourceType: 'photo_canvas',
+          };
+        }
+      }
+      throw new Error(
+        'Não foi possível decodificar esta imagem no navegador. Tente tirar a foto novamente ou usar JPG/PNG.'
+      );
+    }
+    throw err;
+  }
+}
+
+async function extractPdfForGemini(file: File): Promise<PreparedReceiptPayload> {
+  const arrayBuffer = await file.arrayBuffer();
+  if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+    throw new Error('O arquivo PDF selecionado está vazio.');
+  }
+
+  const loadingTask = pdfjsLib.getDocument({
+    data: new Uint8Array(arrayBuffer),
+  });
+
+  const pdf = await loadingTask.promise;
+  try {
+    const pagesToScan = Math.min(pdf.numPages, 5);
+    const pageTexts: string[] = [];
+
+    for (let pageNum = 1; pageNum <= pagesToScan; pageNum++) {
+      const page = await pdf.getPage(pageNum);
+      const textContent = await page.getTextContent();
+
+      const lines: Array<{ y: number; chunks: Array<{ x: number; str: string }> }> =
+        [];
+
+      for (const item of textContent.items) {
+        if (!('str' in item) || typeof item.str !== 'string') continue;
+        const text = item.str.trim();
+        if (!text) continue;
+        const transform = Array.isArray(item.transform) ? item.transform : [];
+        const x = typeof transform[4] === 'number' ? transform[4] : 0;
+        const y = typeof transform[5] === 'number' ? transform[5] : 0;
+
+        let targetLine = lines.find((line) => Math.abs(line.y - y) <= 4);
+        if (!targetLine) {
+          targetLine = { y, chunks: [] };
+          lines.push(targetLine);
+        }
+        targetLine.chunks.push({ x, str: text });
+      }
+
+      lines.sort((a, b) => b.y - a.y);
+      const formattedLines = lines.map((line) =>
+        line.chunks
+          .sort((a, b) => a.x - b.x)
+          .map((c) => c.str)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      );
+
+      const pageText = formattedLines.filter(Boolean).join('\n');
+      if (pageText) {
+        pageTexts.push(pageText);
+      }
+    }
+
+    const combinedText = pageTexts.join('\n--- PÁGINA ---\n').trim();
+    const meaningfulChars = combinedText.replace(/[^a-zA-Z0-9]/g, '').length;
+
+    // 1. Digital PDF with selectable text layer -> send lightweight JSON text only
+    if (meaningfulChars >= 50) {
+      return {
+        mode: 'text',
+        extractedText: combinedText.slice(0, 50_000),
+        isPdf: true,
+      };
+    }
+
+    // 2. Scanned image PDF without text layer -> render only page 1 (<= 1200px, JPEG 0.75)
+    const firstPage = await pdf.getPage(1);
+    const baseViewport = firstPage.getViewport({ scale: 1 });
+    const maxWidth = 1200;
+    const scale = Math.min(2, maxWidth / Math.max(1, baseViewport.width));
+    const viewport = firstPage.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.min(maxWidth, Math.round(viewport.width)));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error(
+        'Não foi possível renderizar a primeira página do PDF digitalizado.'
+      );
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await firstPage.render({
+      canvas,
+      canvasContext: ctx,
+      viewport,
+    }).promise;
+
+    const compressedPdfImage = encodeCanvasToBoundedJpeg(canvas, 0.75);
+    return {
+      mode: 'image',
+      imageBase64: compressedPdfImage,
+      mimeType: 'image/jpeg',
+      isPdf: true,
+      sourceType: 'pdf_canvas',
+    };
+  } finally {
+    await pdf.cleanup().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
+  }
+}
+
+async function prepareReceiptFileForGemini(
+  file: File
+): Promise<PreparedReceiptPayload> {
   const isPdf =
     file.type.toLowerCase() === 'application/pdf' ||
     file.name.toLowerCase().endsWith('.pdf');
 
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () =>
-      reject(
-        new Error(
-          isPdf
-            ? 'Falha ao ler o arquivo PDF.'
-            : 'Falha ao ler o arquivo da imagem.'
-        )
-      );
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) {
-        reject(new Error(isPdf ? 'Arquivo PDF vazio.' : 'Imagem vazia.'));
-        return;
-      }
+  if (isPdf) {
+    return extractPdfForGemini(file);
+  }
+  return compressImageFileToJpeg(file);
+}
 
-      if (isPdf) {
-        resolve({
-          imageBase64: dataUrl,
-          mimeType: 'application/pdf',
-          isPdf: true,
-        });
-        return;
-      }
+function formatAiHttpDiagnostic(
+  status: number,
+  serverMessage?: string | null,
+  rawBody?: string
+): string {
+  const msg = (serverMessage || '').trim();
+  const lower = `${msg} ${rawBody || ''}`.toLowerCase();
 
-      const img = new Image();
-      img.onerror = () => {
-        // Fallback: send original file as base64 if browser cannot decode (e.g. HEIC)
-        resolve({
-          imageBase64: dataUrl,
-          mimeType: file.type || 'image/jpeg',
-          isPdf: false,
-        });
-      };
-      img.onload = () => {
-        const maxDim = 1600;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          if (width >= height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
-          }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve({
-            imageBase64: dataUrl,
-            mimeType: file.type || 'image/jpeg',
-            isPdf: false,
-          });
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        const compressed = canvas.toDataURL('image/jpeg', 0.84);
-        resolve({
-          imageBase64: compressed,
-          mimeType: 'image/jpeg',
-          isPdf: false,
-        });
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
-  });
+  if (
+    status === 503 ||
+    lower.includes('gemini_api_key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('settings > secrets')
+  ) {
+    return (
+      msg ||
+      `Chave GEMINI_API_KEY ausente na Vercel ou não configurada no servidor (HTTP ${status}).`
+    );
+  }
+  if (status === 401 || status === 403) {
+    return (
+      msg ||
+      `Chave GEMINI_API_KEY inválida ou sem permissão no servidor (HTTP ${status}).`
+    );
+  }
+  if (status === 404) {
+    return `Rota da IA (/api/nfce/parse-photo) não encontrada no servidor (HTTP 404). Verifique o deploy na Vercel.`;
+  }
+  if (status === 413) {
+    return (
+      msg ||
+      'Arquivo enviado excedeu o limite permitido pelo servidor (HTTP 413).'
+    );
+  }
+  if (status === 429) {
+    return (
+      msg ||
+      'Limite de requisições da IA atingido (HTTP 429). Aguarde instantes e tente novamente.'
+    );
+  }
+  if (status === 504 || status === 408) {
+    return (
+      msg ||
+      `Tempo esgotado ao processar a nota com a IA (HTTP ${status}). Tente novamente.`
+    );
+  }
+  if (msg) {
+    return `${msg} (HTTP ${status})`;
+  }
+  return `Erro no servidor ao ler nota com IA (HTTP ${status}).`;
 }
 
 export async function parseNfcePhotoWithGemini(
@@ -525,22 +757,74 @@ export async function parseNfcePhotoWithGemini(
   existingCategories: string[] = []
 ): Promise<{ draft: NfceReceiptDraft; error?: string }> {
   const todayISO = getTodayISO();
+  const isPdfFile =
+    file.type.toLowerCase() === 'application/pdf' ||
+    file.name.toLowerCase().endsWith('.pdf');
 
   try {
-    const { imageBase64, mimeType, isPdf } =
-      await prepareReceiptFileForGemini(file);
-    const resp = await fetch('/api/nfce/parse-photo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageBase64, mimeType }),
-    });
+    const prepared = await prepareReceiptFileForGemini(file);
 
-    const data = (await resp.json()) as RawParsedNfceResponse;
+    const requestBody =
+      prepared.mode === 'text'
+        ? {
+            extractedText: prepared.extractedText,
+            sourceType: 'pdf_text',
+          }
+        : {
+            imageBase64: prepared.imageBase64,
+            mimeType: prepared.mimeType,
+            sourceType: prepared.sourceType,
+          };
 
-    if (resp.ok && data.success && Array.isArray(data.items) && data.items.length > 0) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
+
+    let resp: Response;
+    try {
+      resp = await fetch('/api/nfce/parse-photo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      });
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+
+    const rawText = await resp.text();
+    let data: RawParsedNfceResponse | null = null;
+    try {
+      data = JSON.parse(rawText) as RawParsedNfceResponse;
+    } catch {
+      data = null;
+    }
+
+    if (!resp.ok || !data) {
+      const diagnostic = formatAiHttpDiagnostic(
+        resp.status,
+        data?.message,
+        rawText
+      );
+      return {
+        draft: {
+          marketName: 'Estabelecimento',
+          date: todayISO,
+          accessKey: null,
+          totalAmount: null,
+          sourceNote: diagnostic,
+          technicalError: `HTTP ${resp.status}${
+            rawText && !data ? ` · ${rawText.slice(0, 140)}` : ''
+          }`,
+          items: [],
+        },
+        error: diagnostic,
+      };
+    }
+
+    if (data.success && Array.isArray(data.items) && data.items.length > 0) {
       const marketLabel =
         data.marketName ||
-        (isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)');
+        (prepared.isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)');
 
       const mappedItems: NfceDraftItem[] = data.items.map((it, idx) => {
         const heuristicCategory = inferCategoryFromName(
@@ -590,13 +874,21 @@ export async function parseNfcePhotoWithGemini(
             data.odometerKm != null && data.odometerKm > 0
               ? Math.round(data.odometerKm)
               : null,
-          sourceNote: isPdf
-            ? 'Dados extraídos automaticamente do PDF com IA. Confira itens, categoria e valores antes de confirmar.'
-            : 'Nota extraída automaticamente da imagem com IA. Confira quantidades e valores antes de confirmar.',
+          sourceNote: prepared.isPdf
+            ? prepared.mode === 'text'
+              ? 'Texto do PDF extraído localmente e estruturado com IA. Confira itens, categoria e valores.'
+              : 'Página do PDF digitalizada, comprimida e lida com IA. Confira itens, categoria e valores.'
+            : 'Nota extraída automaticamente da imagem comprimida com IA. Confira quantidades e valores antes de confirmar.',
           items: mappedItems,
         },
       };
     }
+
+    const fallbackMsg =
+      data.message ||
+      (prepared.isPdf
+        ? 'Não foi possível extrair os itens deste PDF. Tente outro arquivo ou preencha manualmente.'
+        : 'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.');
 
     return {
       draft: {
@@ -604,26 +896,39 @@ export async function parseNfcePhotoWithGemini(
         date: data.partial?.date || todayISO,
         accessKey: extractNfceAccessKey(data.partial?.accessKey),
         totalAmount: data.partial?.totalAmount ?? null,
-        sourceNote:
-          data.message ||
-          (isPdf
-            ? 'Não foi possível extrair os itens deste PDF. Tente outro arquivo ou preencha manualmente.'
-            : 'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.'),
+        sourceNote: fallbackMsg,
         items: [],
       },
-      error: data.message,
+      error: fallbackMsg,
     };
   } catch (err) {
-    const errMsg =
-      err instanceof Error ? err.message : 'Falha na comunicação ao enviar o arquivo.';
+    let errMsg: string;
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      errMsg =
+        'Tempo esgotado (timeout após 45s) ao aguardar a resposta da IA. Verifique sua conexão e tente novamente.';
+    } else if (
+      err instanceof TypeError &&
+      /fetch|network|failed/i.test(err.message)
+    ) {
+      errMsg =
+        'Erro de rede ao conectar com o servidor (/api/nfce/parse-photo). Verifique sua internet ou se o endpoint está publicado.';
+    } else if (err instanceof Error && err.message.trim()) {
+      errMsg = err.message;
+    } else {
+      errMsg = isPdfFile
+        ? 'Falha inesperada ao processar o PDF da nota.'
+        : 'Falha inesperada ao processar a imagem da nota.';
+    }
+
     return {
       draft: {
         marketName: 'Estabelecimento',
         date: todayISO,
         accessKey: null,
         totalAmount: null,
-        sourceNote:
-          'Falha na comunicação ao enviar o arquivo da nota. Tente novamente ou adicione os itens manualmente.',
+        sourceNote: errMsg,
+        technicalError:
+          err instanceof Error ? `${err.name}: ${err.message}` : String(err),
         items: [],
       },
       error: errMsg,
