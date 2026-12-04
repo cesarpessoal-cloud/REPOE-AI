@@ -21,6 +21,7 @@ interface ParsedNfceItem {
   unit: 'un' | 'kg' | 'g' | 'L' | 'ml' | 'pct';
   unitPrice: number;
   totalPrice: number;
+  suggestedCategory?: string;
 }
 
 function normalizeUnit(rawUnit: string): 'un' | 'kg' | 'g' | 'L' | 'ml' | 'pct' {
@@ -49,7 +50,7 @@ function getGeminiClient(): GoogleGenAI | null {
 async function startServer() {
   const app = express();
   const smallJson = express.json({ limit: '64kb' });
-  const photoJson = express.json({ limit: '8mb' });
+  const photoJson = express.json({ limit: '20mb' });
 
   const bridgeConsultarNota = (req: Request, res: Response) =>
     consultarNotaHandler(
@@ -73,9 +74,13 @@ async function startServer() {
     }
 
     const rawBase64 =
-      typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
+      typeof req.body?.imageBase64 === 'string'
+        ? req.body.imageBase64.trim()
+        : typeof req.body?.fileBase64 === 'string'
+        ? req.body.fileBase64.trim()
+        : '';
     const mimeType =
-      typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : '';
+      typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
 
     const allowedMimeTypes = new Set([
       'image/jpeg',
@@ -83,41 +88,56 @@ async function startServer() {
       'image/png',
       'image/webp',
       'image/heic',
+      'application/pdf',
     ]);
 
-    if (!rawBase64 || !allowedMimeTypes.has(mimeType.toLowerCase())) {
+    if (!rawBase64 || !allowedMimeTypes.has(mimeType)) {
       res.status(400).json({
         success: false,
-        message: 'Envie uma imagem válida do cupom fiscal (JPEG, PNG ou WEBP).',
+        message:
+          'Envie uma imagem (JPEG, PNG, WEBP) ou arquivo PDF (application/pdf) válido.',
       });
       return;
     }
 
-    const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-    if (cleanBase64.length > 7_500_000) {
+    const isPdf = mimeType === 'application/pdf';
+    const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '');
+    if (cleanBase64.length > 15_500_000) {
       res.status(413).json({
         success: false,
-        message: 'A imagem é muito grande. Tente uma foto mais nítida e menor.',
+        message: isPdf
+          ? 'O PDF excede o limite suportado (~11 MB). Tente um arquivo menor.'
+          : 'A imagem é muito grande. Tente uma foto mais nítida e menor.',
       });
       return;
     }
 
     try {
+      const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: {
           parts: [
             {
               inlineData: {
-                mimeType: mimeType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : mimeType.toLowerCase(),
+                mimeType: normalizedMime,
                 data: cleanBase64,
               },
             },
             {
               text:
-                'Analise a imagem deste cupom fiscal / NFC-e brasileiro (pode ser de supermercado, farmácia ou posto de combustível). ' +
-                'Extraia: o nome do estabelecimento (marketName), a data da compra no formato YYYY-MM-DD (se visível; caso contrário string vazia), ' +
-                'o valor total pago (totalAmount), se é um cupom de posto de combustível (isFuelReceipt), e todos os itens comprados com nome legível, quantidade numérica, unidade (un, kg, g, L, ml, pct), preço unitário (unitPrice) e preço total do item (totalPrice).',
+                'Analise este documento fiscal ou recibo brasileiro (pode ser foto ou PDF de NFC-e de supermercado/farmácia/posto, DANFE NF-e modelo 55, NFS-e de serviços/oficina mecânica ou recibo simples). ' +
+                'Extraia com precisão:\n' +
+                '- marketName: nome fantasia ou razão social do estabelecimento, prestador de serviço, oficina ou posto.\n' +
+                '- date: data da emissão no formato YYYY-MM-DD (ou string vazia se ilegível).\n' +
+                '- accessKey: se houver chave de acesso NF-e/NFC-e de 44 dígitos visível no documento/código de barras, retorne apenas os 44 dígitos numéricos; caso contrário string vazia.\n' +
+                '- totalAmount: valor total da nota/serviço em reais.\n' +
+                '- isFuelReceipt: true se for abastecimento de combustível em posto.\n' +
+                '- isVehicleService: true se for nota/NFS-e/recibo de oficina mecânica, troca de óleo, revisão automotiva, autopeças, funilaria, alinhamento, pneus ou manutenção de veículo.\n' +
+                '- vehiclePlate: se constar placa de veículo na discriminação, observações ou dados adicionais (ex: ABC1D23 ou ABC-1234), extraia a placa; caso contrário string vazia.\n' +
+                '- vehicleModel: se constar marca/modelo de veículo (ex: Renault Clio, Fiat Fastback, Clio, Fastback, etc.), extraia o modelo; caso contrário string vazia.\n' +
+                '- odometerKm: se constar quilometragem / KM / odômetro do veículo na observação ou texto da nota, extraia apenas o número inteiro (ex: 84200); caso contrário 0.\n' +
+                '- items: lista de todos os produtos, peças, combustíveis ou serviços discriminados. Caso seja uma NFS-e de serviço com apenas uma descrição geral e um valor total, crie 1 item com o nome do serviço, quantidade 1, unidade "un", unitPrice e totalPrice iguais ao valor total. Para cada item, informe também suggestedCategory escolhendo a categoria mais adequada entre: "Mercearia", "Hortifruti", "Açougue e Frios", "Padaria", "Bebidas", "Limpeza", "Higiene", "Saúde/Farmácia", "Combustível", "Veículos / Manutenção" ou "Outros".',
             },
           ],
         },
@@ -128,19 +148,39 @@ async function startServer() {
             properties: {
               marketName: {
                 type: Type.STRING,
-                description: 'Nome fantasia ou razão social do estabelecimento.',
+                description: 'Nome fantasia ou razão social do estabelecimento ou prestador.',
               },
               date: {
                 type: Type.STRING,
                 description: 'Data da emissão em YYYY-MM-DD, ou vazio se ilegível.',
               },
+              accessKey: {
+                type: Type.STRING,
+                description: 'Chave de acesso NF-e/NFC-e com 44 dígitos numéricos, ou vazio.',
+              },
               totalAmount: {
                 type: Type.NUMBER,
-                description: 'Valor total da nota em reais.',
+                description: 'Valor total da nota ou recibo em reais.',
               },
               isFuelReceipt: {
                 type: Type.BOOLEAN,
                 description: 'True se for abastecimento de combustível em posto.',
+              },
+              isVehicleService: {
+                type: Type.BOOLEAN,
+                description: 'True se for oficina, revisão, troca de óleo, autopeças ou serviço veicular.',
+              },
+              vehiclePlate: {
+                type: Type.STRING,
+                description: 'Placa do veículo identificada nas observações/dados adicionais, ou vazio.',
+              },
+              vehicleModel: {
+                type: Type.STRING,
+                description: 'Modelo do veículo identificado (ex.: Renault Clio, Fiat Fastback), ou vazio.',
+              },
+              odometerKm: {
+                type: Type.NUMBER,
+                description: 'Quilometragem / odômetro (KM) identificado no documento, ou 0.',
               },
               items: {
                 type: Type.ARRAY,
@@ -149,11 +189,11 @@ async function startServer() {
                   properties: {
                     name: {
                       type: Type.STRING,
-                      description: 'Nome do produto ou combustível.',
+                      description: 'Nome do produto, peça, combustível ou serviço.',
                     },
                     quantity: {
                       type: Type.NUMBER,
-                      description: 'Quantidade comprada (ex.: litros, kg, unidades).',
+                      description: 'Quantidade comprada (ex.: litros, kg, unidades, horas).',
                     },
                     unit: {
                       type: Type.STRING,
@@ -165,7 +205,11 @@ async function startServer() {
                     },
                     totalPrice: {
                       type: Type.NUMBER,
-                      description: 'Valor total deste item em reais.',
+                      description: 'Valor total deste item/serviço em reais.',
+                    },
+                    suggestedCategory: {
+                      type: Type.STRING,
+                      description: 'Categoria sugerida para o item ou serviço.',
                     },
                   },
                 },
@@ -179,7 +223,9 @@ async function startServer() {
       if (!rawText) {
         res.status(502).json({
           success: false,
-          message: 'Não foi possível interpretar a imagem do cupom.',
+          message: isPdf
+            ? 'Não foi possível interpretar o conteúdo deste PDF.'
+            : 'Não foi possível interpretar a imagem do cupom.',
         });
         return;
       }
@@ -187,16 +233,44 @@ async function startServer() {
       const parsed = JSON.parse(rawText) as {
         marketName?: string;
         date?: string;
+        accessKey?: string;
         totalAmount?: number;
         isFuelReceipt?: boolean;
+        isVehicleService?: boolean;
+        vehiclePlate?: string;
+        vehicleModel?: string;
+        odometerKm?: number;
         items?: Array<{
           name?: string;
           quantity?: number;
           unit?: string;
           unitPrice?: number;
           totalPrice?: number;
+          suggestedCategory?: string;
         }>;
       };
+
+      const extractedKeyDigits =
+        typeof parsed.accessKey === 'string'
+          ? parsed.accessKey.replace(/\D/g, '')
+          : '';
+      const validAccessKey =
+        extractedKeyDigits.length === 44 ? extractedKeyDigits : null;
+
+      const cleanPlate =
+        typeof parsed.vehiclePlate === 'string' && parsed.vehiclePlate.trim()
+          ? parsed.vehiclePlate.trim().toUpperCase()
+          : null;
+      const cleanModel =
+        typeof parsed.vehicleModel === 'string' && parsed.vehicleModel.trim()
+          ? parsed.vehicleModel.trim()
+          : null;
+      const cleanOdo =
+        typeof parsed.odometerKm === 'number' &&
+        Number.isFinite(parsed.odometerKm) &&
+        parsed.odometerKm > 0
+          ? Math.round(parsed.odometerKm)
+          : null;
 
       const normalizedItems: ParsedNfceItem[] = Array.isArray(parsed.items)
         ? parsed.items
@@ -224,6 +298,11 @@ async function startServer() {
                 unitPrice,
                 totalPrice:
                   tot > 0 ? tot : Math.round(qty * unitPrice * 100) / 100,
+                suggestedCategory:
+                  typeof it.suggestedCategory === 'string' &&
+                  it.suggestedCategory.trim()
+                    ? it.suggestedCategory.trim()
+                    : undefined,
               };
             })
         : [];
@@ -237,34 +316,44 @@ async function startServer() {
               parsed.date && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
                 ? parsed.date
                 : null,
+            accessKey: validAccessKey,
             totalAmount: parsed.totalAmount ?? null,
           },
-          message:
-            'A imagem foi lida, mas nenhum item ficou legível. Tente aproximar a câmera dos produtos ou adicione manualmente.',
+          message: isPdf
+            ? 'O PDF foi lido, mas nenhum item ou serviço ficou legível. Tente outro arquivo ou adicione manualmente.'
+            : 'A imagem foi lida, mas nenhum item ficou legível. Tente aproximar a câmera dos produtos ou adicione manualmente.',
         });
         return;
       }
 
       res.json({
         success: true,
-        marketName: parsed.marketName?.trim() || 'Estabelecimento (Foto)',
+        marketName:
+          parsed.marketName?.trim() ||
+          (isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)'),
         date:
           parsed.date && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
             ? parsed.date
             : null,
+        accessKey: validAccessKey,
         totalAmount:
           typeof parsed.totalAmount === 'number' && parsed.totalAmount > 0
             ? Math.round(parsed.totalAmount * 100) / 100
             : null,
         isFuelReceipt: Boolean(parsed.isFuelReceipt),
+        isVehicleService: Boolean(parsed.isVehicleService),
+        vehiclePlate: cleanPlate,
+        vehicleModel: cleanModel,
+        odometerKm: cleanOdo,
         items: normalizedItems,
       });
     } catch (err) {
       console.error('[Repõe Aí / Gemini OCR]', err);
       res.status(502).json({
         success: false,
-        message:
-          'Falha ao processar a foto do cupom com a IA. Verifique se a imagem está nítida e tente novamente.',
+        message: isPdf
+          ? 'Falha ao processar o PDF da nota com a IA. Verifique se o arquivo está legível e tente novamente.'
+          : 'Falha ao processar a foto do cupom com a IA. Verifique se a imagem está nítida e tente novamente.',
       });
     }
   });

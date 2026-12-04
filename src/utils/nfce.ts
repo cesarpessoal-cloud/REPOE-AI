@@ -7,7 +7,7 @@ import {
   PantryItem,
   Unit,
 } from '../types';
-import { inferCategoryFromName } from './categories';
+import { canonicalizeCategory, inferCategoryFromName } from './categories';
 import { getTodayISO } from './dates';
 
 export { inferCategoryFromName };
@@ -189,6 +189,10 @@ interface RawParsedNfceResponse {
   accessKey?: string | null;
   totalAmount?: number | null;
   isFuelReceipt?: boolean;
+  isVehicleService?: boolean;
+  vehiclePlate?: string | null;
+  vehicleModel?: string | null;
+  odometerKm?: number | null;
   message?: string;
   technicalError?: string;
   httpStatus?: number;
@@ -206,6 +210,7 @@ interface RawParsedNfceResponse {
     unit: Unit;
     unitPrice: number;
     totalPrice: number;
+    suggestedCategory?: string;
   }>;
 }
 
@@ -231,6 +236,12 @@ export function extractNfceAccessKey(
 
   const embeddedMatch = trimmed.match(/\d{44}/);
   if (embeddedMatch?.[0]) return embeddedMatch[0];
+
+  const spacedMatch = trimmed.match(/(?:\d[\s.-]*){44}/);
+  if (spacedMatch?.[0]) {
+    const cleaned = spacedMatch[0].replace(/\D/g, '');
+    if (cleaned.length === 44) return cleaned;
+  }
 
   const digitsOnly = trimmed.replace(/\D/g, '');
   if (digitsOnly.length === 44) return digitsOnly;
@@ -425,17 +436,38 @@ export async function parseNfceUrlWithFallback(
   }
 }
 
-async function compressReceiptImage(file: File): Promise<{
+async function prepareReceiptFileForGemini(file: File): Promise<{
   imageBase64: string;
   mimeType: string;
+  isPdf: boolean;
 }> {
+  const isPdf =
+    file.type.toLowerCase() === 'application/pdf' ||
+    file.name.toLowerCase().endsWith('.pdf');
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Falha ao ler o arquivo da imagem.'));
+    reader.onerror = () =>
+      reject(
+        new Error(
+          isPdf
+            ? 'Falha ao ler o arquivo PDF.'
+            : 'Falha ao ler o arquivo da imagem.'
+        )
+      );
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl) {
-        reject(new Error('Imagem vazia.'));
+        reject(new Error(isPdf ? 'Arquivo PDF vazio.' : 'Imagem vazia.'));
+        return;
+      }
+
+      if (isPdf) {
+        resolve({
+          imageBase64: dataUrl,
+          mimeType: 'application/pdf',
+          isPdf: true,
+        });
         return;
       }
 
@@ -445,6 +477,7 @@ async function compressReceiptImage(file: File): Promise<{
         resolve({
           imageBase64: dataUrl,
           mimeType: file.type || 'image/jpeg',
+          isPdf: false,
         });
       };
       img.onload = () => {
@@ -467,6 +500,7 @@ async function compressReceiptImage(file: File): Promise<{
           resolve({
             imageBase64: dataUrl,
             mimeType: file.type || 'image/jpeg',
+            isPdf: false,
           });
           return;
         }
@@ -475,6 +509,7 @@ async function compressReceiptImage(file: File): Promise<{
         resolve({
           imageBase64: compressed,
           mimeType: 'image/jpeg',
+          isPdf: false,
         });
       };
       img.src = dataUrl;
@@ -492,7 +527,8 @@ export async function parseNfcePhotoWithGemini(
   const todayISO = getTodayISO();
 
   try {
-    const { imageBase64, mimeType } = await compressReceiptImage(file);
+    const { imageBase64, mimeType, isPdf } =
+      await prepareReceiptFileForGemini(file);
     const resp = await fetch('/api/nfce/parse-photo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -502,28 +538,61 @@ export async function parseNfcePhotoWithGemini(
     const data = (await resp.json()) as RawParsedNfceResponse;
 
     if (resp.ok && data.success && Array.isArray(data.items) && data.items.length > 0) {
-      const marketLabel = data.marketName || 'Estabelecimento (Foto)';
-      const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
-        classifyReceiptLine(
+      const marketLabel =
+        data.marketName ||
+        (isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)');
+
+      const mappedItems: NfceDraftItem[] = data.items.map((it, idx) => {
+        const heuristicCategory = inferCategoryFromName(
           it.name,
-          inferCategoryFromName(it.name, marketLabel, existingCategories),
+          marketLabel,
+          existingCategories
+        );
+        const aiCategory = it.suggestedCategory
+          ? canonicalizeCategory(it.suggestedCategory, existingCategories)
+          : '';
+        const resolvedFallback =
+          heuristicCategory !== 'Outros'
+            ? heuristicCategory
+            : aiCategory ||
+              (data.isVehicleService
+                ? canonicalizeCategory('Veículos / Manutenção', existingCategories)
+                : 'Outros');
+
+        return classifyReceiptLine(
+          it.name,
+          resolvedFallback,
           it.quantity || 1,
           it.unit || 'un',
           it.unitPrice || 0,
           pantryItems,
           ignoredItems,
           `photo-nfce-${idx}-${Date.now()}`
-        )
-      );
+        );
+      });
+
+      const validKey = extractNfceAccessKey(data.accessKey);
 
       return {
         draft: {
           marketName: marketLabel,
           date: data.date || todayISO,
-          accessKey: null,
+          accessKey: validKey,
           totalAmount: data.totalAmount ?? null,
-          sourceNote:
-            'Cupom extraído automaticamente da foto com IA. Confira quantidades e preços antes de confirmar.',
+          isVehicleService: Boolean(data.isVehicleService),
+          detectedVehiclePlate: data.vehiclePlate || null,
+          detectedVehicleModel: data.vehicleModel || null,
+          detectedOdometerKm:
+            data.odometerKm != null && data.odometerKm > 0
+              ? Math.round(data.odometerKm)
+              : null,
+          odometerKm:
+            data.odometerKm != null && data.odometerKm > 0
+              ? Math.round(data.odometerKm)
+              : null,
+          sourceNote: isPdf
+            ? 'Dados extraídos automaticamente do PDF com IA. Confira itens, categoria e valores antes de confirmar.'
+            : 'Nota extraída automaticamente da imagem com IA. Confira quantidades e valores antes de confirmar.',
           items: mappedItems,
         },
       };
@@ -533,16 +602,20 @@ export async function parseNfcePhotoWithGemini(
       draft: {
         marketName: data.partial?.marketName || 'Estabelecimento',
         date: data.partial?.date || todayISO,
-        accessKey: null,
+        accessKey: extractNfceAccessKey(data.partial?.accessKey),
         totalAmount: data.partial?.totalAmount ?? null,
         sourceNote:
           data.message ||
-          'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.',
+          (isPdf
+            ? 'Não foi possível extrair os itens deste PDF. Tente outro arquivo ou preencha manualmente.'
+            : 'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.'),
         items: [],
       },
       error: data.message,
     };
-  } catch {
+  } catch (err) {
+    const errMsg =
+      err instanceof Error ? err.message : 'Falha na comunicação ao enviar o arquivo.';
     return {
       draft: {
         marketName: 'Estabelecimento',
@@ -550,10 +623,10 @@ export async function parseNfcePhotoWithGemini(
         accessKey: null,
         totalAmount: null,
         sourceNote:
-          'Falha na comunicação ao enviar a foto do cupom. Tente novamente ou adicione os itens manualmente.',
+          'Falha na comunicação ao enviar o arquivo da nota. Tente novamente ou adicione os itens manualmente.',
         items: [],
       },
-      error: 'Falha de rede ao enviar a foto do cupom.',
+      error: errMsg,
     };
   }
 }
@@ -598,6 +671,25 @@ export function isFuelReceiptDraft(draft: NfceReceiptDraft | null): boolean {
       line.triageAction !== 'ignore' &&
       isFuelProductLine(line.rawName, line.category)
   );
+}
+
+export function isVehicleServiceReceiptDraft(
+  draft: NfceReceiptDraft | null
+): boolean {
+  if (!draft) return false;
+  if (draft.isVehicleService) return true;
+  if (
+    draft.detectedVehiclePlate ||
+    draft.detectedVehicleModel ||
+    (draft.detectedOdometerKm != null && draft.detectedOdometerKm > 0)
+  ) {
+    return true;
+  }
+  return draft.items.some((line) => {
+    if (line.triageAction === 'ignore') return false;
+    const catNorm = normalizeProductName(line.category);
+    return catNorm.includes('veiculo') || catNorm.includes('manutencao');
+  });
 }
 
 /**

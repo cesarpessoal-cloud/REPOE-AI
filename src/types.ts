@@ -157,6 +157,7 @@ export interface VehicleMaintenance {
   notes?: string;
   workshop?: string;
   amount: number;
+  skipFinanceTotal?: boolean;
   createdAt?: string;
 }
 
@@ -258,5 +259,10 @@ export interface NfceReceiptDraft {
   vehicleId?: string;
   vehicleName?: string;
   odometerKm?: number | null;
+  isVehicleService?: boolean;
+  detectedVehiclePlate?: string | null;
+  detectedVehicleModel?: string | null;
+  detectedOdometerKm?: number | null;
+  createVehicleMaintenanceRecord?: boolean;
   items: NfceDraftItem[];
 }

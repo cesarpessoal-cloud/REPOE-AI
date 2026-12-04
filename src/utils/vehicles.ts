@@ -46,6 +46,73 @@ export function resolveVehicleLabel(
   return fallback;
 }
 
+function normalizeMatchToken(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function matchVehicleFromHints(
+  vehicles: Vehicle[],
+  hints: {
+    plate?: string | null;
+    model?: string | null;
+  }
+): Vehicle | null {
+  if (!vehicles.length) return null;
+
+  const cleanPlate = (hints.plate || '')
+    .replace(/[^a-z0-9]/gi, '')
+    .toUpperCase()
+    .trim();
+  if (cleanPlate.length >= 6) {
+    const byPlate = vehicles.find((v) => {
+      const vp = (v.plate || '')
+        .replace(/[^a-z0-9]/gi, '')
+        .toUpperCase()
+        .trim();
+      return vp.length >= 6 && (vp === cleanPlate || vp.includes(cleanPlate) || cleanPlate.includes(vp));
+    });
+    if (byPlate) return byPlate;
+  }
+
+  const cleanModel = normalizeMatchToken(hints.model || '');
+  if (cleanModel) {
+    const modelTokens = cleanModel.split(' ').filter((t) => t.length >= 3);
+    let bestMatch: Vehicle | null = null;
+    let bestScore = 0;
+
+    for (const v of vehicles) {
+      const vNorm = normalizeMatchToken(v.name);
+      if (!vNorm) continue;
+      if (vNorm === cleanModel || vNorm.includes(cleanModel) || cleanModel.includes(vNorm)) {
+        return v;
+      }
+      const vTokens = vNorm.split(' ').filter((t) => t.length >= 3);
+      let hits = 0;
+      for (const vt of vTokens) {
+        if (modelTokens.some((mt) => mt === vt || mt.includes(vt) || vt.includes(mt))) {
+          hits++;
+        }
+      }
+      if (hits > bestScore) {
+        bestScore = hits;
+        bestMatch = v;
+      }
+    }
+
+    if (bestMatch && bestScore >= 1) {
+      return bestMatch;
+    }
+  }
+
+  return null;
+}
+
 export function getLatestVehicleOdometer(
   vehicleId: string,
   vehicles: Vehicle[],

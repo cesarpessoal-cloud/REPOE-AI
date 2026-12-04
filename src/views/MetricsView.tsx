@@ -377,6 +377,9 @@ export function MetricsView({
 
     for (const ce of casualExpenses) {
       const cat = canonicalizeCategory(ce.category, mergedCategories);
+      const normCat = normalizeCategoryKey(cat);
+      const isVehicleCat =
+        normCat.includes('veiculo') || normCat.includes('manutencao');
       const qty = ce.quantity > 0 ? ce.quantity : 1;
       const total =
         ce.totalPrice > 0
@@ -394,13 +397,21 @@ export function MetricsView({
         unit: ce.unit,
         unitPrice: ce.unitPrice,
         totalAmount: total,
-        bucket: cat === 'Outros' ? 'outros' : 'avulsos',
+        bucket:
+          cat === 'Outros'
+            ? 'outros'
+            : isVehicleCat
+            ? 'veiculos_manutencao'
+            : 'avulsos',
         addedBy: ce.addedBy || fallbackMember,
       });
     }
 
     for (const ex of extraItems) {
       const cat = canonicalizeCategory(ex.category, mergedCategories);
+      const normCat = normalizeCategoryKey(cat);
+      const isVehicleCat =
+        normCat.includes('veiculo') || normCat.includes('manutencao');
       const qty = ex.quantity > 0 ? ex.quantity : 1;
       const unitP = ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
       const total = Math.round(qty * unitP * 100) / 100;
@@ -416,7 +427,12 @@ export function MetricsView({
         unit: ex.unit,
         unitPrice: unitP,
         totalAmount: total,
-        bucket: cat === 'Outros' ? 'outros' : 'avulsos',
+        bucket:
+          cat === 'Outros'
+            ? 'outros'
+            : isVehicleCat
+            ? 'veiculos_manutencao'
+            : 'avulsos',
         addedBy: ex.addedBy || fallbackMember,
       });
     }
@@ -440,6 +456,7 @@ export function MetricsView({
     }
 
     for (const vm of vehicleMaintenances) {
+      if (vm.skipFinanceTotal) continue;
       if (!(vm.amount > 0)) continue;
       lines.push({
         id: `vmaint-${vm.id}`,

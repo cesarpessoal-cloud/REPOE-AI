@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertTriangle,
   Ban,
+  Barcode,
   Camera,
   Car,
   Check,
@@ -10,6 +11,7 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  FileText,
   Fuel,
   ImagePlus,
   Link2,
@@ -20,6 +22,7 @@ import {
   ShoppingBag,
   Sparkles,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import {
   Category,
@@ -44,13 +47,16 @@ import {
 import { formatShortDateBR, getTodayISO } from '../utils/dates';
 import {
   buildSimulatedReceiptDraft,
+  extractNfceAccessKey,
   findDuplicateReceipt,
   isFuelProductLine,
   isFuelReceiptDraft,
+  isVehicleServiceReceiptDraft,
   parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
+import { matchVehicleFromHints } from '../utils/vehicles';
 import { BottomSheet } from './BottomSheet';
 import { PriceComparisonTag } from './PriceComparisonTag';
 
@@ -103,6 +109,7 @@ export function NfceScannerModal({
     () => householdVehicles[0]?.id || 'veh-clio'
   );
   const [fuelOdometerInput, setFuelOdometerInput] = useState('');
+  const [createMaintenanceEntry, setCreateMaintenanceEntry] = useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -145,6 +152,7 @@ export function NfceScannerModal({
       setCustomCatInput('');
       setManualCategoryLineIds({});
       setFuelOdometerInput('');
+      setCreateMaintenanceEntry(false);
     } else if (
       householdVehicles.length > 0 &&
       !householdVehicles.some((v) => v.id === selectedVehicleId)
@@ -167,12 +175,28 @@ export function NfceScannerModal({
         await new Promise((resolve) => setTimeout(resolve, 120));
         if (cancelled) return;
 
-        const scanner = new Html5Qrcode(scannerContainerId);
+        const scanner = new Html5Qrcode(scannerContainerId, {
+          verbose: false,
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.QR_CODE,
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.EAN_13,
+          ],
+          useBarCodeDetectorIfSupported: true,
+        });
         scannerRef.current = scanner;
 
         await scanner.start(
           { facingMode: 'environment' },
-          { fps: 10, qrbox: { width: 220, height: 220 } },
+          {
+            fps: 12,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
+              width: Math.max(210, Math.min(340, Math.floor(viewfinderWidth * 0.9))),
+              height: Math.max(130, Math.min(220, Math.floor(viewfinderHeight * 0.62))),
+            }),
+          },
           async (decodedText) => {
             if (cancelled) return;
             await stopCamera();
@@ -211,7 +235,7 @@ export function NfceScannerModal({
       } catch {
         if (!cancelled) {
           setCameraError(
-            'Câmera indisponível ou sem permissão neste navegador. Cole a URL da NFC-e ou use "Simular Cupom Fiscal Realista".'
+            'Câmera indisponível ou sem permissão neste navegador. Cole a URL/chave de 44 dígitos ou importe foto/PDF no Modo IA.'
           );
         }
       }
@@ -293,7 +317,40 @@ export function NfceScannerModal({
     if (error && photoDraft.items.length === 0) {
       setPhotoError(error);
     }
-    setDraft(photoDraft);
+
+    const preservedAccessKey =
+      photoDraft.accessKey ||
+      draft?.accessKey ||
+      extractNfceAccessKey(urlInput) ||
+      null;
+
+    const mergedDraft: NfceReceiptDraft = {
+      ...photoDraft,
+      accessKey: preservedAccessKey,
+      sourceUrl: draft?.sourceUrl || null,
+    };
+
+    const matchedVeh = matchVehicleFromHints(householdVehicles, {
+      plate: mergedDraft.detectedVehiclePlate,
+      model: mergedDraft.detectedVehicleModel,
+    });
+    if (matchedVeh) {
+      setSelectedVehicleId(matchedVeh.id);
+    }
+
+    const detectedOdo =
+      mergedDraft.detectedOdometerKm ?? mergedDraft.odometerKm ?? null;
+    if (detectedOdo != null && detectedOdo > 0) {
+      setFuelOdometerInput(String(detectedOdo));
+    }
+
+    setCreateMaintenanceEntry(
+      Boolean(
+        mergedDraft.isVehicleService && !isFuelReceiptDraft(mergedDraft)
+      )
+    );
+
+    setDraft(mergedDraft);
     setStep('review');
   };
 
@@ -370,10 +427,14 @@ export function NfceScannerModal({
     : null;
 
   const isFuelReceipt = isFuelReceiptDraft(draft);
+  const isVehicleServiceReceipt = isVehicleServiceReceiptDraft(draft);
+  const showVehicleAssignment = isFuelReceipt || isVehicleServiceReceipt;
 
   const selectedVehicle =
     householdVehicles.find((v) => v.id === selectedVehicleId) ??
     householdVehicles[0];
+
+  const detectedTypedKey = extractNfceAccessKey(urlInput);
 
   const fuelLinesCount = isFuelReceipt
     ? draft?.items.filter(
@@ -411,7 +472,7 @@ export function NfceScannerModal({
 
   const handleConfirm = () => {
     if (!draft || duplicateEntry) return;
-    if (isFuelReceipt) {
+    if (showVehicleAssignment) {
       const parsedOdo = Number(fuelOdometerInput.replace(',', '.'));
       onConfirmReceipt({
         ...draft,
@@ -421,6 +482,8 @@ export function NfceScannerModal({
           Number.isFinite(parsedOdo) && parsedOdo > 0
             ? Math.round(parsedOdo)
             : null,
+        createVehicleMaintenanceRecord:
+          !isFuelReceipt && isVehicleServiceReceipt && createMaintenanceEntry,
       });
     } else {
       onConfirmReceipt(draft);
@@ -675,13 +738,13 @@ export function NfceScannerModal({
       onClose={onClose}
       title={
         step === 'capture'
-          ? 'Escanear Nota Fiscal (NFC-e)'
+          ? 'Escanear Nota Fiscal (NFC-e / NF-e)'
           : 'Conferência Rápida da Nota'
       }
       subtitle={
         step === 'capture'
-          ? 'Leia o QR Code do cupom fiscal para repor a despensa e salvar preços'
-          : 'Itens da despensa repõem estoque; itens novos seguem sua triagem'
+          ? 'QR Code, código de barras de 44 dígitos (DANFE) ou foto/PDF no Modo IA'
+          : 'Itens da despensa repõem estoque; avulsos e serviços seguem sua triagem'
       }
       footer={
         step === 'review' && draft ? (
@@ -758,7 +821,7 @@ export function NfceScannerModal({
         ) : undefined
       }
     >
-      {/* Hidden file inputs for camera or gallery receipt OCR */}
+      {/* Hidden file inputs for camera or gallery/PDF receipt OCR */}
       <input
         ref={photoInputRef}
         type="file"
@@ -770,7 +833,7 @@ export function NfceScannerModal({
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,application/pdf,.pdf"
         onChange={handlePhotoSelected}
         className="hidden"
       />
@@ -781,38 +844,38 @@ export function NfceScannerModal({
             <button
               type="button"
               onClick={() => setCaptureMode('camera')}
-              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+              className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'camera'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <QrCode className="w-3.5 h-3.5 shrink-0" />
-              <span>QR Code</span>
+              <span className="truncate">QR / Barras</span>
             </button>
             <button
               type="button"
               onClick={() => setCaptureMode('url')}
-              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+              className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Link2 className="w-3.5 h-3.5 shrink-0" />
-              <span>URL / Chave</span>
+              <span className="truncate">URL / Chave</span>
             </button>
             <button
               type="button"
               onClick={() => setCaptureMode('photo')}
-              className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+              className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'photo'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Camera className="w-3.5 h-3.5 shrink-0" />
-              <span>Foto (IA)</span>
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#059669]" />
+              <span className="truncate">Foto / PDF (IA)</span>
             </button>
           </div>
 
@@ -822,7 +885,7 @@ export function NfceScannerModal({
                 <div id={scannerContainerId} className="w-full" />
                 {cameraError && (
                   <div className="p-5 text-center space-y-2">
-                    <QrCode className="w-8 h-8 text-slate-400 mx-auto" />
+                    <Barcode className="w-8 h-8 text-slate-400 mx-auto" />
                     <p className="text-xs text-slate-200 leading-relaxed">
                       {cameraError}
                     </p>
@@ -830,7 +893,7 @@ export function NfceScannerModal({
                 )}
               </div>
               <p className="text-xs text-slate-500 text-center">
-                Aponte a câmera para o QR Code impresso no cupom fiscal (NFC-e).
+                Aponte a câmera para o QR Code (NFC-e) ou código de barras de 44 dígitos (DANFE / NF-e).
               </p>
 
               {/* Discrete inline fallback when receipt paper is crumpled */}
@@ -842,7 +905,7 @@ export function NfceScannerModal({
                   htmlFor="nfce-camera-paste-link"
                   className="block text-[11px] font-medium text-slate-500"
                 >
-                  Papel amassado? Colar link da nota
+                  Papel amassado? Colar link ou chave de 44 dígitos
                 </label>
                 <div className="flex gap-1.5">
                   <input
@@ -850,7 +913,7 @@ export function NfceScannerModal({
                     type="text"
                     value={urlInput}
                     onChange={(e) => setUrlInput(e.target.value)}
-                    placeholder="https://www.sefaz.rs.gov.br/NFCE/..."
+                    placeholder="https://www.sefaz... ou 3526 1112 3456 ..."
                     className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#10B981]"
                   />
                   <button
@@ -875,16 +938,28 @@ export function NfceScannerModal({
                   htmlFor="nfce-url-input"
                   className="block text-xs font-semibold text-slate-700 mb-1.5"
                 >
-                  URL do QR Code ou Chave de Acesso (44 dígitos)
+                  URL do QR Code ou Chave de Acesso (44 dígitos · com ou sem espaços)
                 </label>
                 <input
                   id="nfce-url-input"
                   type="text"
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="https://www.nfce.fazenda... ou 44 dígitos"
+                  placeholder="https://... ou 3526 1112 3456 7800 0190 5500 1000 0482 9114 8291 0001"
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
                 />
+                {detectedTypedKey && (
+                  <p className="mt-1.5 text-[11px] font-semibold text-[#059669] flex items-center gap-1">
+                    <Barcode className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Chave de 44 dígitos identificada (
+                      {detectedTypedKey.slice(20, 22) === '55'
+                        ? 'NF-e / DANFE Modelo 55'
+                        : 'NFC-e'}
+                      )
+                    </span>
+                  </p>
+                )}
               </div>
               <button
                 type="submit"
@@ -897,7 +972,7 @@ export function NfceScannerModal({
                   <ReceiptText className="w-4 h-4" />
                 )}
                 <span>
-                  {isLoadingUrl ? 'Consultando nota no servidor...' : 'Consultar Nota'}
+                  {isLoadingUrl ? 'Consultando nota no servidor...' : 'Consultar Nota / Chave'}
                 </span>
               </button>
             </form>
@@ -908,21 +983,21 @@ export function NfceScannerModal({
                   {isLoadingPhoto ? (
                     <Loader2 className="w-5 h-5 animate-spin" />
                   ) : (
-                    <ImagePlus className="w-5 h-5" />
+                    <FileText className="w-5 h-5" />
                   )}
                 </div>
                 <div className="space-y-1">
                   <p className="text-sm font-bold text-slate-900">
                     {isLoadingPhoto
-                      ? 'Lendo itens do cupom com IA...'
-                      : 'Envie ou tire uma foto do cupom fiscal'}
+                      ? 'Analisando documento com IA...'
+                      : 'Ler com IA: Foto ou PDF da Nota'}
                   </p>
                   <p className="text-xs text-slate-500">
-                    Ideal quando a SEFAZ exige CAPTCHA. Extrai estabelecimento, data e todos os itens automaticamente.
+                    Aceita imagens (JPG, PNG, WEBP) e PDF de DANFE (NF-e), NFS-e de oficina/serviços ou recibos sem QR Code. Identifica itens, categoria, placa e KM automaticamente.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                   <button
                     type="button"
                     disabled={isLoadingPhoto}
@@ -938,8 +1013,8 @@ export function NfceScannerModal({
                     onClick={() => galleryInputRef.current?.click()}
                     className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
                   >
-                    <ImagePlus className="w-4 h-4" />
-                    <span>Escolher Imagem</span>
+                    <FileText className="w-4 h-4 text-[#059669]" />
+                    <span>Escolher PDF ou Imagem</span>
                   </button>
                 </div>
               </div>
@@ -1073,8 +1148,8 @@ export function NfceScannerModal({
                       )}
                       <span>
                         {isLoadingPhoto
-                          ? 'Lendo foto com IA...'
-                          : 'Tirar Foto do Cupom (IA)'}
+                          ? 'Lendo com IA...'
+                          : 'Tirar Foto (IA)'}
                       </span>
                     </button>
                     <button
@@ -1083,11 +1158,25 @@ export function NfceScannerModal({
                       onClick={() => galleryInputRef.current?.click()}
                       className="min-h-[38px] px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/60 disabled:opacity-50"
                     >
-                      <ImagePlus className="w-3.5 h-3.5" />
-                      <span>Enviar Imagem</span>
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Importar PDF / Imagem (IA)</span>
                     </button>
                   </div>
                 )}
+              </div>
+            )}
+
+            {!duplicateEntry && draft.accessKey && (
+              <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Barcode className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                  <span>
+                    Chave {draft.accessKey.slice(20, 22) === '55' ? 'NF-e' : 'NFC-e'} vinculada (anti-duplicidade)
+                  </span>
+                </span>
+                <span className="font-mono text-slate-800 shrink-0">
+                  ...{draft.accessKey.slice(-12)}
+                </span>
               </div>
             )}
 
@@ -1099,7 +1188,11 @@ export function NfceScannerModal({
                   htmlFor="nfce-market-name"
                   className="block text-xs font-semibold text-slate-700 mb-1"
                 >
-                  {isFuelReceipt ? 'Nome do Posto' : 'Nome do Mercado'}
+                  {isFuelReceipt
+                    ? 'Nome do Posto'
+                    : isVehicleServiceReceipt
+                    ? 'Oficina / Prestador'
+                    : 'Nome do Estabelecimento'}
                 </label>
                 <input
                   id="nfce-market-name"
@@ -1118,7 +1211,7 @@ export function NfceScannerModal({
                   htmlFor="nfce-date"
                   className="block text-xs font-semibold text-slate-700 mb-1"
                 >
-                  Data da Compra
+                  Data de Emissão
                 </label>
                 <input
                   id="nfce-date"
@@ -1131,25 +1224,53 @@ export function NfceScannerModal({
               </div>
             </div>
 
-            {isFuelReceipt && (
+            {showVehicleAssignment && (
               <section className="p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Car className="w-4 h-4 text-[#059669] shrink-0" />
                     <h3 className="text-xs font-bold text-slate-900">
-                      Qual veículo foi abastecido?
+                      {isFuelReceipt
+                        ? 'Qual veículo foi abastecido?'
+                        : 'Veículo atendido / identificado'}
                     </h3>
                   </div>
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#059669]">
-                    <Fuel className="w-3 h-3" />
-                    <span>Nota de Posto</span>
+                    {isFuelReceipt ? (
+                      <Fuel className="w-3 h-3" />
+                    ) : (
+                      <Wrench className="w-3 h-3" />
+                    )}
+                    <span>
+                      {isFuelReceipt ? 'Nota de Posto' : 'Serviço / Manutenção'}
+                    </span>
                   </span>
                 </div>
+
+                {(draft.detectedVehiclePlate ||
+                  draft.detectedVehicleModel ||
+                  (draft.detectedOdometerKm != null &&
+                    draft.detectedOdometerKm > 0)) && (
+                  <p className="text-[11px] text-emerald-900 bg-white/80 border border-emerald-200/80 rounded-lg px-2.5 py-1.5">
+                    Detectado na nota:{' '}
+                    {[
+                      draft.detectedVehicleModel,
+                      draft.detectedVehiclePlate
+                        ? `Placa ${draft.detectedVehiclePlate}`
+                        : null,
+                      draft.detectedOdometerKm
+                        ? `${draft.detectedOdometerKm.toLocaleString('pt-BR')} km`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
 
                 <div
                   className="flex flex-wrap gap-2"
                   role="group"
-                  aria-label="Qual veículo foi abastecido?"
+                  aria-label="Selecionar veículo da casa"
                 >
                   {householdVehicles.map((vehicle) => {
                     const isSelected = vehicle.id === selectedVehicle?.id;
@@ -1185,7 +1306,9 @@ export function NfceScannerModal({
                     htmlFor="nfce-fuel-odometer"
                     className="block text-[11px] font-semibold text-slate-700 mb-1"
                   >
-                    Odômetro atual (km) — opcional para calcular km/L
+                    {isFuelReceipt
+                      ? 'Odômetro atual (km) — opcional para calcular km/L'
+                      : 'Odômetro registrado na nota (km) — atualiza o veículo'}
                   </label>
                   <input
                     id="nfce-fuel-odometer"
@@ -1199,6 +1322,22 @@ export function NfceScannerModal({
                     className="w-full min-h-[42px] px-3 rounded-xl border border-emerald-200 bg-white text-sm font-mono tabular-nums text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
                   />
                 </div>
+
+                {!isFuelReceipt && isVehicleServiceReceipt && (
+                  <label className="flex items-center gap-2.5 pt-0.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={createMaintenanceEntry}
+                      onChange={(e) =>
+                        setCreateMaintenanceEntry(e.target.checked)
+                      }
+                      className="w-4 h-4 accent-[#059669] rounded shrink-0"
+                    />
+                    <span className="text-xs text-slate-700">
+                      Registrar também em <strong>Veículos → Óleo e Revisões</strong> (sem duplicar no financeiro)
+                    </span>
+                  </label>
+                )}
               </section>
             )}
 

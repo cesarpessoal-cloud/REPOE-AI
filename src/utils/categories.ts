@@ -124,7 +124,7 @@ export function inferCategoryFromName(
 
   // 1b. Veículos / Manutenção
   if (
-    /\b(troca de oleo|oleo motor|filtro de oleo|alinhamento|balanceamento|pastilha de freio|revisao veicular|ipva|licenciamento|seguro auto|dpvat|pneu|oficina)\b/.test(
+    /\b(troca de oleo|oleo motor|oleo 5w|oleo 10w|oleo 15w|filtro de oleo|filtro de ar|filtro combustivel|filtro de cabine|alinhamento|balanceamento|geometria|cambagem|pastilha de freio|disco de freio|fluido de freio|revisao veicular|ipva|licenciamento|seguro auto|dpvat|pneu|pneus|oficina|mao de obra|servico mecanico|correia dentada|vela de ignicao|amortecedor|bateria automotiva|embreagem|radiador|escapamento|higienizacao ar|aditivo radiador|palheta|lampada farol|calibragem)\b/.test(
       prod
     )
   ) {
@@ -228,6 +228,13 @@ export function inferCategoryFromName(
     }
     if (/\b(posto|shell|ipiranga|petrobras|texaco|ale)\b/.test(market)) {
       return canonicalizeCategory('Combustível', existingCategories);
+    }
+    if (
+      /\b(oficina|mecanica|auto center|autocenter|auto pecas|autopecas|centro automotivo|funilaria|borracharia|lubrificantes|troca de oleo|concessionaria|retifica)\b/.test(
+        market
+      )
+    ) {
+      return canonicalizeCategory('Veículos / Manutenção', existingCategories);
     }
     if (/\b(pet shop|petz|cobasi)\b/.test(market)) {
       return canonicalizeCategory('Pet', existingCategories);

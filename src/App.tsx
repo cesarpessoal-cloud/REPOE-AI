@@ -24,6 +24,7 @@ import {
   HouseholdSyncState,
   IgnoredItem,
   ImportedReceiptEntry,
+  MaintenanceType,
   NfceReceiptDraft,
   PantryItem,
   PriceRecord,
@@ -2020,14 +2021,61 @@ export default function App() {
         draft.odometerKm != null && draft.odometerKm > 0
           ? Math.round(draft.odometerKm)
           : 0;
-      const nextVehiclesFromNfce =
-        nfceOdo > 0 && resolvedVehicleId && newFuelRecords.length > 0
-          ? prev.vehicles.map((v) =>
-              v.id === resolvedVehicleId && nfceOdo > (v.odometerKm ?? 0)
-                ? { ...v, odometerKm: nfceOdo }
-                : v
-            )
-          : prev.vehicles;
+      const shouldUpdateOdo =
+        nfceOdo > 0 &&
+        !!resolvedVehicleId &&
+        (newFuelRecords.length > 0 ||
+          Boolean(draft.isVehicleService) ||
+          Boolean(draft.createVehicleMaintenanceRecord));
+
+      const nextVehiclesFromNfce = shouldUpdateOdo
+        ? prev.vehicles.map((v) =>
+            v.id === resolvedVehicleId && nfceOdo > (v.odometerKm ?? 0)
+              ? { ...v, odometerKm: nfceOdo }
+              : v
+          )
+        : prev.vehicles;
+
+      let nextVehicleMaintenances = prev.vehicleMaintenances;
+      if (
+        draft.createVehicleMaintenanceRecord &&
+        !receiptIsFuel &&
+        resolvedVehicleId
+      ) {
+        const activeLines = validLines.filter((l) => l.triageAction !== 'ignore');
+        const combinedLineNames = activeLines.map((l) => l.rawName).join(' · ');
+        const lowerCombined = `${marketName} ${combinedLineNames}`.toLowerCase();
+        let inferredType: MaintenanceType = 'Revisão Geral';
+        if (/(oleo|lubrificante|filtro)/.test(lowerCombined)) {
+          inferredType = 'Troca de Óleo e Filtros';
+        } else if (/(alinhamento|balanceamento|cambagem|geometria)/.test(lowerCombined)) {
+          inferredType = 'Alinhamento/Balanceamento';
+        } else if (/pneu/.test(lowerCombined)) {
+          inferredType = 'Pneus';
+        } else if (/(freio|pastilha|disco de freio)/.test(lowerCombined)) {
+          inferredType = 'Freios';
+        } else if (/bateria/.test(lowerCombined)) {
+          inferredType = 'Bateria';
+        }
+
+        const maintenanceEntry: VehicleMaintenance = {
+          id: generateId('vmaint'),
+          vehicleId: resolvedVehicleId,
+          vehicleName: resolvedVehicleName,
+          type: inferredType,
+          date: purchaseDate,
+          odometerKm:
+            nfceOdo > 0
+              ? nfceOdo
+              : prev.vehicles.find((v) => v.id === resolvedVehicleId)?.odometerKm ?? 0,
+          workshop: marketName,
+          notes: combinedLineNames.slice(0, 220),
+          amount: computedTotal,
+          skipFinanceTotal: true,
+          createdAt: new Date().toISOString(),
+        };
+        nextVehicleMaintenances = [maintenanceEntry, ...prev.vehicleMaintenances];
+      }
 
       return {
         ...prev,
@@ -2044,6 +2092,7 @@ export default function App() {
         fuelRecords: [...newFuelRecords, ...prev.fuelRecords],
         fuelReferencePrices: nextFuelRefs,
         vehicles: nextVehiclesFromNfce,
+        vehicleMaintenances: nextVehicleMaintenances,
         ignoredItems: nextIgnored,
         importedReceiptKeys: nextImportedReceiptKeys,
         checkedPantryIds: prev.checkedPantryIds.filter(

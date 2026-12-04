@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertTriangle,
+  Barcode,
   Calculator,
   Calendar,
   Camera,
@@ -36,6 +37,7 @@ import {
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { formatCurrencyBR } from '../utils/pricing';
 import {
+  extractNfceAccessKey,
   findDuplicateReceipt,
   inferFuelTypeFromName,
   parseNfcePhotoWithGemini,
@@ -45,6 +47,7 @@ import {
   evaluateDocumentStatus,
   evaluateMaintenanceStatus,
   getAllVehicleOdometersMap,
+  matchVehicleFromHints,
   resolveVehicleKey,
 } from '../utils/vehicles';
 import { BottomSheet } from '../components/BottomSheet';
@@ -380,11 +383,27 @@ export function FuelView({
       try {
         await new Promise((r) => setTimeout(r, 120));
         if (cancelled) return;
-        const scanner = new Html5Qrcode(qrReaderId);
+        const scanner = new Html5Qrcode(qrReaderId, {
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.QR_CODE,
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.EAN_13,
+          ],
+          useBarCodeDetectorIfSupported: true,
+          verbose: false,
+        });
         qrScannerRef.current = scanner;
         await scanner.start(
           { facingMode: 'environment' },
-          { fps: 10, qrbox: { width: 220, height: 220 } },
+          {
+            fps: 12,
+            qrbox: (viewfinderWidth, viewfinderHeight) => ({
+              width: Math.min(Math.round(viewfinderWidth * 0.88), 340),
+              height: Math.min(Math.round(viewfinderHeight * 0.56), 200),
+            }),
+          },
           async (decoded) => {
             if (cancelled) return;
             await stopFuelQrCamera();
@@ -396,7 +415,7 @@ export function FuelView({
       } catch {
         if (!cancelled) {
           setCameraError(
-            'Câmera indisponível neste navegador. Cole a URL do QR Code ou envie uma foto do cupom do posto.'
+            'Câmera indisponível neste navegador. Cole a URL/chave de 44 dígitos ou envie foto ou PDF do cupom/DANFE.'
           );
         }
       }
@@ -416,6 +435,10 @@ export function FuelView({
     accessKey?: string | null;
     sourceUrl?: string | null;
     totalAmount?: number | null;
+    odometerKm?: number | null;
+    detectedOdometerKm?: number | null;
+    detectedVehiclePlate?: string | null;
+    detectedVehicleModel?: string | null;
     items: Array<{
       rawName: string;
       quantity: number;
@@ -438,6 +461,17 @@ export function FuelView({
           }
         : null
     );
+    const matchedVeh = matchVehicleFromHints(vehicles, {
+      plate: parsed.detectedVehiclePlate,
+      model: parsed.detectedVehicleModel,
+    });
+    if (matchedVeh) {
+      setFormVehicleId(matchedVeh.id);
+    }
+    const detectedOdo = parsed.detectedOdometerKm ?? parsed.odometerKm;
+    if (detectedOdo && detectedOdo > 0) {
+      setOdometerInput(String(Math.round(detectedOdo)));
+    }
     if (parsed.marketName) {
       setStationName(parsed.marketName);
     }
@@ -471,7 +505,7 @@ export function FuelView({
 
     setScanStatusMsg(
       parsed.sourceNote ||
-        'Não foi possível extrair os itens automaticamente. Tente "Foto (IA)" ou preencha os campos manualmente.'
+        'Não foi possível extrair os itens automaticamente. Tente "Foto / PDF (IA)" ou preencha os campos manualmente.'
     );
     return false;
   };
@@ -536,16 +570,35 @@ export function FuelView({
     await stopFuelQrCamera();
     setIsScanningPhoto(true);
     setScanStatusMsg(null);
+    setDuplicateFuelEntry(null);
     const { draft, error } = await parseNfcePhotoWithGemini(file, [], []);
     setIsScanningPhoto(false);
 
+    const effectiveAccessKey =
+      draft.accessKey || extractNfceAccessKey(scanUrlInput);
+
+    const dupAfterAi = findDuplicateReceipt(
+      {
+        accessKey: effectiveAccessKey,
+        sourceUrl: draft.sourceUrl,
+      },
+      importedReceiptKeys
+    );
+    if (dupAfterAi) {
+      setDuplicateFuelEntry(dupAfterAi);
+      return;
+    }
+
     if (draft.items.length > 0) {
-      applyExtractedReceiptToForm(draft);
+      applyExtractedReceiptToForm({
+        ...draft,
+        accessKey: effectiveAccessKey,
+      });
     } else {
       setScanStatusMsg(
         error ||
           draft.sourceNote ||
-          'Não foi possível ler o cupom pela imagem. Tente novamente com mais luz.'
+          'Não foi possível ler o cupom ou PDF. Tente uma imagem mais nítida ou outro arquivo.'
       );
     }
   };
@@ -1847,8 +1900,8 @@ export function FuelView({
       <BottomSheet
         open={fuelScannerOpen}
         onClose={() => setFuelScannerOpen(false)}
-        title="Ler NFC-e do Posto"
-        subtitle="Escolha o veículo e leia o QR Code, URL ou foto do cupom fiscal"
+        title="Ler Nota do Posto (NFC-e / DANFE / PDF)"
+        subtitle="Leia QR Code, código de barras de 44 dígitos, foto ou arquivo PDF"
       >
         <input
           ref={fuelPhotoInputRef}
@@ -1861,7 +1914,7 @@ export function FuelView({
         <input
           ref={fuelGalleryInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,application/pdf,.pdf"
           onChange={handleFuelPhotoSelected}
           className="hidden"
         />
@@ -1902,8 +1955,8 @@ export function FuelView({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <QrCode className="w-3.5 h-3.5" />
-              <span>QR Code</span>
+              <Barcode className="w-3.5 h-3.5" />
+              <span>QR / Barras</span>
             </button>
             <button
               type="button"
@@ -1926,13 +1979,13 @@ export function FuelView({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Camera className="w-3.5 h-3.5" />
-              <span>Foto (IA)</span>
+              <FileText className="w-3.5 h-3.5" />
+              <span>Foto / PDF</span>
             </button>
           </div>
 
           {scanMode === 'camera' ? (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center">
                 <div id={qrReaderId} className="w-full" />
                 {cameraError && (
@@ -1941,6 +1994,9 @@ export function FuelView({
                   </p>
                 )}
               </div>
+              <p className="text-[11px] text-slate-500 text-center">
+                Aponte para o QR Code da NFC-e ou para o código de barras (Code-128) de 44 dígitos da DANFE.
+              </p>
             </div>
           ) : scanMode === 'url' ? (
             <form
@@ -1994,8 +2050,8 @@ export function FuelView({
               </div>
               <p className="text-xs text-slate-600">
                 {isScanningPhoto
-                  ? 'Extraindo posto, litros e valor com IA...'
-                  : 'Tire foto do cupom do posto ou escolha da galeria.'}
+                  ? 'Extraindo posto, litros, valor e odômetro com IA...'
+                  : 'Tire foto do cupom do posto ou selecione uma imagem / arquivo PDF (DANFE ou recibo).'}
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -2013,8 +2069,8 @@ export function FuelView({
                   onClick={() => fuelGalleryInputRef.current?.click()}
                   className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
                 >
-                  <ImagePlus className="w-4 h-4" />
-                  <span>Escolher Imagem</span>
+                  <FileText className="w-4 h-4" />
+                  <span>PDF ou Imagem</span>
                 </button>
               </div>
             </div>
@@ -2090,15 +2146,26 @@ export function FuelView({
           {scanStatusMsg && !duplicateFuelEntry && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2">
               <p>{scanStatusMsg}</p>
-              <button
-                type="button"
-                disabled={isScanningPhoto}
-                onClick={() => fuelPhotoInputRef.current?.click()}
-                className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
-              >
-                <Camera className="w-3.5 h-3.5" />
-                <span>Tirar Foto do Cupom (IA)</span>
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={isScanningPhoto}
+                  onClick={() => fuelPhotoInputRef.current?.click()}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Tirar Foto (IA)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isScanningPhoto}
+                  onClick={() => fuelGalleryInputRef.current?.click()}
+                  className="min-h-[38px] px-3 rounded-lg border border-amber-300 bg-white text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/50"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Enviar PDF / Imagem</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

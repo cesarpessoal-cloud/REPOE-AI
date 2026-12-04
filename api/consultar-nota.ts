@@ -185,7 +185,13 @@ function extractAccessKeyFromInput(input: string): string | null {
   const digitsOnly = input.replace(/\D/g, '');
   if (digitsOnly.length === 44) return digitsOnly;
   const match = input.match(/\b(\d{44})\b/);
-  return match ? (match[1] ?? null) : null;
+  if (match?.[1]) return match[1];
+  const spacedMatch = input.match(/(?:\d[\s.-]*){44}/);
+  if (spacedMatch?.[0]) {
+    const cleaned = spacedMatch[0].replace(/\D/g, '');
+    if (cleaned.length === 44) return cleaned;
+  }
+  return null;
 }
 
 function extractDateFromAccessKey(accessKey: string | null): string | null {
@@ -680,11 +686,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const uf = getUfFromAccessKey(accessKeyFromInput);
   const digitsOnly = rawInput.replace(/\D/g, '');
 
-  // If user pasted only the 44-digit key (not an http URL)
+  // If user pasted or scanned only the 44-digit key (not an http URL)
   let targetUrlString = rawInput;
   const isPureKey = digitsOnly.length === 44 && !/^https?:\/\//i.test(rawInput);
+  const fiscalModel = digitsOnly.length === 44 ? digitsOnly.slice(20, 22) : null;
 
   if (isPureKey) {
+    if (fiscalModel === '55') {
+      res.status(422).json({
+        success: false,
+        partial: {
+          accessKey: digitsOnly,
+          date: keyDate,
+          uf,
+        },
+        technicalError: `NF-e Modelo 55 (DANFE, UF=${uf || 'BR'}) com chave de 44 dígitos lida. O portal nacional/SEFAZ exige CAPTCHA para baixar itens por chave.`,
+        message: `Chave DANFE / NF-e (modelo 55${uf ? ` · ${uf}` : ''}) reconhecida! Para importar os itens automaticamente sem CAPTCHA, envie o PDF ou foto da DANFE usando "Ler com IA" abaixo.`,
+      });
+      return;
+    }
+
     if (uf === 'RS') {
       // Attempt RS consultation endpoint; if SEFAZ-RS requires cHashQRCode/CAPTCHA it returns an explicit message
       targetUrlString = `https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=${digitsOnly}|2|1|1`;
@@ -697,7 +718,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           uf,
         },
         technicalError: `Chave de 44 digitos (UF=${uf || 'desconhecida'}) informada sem URL completa com cHashQRCode.`,
-        message: `Chave NFC-e identificada${uf ? ` (SEFAZ-${uf})` : ''}. A consulta direta sem CAPTCHA exige o link completo do QR Code.`,
+        message: `Chave NFC-e identificada${uf ? ` (SEFAZ-${uf})` : ''}. A consulta direta sem CAPTCHA exige o link completo do QR Code ou foto/PDF no Modo IA.`,
       });
       return;
     }
