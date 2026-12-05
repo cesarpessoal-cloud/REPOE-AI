@@ -110,6 +110,8 @@ export function NfceScannerModal({
   );
   const [fuelOdometerInput, setFuelOdometerInput] = useState('');
   const [createMaintenanceEntry, setCreateMaintenanceEntry] = useState(false);
+  const [maintenanceCheckboxTouched, setMaintenanceCheckboxTouched] =
+    useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -153,6 +155,7 @@ export function NfceScannerModal({
       setManualCategoryLineIds({});
       setFuelOdometerInput('');
       setCreateMaintenanceEntry(false);
+      setMaintenanceCheckboxTouched(false);
     } else if (
       householdVehicles.length > 0 &&
       !householdVehicles.some((v) => v.id === selectedVehicleId)
@@ -160,6 +163,36 @@ export function NfceScannerModal({
       setSelectedVehicleId(householdVehicles[0].id);
     }
   }, [open, householdVehicles, selectedVehicleId]);
+
+  const applyVehicleInferenceForDraft = (parsedDraft: NfceReceiptDraft) => {
+    const combinedItemsText = parsedDraft.items
+      .filter((i) => i.triageAction !== 'ignore')
+      .map((i) => `${i.rawName} ${i.category}`)
+      .join(' ');
+    const combinedContext = `${parsedDraft.marketName || ''} ${
+      parsedDraft.detectedVehicleModel || ''
+    } ${parsedDraft.detectedVehiclePlate || ''} ${combinedItemsText}`.trim();
+
+    const matchedVeh = matchVehicleFromHints(householdVehicles, {
+      plate: parsedDraft.detectedVehiclePlate || combinedContext,
+      model: parsedDraft.detectedVehicleModel || combinedContext,
+    });
+    if (matchedVeh) {
+      setSelectedVehicleId(matchedVeh.id);
+    }
+
+    const detectedOdo =
+      parsedDraft.detectedOdometerKm ?? parsedDraft.odometerKm ?? null;
+    if (detectedOdo != null && detectedOdo > 0) {
+      setFuelOdometerInput(String(detectedOdo));
+    }
+
+    const shouldSuggestMaintenance =
+      isVehicleServiceReceiptDraft(parsedDraft) &&
+      !isFuelReceiptDraft(parsedDraft);
+    setMaintenanceCheckboxTouched(false);
+    setCreateMaintenanceEntry(shouldSuggestMaintenance);
+  };
 
   useEffect(() => {
     if (!open || step !== 'capture' || captureMode !== 'camera') {
@@ -225,6 +258,7 @@ export function NfceScannerModal({
               availableCategories
             );
             setDraft(parsed);
+            applyVehicleInferenceForDraft(parsed);
             setIsLoadingUrl(false);
             setStep('review');
           },
@@ -288,6 +322,7 @@ export function NfceScannerModal({
       availableCategories
     );
     setDraft(parsed);
+    applyVehicleInferenceForDraft(parsed);
     setIsLoadingUrl(false);
     setStep('review');
   };
@@ -351,26 +386,7 @@ export function NfceScannerModal({
       sourceUrl: draft?.sourceUrl || null,
     };
 
-    const matchedVeh = matchVehicleFromHints(householdVehicles, {
-      plate: mergedDraft.detectedVehiclePlate,
-      model: mergedDraft.detectedVehicleModel,
-    });
-    if (matchedVeh) {
-      setSelectedVehicleId(matchedVeh.id);
-    }
-
-    const detectedOdo =
-      mergedDraft.detectedOdometerKm ?? mergedDraft.odometerKm ?? null;
-    if (detectedOdo != null && detectedOdo > 0) {
-      setFuelOdometerInput(String(detectedOdo));
-    }
-
-    setCreateMaintenanceEntry(
-      Boolean(
-        mergedDraft.isVehicleService && !isFuelReceiptDraft(mergedDraft)
-      )
-    );
-
+    applyVehicleInferenceForDraft(mergedDraft);
     setDraft(mergedDraft);
     setStep('review');
   };
@@ -378,6 +394,7 @@ export function NfceScannerModal({
   const handleSimulateReceipt = () => {
     stopCamera();
     const simulated = buildSimulatedReceiptDraft(pantryItems, ignoredItems);
+    applyVehicleInferenceForDraft(simulated);
     setDraft(simulated);
     setStep('review');
   };
@@ -450,6 +467,16 @@ export function NfceScannerModal({
   const isFuelReceipt = isFuelReceiptDraft(draft);
   const isVehicleServiceReceipt = isVehicleServiceReceiptDraft(draft);
   const showVehicleAssignment = isFuelReceipt || isVehicleServiceReceipt;
+
+  useEffect(() => {
+    if (
+      !maintenanceCheckboxTouched &&
+      isVehicleServiceReceipt &&
+      !isFuelReceipt
+    ) {
+      setCreateMaintenanceEntry(true);
+    }
+  }, [maintenanceCheckboxTouched, isVehicleServiceReceipt, isFuelReceipt]);
 
   const selectedVehicle =
     householdVehicles.find((v) => v.id === selectedVehicleId) ??
@@ -1351,17 +1378,18 @@ export function NfceScannerModal({
                 </div>
 
                 {!isFuelReceipt && isVehicleServiceReceipt && (
-                  <label className="flex items-center gap-2.5 pt-0.5 cursor-pointer select-none">
+                  <label className="flex items-start gap-2.5 pt-0.5 cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={createMaintenanceEntry}
-                      onChange={(e) =>
-                        setCreateMaintenanceEntry(e.target.checked)
-                      }
-                      className="w-4 h-4 accent-[#059669] rounded shrink-0"
+                      onChange={(e) => {
+                        setMaintenanceCheckboxTouched(true);
+                        setCreateMaintenanceEntry(e.target.checked);
+                      }}
+                      className="w-4 h-4 accent-[#059669] rounded shrink-0 mt-0.5"
                     />
-                    <span className="text-xs text-slate-700">
-                      Registrar também em <strong>Veículos → Óleo e Revisões</strong> (sem duplicar no financeiro)
+                    <span className="text-xs text-slate-700 leading-snug">
+                      Criar registro automático em <strong>Veículos → Óleo e Revisões</strong> com sugestão de próxima troca (sem duplicar em Finanças)
                     </span>
                   </label>
                 )}

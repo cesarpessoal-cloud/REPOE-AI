@@ -6,11 +6,15 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  FileDown,
   Plus,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
+  CasualExpense,
+  ExtraShoppingItem,
   MAINTENANCE_TYPES,
   MaintenanceType,
   Vehicle,
@@ -21,8 +25,10 @@ import { formatCurrencyBR } from '../utils/pricing';
 import {
   addMonthsISO,
   evaluateMaintenanceStatus,
+  findUnlinkedFinanceMaintenances,
   resolveVehicleKey,
   resolveVehicleLabel,
+  suggestNextMaintenanceDue,
 } from '../utils/vehicles';
 import {
   ConfirmDeletePayload,
@@ -35,6 +41,9 @@ interface VehicleMaintenancePanelProps {
   selectedVehicleId: string;
   vehicleOdometers: Map<string, number>;
   maintenances: VehicleMaintenance[];
+  casualExpenses?: CasualExpense[];
+  extraItems?: ExtraShoppingItem[];
+  availableCategories?: string[];
   showForm: boolean;
   onToggleForm: (open: boolean) => void;
   onAddMaintenance: (
@@ -48,6 +57,9 @@ export function VehicleMaintenancePanel({
   selectedVehicleId,
   vehicleOdometers,
   maintenances,
+  casualExpenses = [],
+  extraItems = [],
+  availableCategories = [],
   showForm,
   onToggleForm,
   onAddMaintenance,
@@ -71,6 +83,14 @@ export function VehicleMaintenancePanel({
   const [formWorkshop, setFormWorkshop] = useState('');
   const [formAmount, setFormAmount] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [showFinanceImport, setShowFinanceImport] = useState(false);
+  const [candidateOverrides, setCandidateOverrides] = useState<
+    Record<
+      string,
+      { vehicleId?: string; type?: MaintenanceType; odometerKm?: string }
+    >
+  >({});
 
   const [deleteTarget, setDeleteTarget] = useState<{
     id: string;
@@ -218,6 +238,60 @@ export function VehicleMaintenancePanel({
     selectedVehicleId === 'all'
       ? 'Todos os veículos'
       : vehicles.find((v) => v.id === selectedVehicleId)?.name ?? 'Veículo';
+
+  const unlinkedFinanceCandidates = useMemo(
+    () =>
+      findUnlinkedFinanceMaintenances({
+        casualExpenses,
+        extraItems,
+        maintenances,
+        vehicles,
+        availableCategories,
+      }),
+    [casualExpenses, extraItems, maintenances, vehicles, availableCategories]
+  );
+
+  const handleConvertCandidate = (
+    candidate: (typeof unlinkedFinanceCandidates)[number]
+  ) => {
+    const override = candidateOverrides[candidate.groupKey];
+    const targetVehId =
+      override?.vehicleId ||
+      candidate.suggestedVehicleId ||
+      (selectedVehicleId !== 'all' ? selectedVehicleId : vehicles[0]?.id) ||
+      'veh-clio';
+    const targetVeh =
+      vehicles.find((v) => v.id === targetVehId) ?? vehicles[0];
+    const targetType = override?.type ?? candidate.suggestedType;
+    const defaultOdo = vehicleOdometers.get(targetVehId) ?? 0;
+    const rawOdo = override?.odometerKm?.trim();
+    const parsedOdo = rawOdo
+      ? Number(rawOdo.replace(',', '.'))
+      : defaultOdo;
+    const effectiveOdo =
+      Number.isFinite(parsedOdo) && parsedOdo > 0 ? Math.round(parsedOdo) : 0;
+
+    const suggestedDue = suggestNextMaintenanceDue(
+      targetType,
+      candidate.date,
+      effectiveOdo
+    );
+
+    onAddMaintenance({
+      vehicleId: targetVeh?.id ?? targetVehId,
+      vehicleName: targetVeh?.name,
+      type: targetType,
+      date: candidate.date,
+      odometerKm: effectiveOdo,
+      nextDueKm: suggestedDue.nextDueKm,
+      nextDueDate: suggestedDue.nextDueDate,
+      workshop: candidate.establishment,
+      notes: candidate.itemsSummary.slice(0, 220),
+      amount: candidate.totalAmount,
+      skipFinanceTotal: true,
+      sourceExpenseIds: candidate.expenseIds,
+    });
+  };
 
   return (
     <div className="space-y-5">
@@ -556,21 +630,212 @@ export function VehicleMaintenancePanel({
 
       {/* List of Maintenances */}
       <section className="rounded-2xl bg-white border border-slate-200/80 overflow-hidden">
-        <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-2">
+        <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900 truncate">
             Histórico de Óleo e Revisões · {activeVehicleLabel}
           </h3>
-          {!showForm && (
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => onToggleForm(true)}
-              className="min-h-[34px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1 hover:bg-emerald-700 shrink-0"
+              onClick={() => setShowFinanceImport((prev) => !prev)}
+              className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                showFinanceImport
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Registrar</span>
+              <FileDown className="w-3.5 h-3.5" />
+              <span>Importar das Finanças</span>
+              {unlinkedFinanceCandidates.length > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
+                    showFinanceImport
+                      ? 'bg-white/20 text-white'
+                      : 'bg-emerald-50 text-[#059669]'
+                  }`}
+                >
+                  {unlinkedFinanceCandidates.length}
+                </span>
+              )}
             </button>
-          )}
+
+            {!showForm && (
+              <button
+                type="button"
+                onClick={() => onToggleForm(true)}
+                className="min-h-[34px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1 hover:bg-emerald-700 shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Registrar</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {showFinanceImport && (
+          <div className="p-4 bg-emerald-50/40 border-b border-emerald-100 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-slate-900">
+                  Lançamentos automotivos encontrados em Finanças
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  Converta notas de oficina, troca de óleo ou peças já lançadas em Finanças para o histórico do carro — o valor não será somado duas vezes.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFinanceImport(false)}
+                aria-label="Fechar importação das Finanças"
+                className="min-h-[30px] min-w-[30px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {unlinkedFinanceCandidates.length === 0 ? (
+              <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 text-xs text-slate-600">
+                Todos os lançamentos de oficina/manutenção já registrados em Finanças já possuem cartão correspondente em Óleo e Revisões.
+              </div>
+            ) : (
+              <ul className="space-y-2.5">
+                {unlinkedFinanceCandidates.map((cand) => {
+                  const ov = candidateOverrides[cand.groupKey];
+                  const vehId =
+                    ov?.vehicleId ||
+                    cand.suggestedVehicleId ||
+                    (selectedVehicleId !== 'all'
+                      ? selectedVehicleId
+                      : vehicles[0]?.id) ||
+                    'veh-clio';
+                  const maintType = ov?.type ?? cand.suggestedType;
+                  const defaultOdo = vehicleOdometers.get(vehId) ?? 0;
+                  const odoInput =
+                    ov?.odometerKm !== undefined
+                      ? ov.odometerKm
+                      : defaultOdo > 0
+                      ? String(defaultOdo)
+                      : '';
+                  const numericOdo = Number(odoInput.replace(',', '.')) || 0;
+                  const previewDue = suggestNextMaintenanceDue(
+                    maintType,
+                    cand.date,
+                    numericOdo
+                  );
+
+                  return (
+                    <li
+                      key={cand.groupKey}
+                      className="p-3.5 rounded-xl bg-white border border-emerald-200/80 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <span className="block text-xs sm:text-sm font-bold text-slate-900 truncate">
+                            {cand.establishment}
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            {formatShortDateBR(cand.date)} · {cand.itemsSummary}
+                          </span>
+                        </div>
+                        <span className="font-mono text-sm font-bold tabular-nums text-slate-900 shrink-0">
+                          {formatCurrencyBR(cand.totalAmount)}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <select
+                          value={vehId}
+                          aria-label={`Veículo para ${cand.establishment}`}
+                          onChange={(e) =>
+                            setCandidateOverrides((prev) => ({
+                              ...prev,
+                              [cand.groupKey]: {
+                                ...prev[cand.groupKey],
+                                vehicleId: e.target.value,
+                              },
+                            }))
+                          }
+                          className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                        >
+                          {vehicles.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={maintType}
+                          aria-label={`Tipo de manutenção para ${cand.establishment}`}
+                          onChange={(e) =>
+                            setCandidateOverrides((prev) => ({
+                              ...prev,
+                              [cand.groupKey]: {
+                                ...prev[cand.groupKey],
+                                type: e.target.value as MaintenanceType,
+                              },
+                            }))
+                          }
+                          className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800"
+                        >
+                          {MAINTENANCE_TYPES.map((mt) => (
+                            <option key={mt} value={mt}>
+                              {mt}
+                            </option>
+                          ))}
+                        </select>
+
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={odoInput}
+                          onChange={(e) =>
+                            setCandidateOverrides((prev) => ({
+                              ...prev,
+                              [cand.groupKey]: {
+                                ...prev[cand.groupKey],
+                                odometerKm: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="KM (opcional)"
+                          aria-label={`KM do serviço em ${cand.establishment}`}
+                          className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-mono tabular-nums text-slate-900"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px] text-slate-500">
+                          {previewDue.nextDueKm || previewDue.nextDueDate
+                            ? `Próxima sugerida: ${[
+                                previewDue.nextDueKm
+                                  ? `${previewDue.nextDueKm.toLocaleString('pt-BR')} km`
+                                  : null,
+                                previewDue.nextDueDate
+                                  ? formatShortDateBR(previewDue.nextDueDate)
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' ou ')}`
+                            : 'Sem vencimento automático sugerido'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleConvertCandidate(cand)}
+                          className="min-h-[36px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all shrink-0"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Converter em Revisão</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
 
         {filteredMaintenances.length === 0 ? (
           <div className="p-8 text-center space-y-2">

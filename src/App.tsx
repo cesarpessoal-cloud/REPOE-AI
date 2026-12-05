@@ -45,6 +45,7 @@ import {
   inferFuelTypeFromName,
   isFuelProductLine,
   isFuelReceiptDraft,
+  isVehicleServiceReceiptDraft,
   normalizeProductName,
   resolveReceiptIdentity,
 } from './utils/nfce';
@@ -94,7 +95,13 @@ import {
   notifyUrgentPantryItems,
   requestPantryNotificationPermission,
 } from './utils/pantryNotifications';
-import { collectUrgentVehicleAlerts } from './utils/vehicles';
+import {
+  collectUrgentVehicleAlerts,
+  getLatestVehicleOdometer,
+  inferMaintenanceTypeFromText,
+  matchVehicleFromHints,
+  suggestNextMaintenanceDue,
+} from './utils/vehicles';
 
 const STORAGE_KEY = 'repoe-ai:state:v1';
 const LEGACY_STORAGE_KEY = 'despensa-viva:state:v1';
@@ -1762,6 +1769,14 @@ export default function App() {
     const marketName = draft.marketName.trim() || 'Supermercado';
     const purchaseDate = draft.date || todayISO;
     const receiptIsFuel = isFuelReceiptDraft(draft);
+    const hasActiveNonIgnoredLine = validLines.some(
+      (l) => l.triageAction !== 'ignore'
+    );
+    const willCreateMaintenance =
+      !receiptIsFuel &&
+      hasActiveNonIgnoredLine &&
+      (draft.createVehicleMaintenanceRecord ??
+        isVehicleServiceReceiptDraft(draft));
 
     let restockedCount = 0;
     let addedRoutineCount = 0;
@@ -1783,8 +1798,19 @@ export default function App() {
         validLines.map((l) => l.category)
       );
 
+      const combinedVehicleSearchText = `${marketName} ${
+        draft.detectedVehicleModel || ''
+      } ${draft.detectedVehiclePlate || ''} ${validLines
+        .filter((l) => l.triageAction !== 'ignore')
+        .map((l) => l.rawName)
+        .join(' ')}`.trim();
+
       const fallbackVehicle =
         prev.vehicles.find((v) => v.id === draft.vehicleId) ??
+        matchVehicleFromHints(prev.vehicles, {
+          plate: draft.detectedVehiclePlate || combinedVehicleSearchText,
+          model: draft.detectedVehicleModel || combinedVehicleSearchText,
+        }) ??
         prev.vehicles[0] ??
         createDefaultVehicles()[0];
       const resolvedVehicleId = draft.vehicleId || fallbackVehicle?.id;
@@ -2037,28 +2063,30 @@ export default function App() {
         : prev.vehicles;
 
       let nextVehicleMaintenances = prev.vehicleMaintenances;
-      if (
-        draft.createVehicleMaintenanceRecord &&
-        !receiptIsFuel &&
-        resolvedVehicleId
-      ) {
+      if (willCreateMaintenance && resolvedVehicleId) {
         const activeLines = validLines.filter((l) => l.triageAction !== 'ignore');
         const combinedLineNames = activeLines.map((l) => l.rawName).join(' · ');
-        const lowerCombined = `${marketName} ${combinedLineNames}`.toLowerCase();
-        let inferredType: MaintenanceType = 'Revisão Geral';
-        if (/(oleo|lubrificante|filtro)/.test(lowerCombined)) {
-          inferredType = 'Troca de Óleo e Filtros';
-        } else if (/(alinhamento|balanceamento|cambagem|geometria)/.test(lowerCombined)) {
-          inferredType = 'Alinhamento e Balanceamento';
-        } else if (/(pneu|rodizio)/.test(lowerCombined)) {
-          inferredType = 'Pneus / Rodízio';
-        } else if (/(correia|dentada|radiador|arrefecimento|aditivo)/.test(lowerCombined)) {
-          inferredType = 'Correia / Arrefecimento';
-        } else if (/(freio|pastilha|disco de freio)/.test(lowerCombined)) {
-          inferredType = 'Freios';
-        } else if (/bateria/.test(lowerCombined)) {
-          inferredType = 'Bateria';
-        }
+        const inferredType = inferMaintenanceTypeFromText(
+          `${marketName} ${combinedLineNames}`
+        );
+        const effectiveOdo =
+          nfceOdo > 0
+            ? nfceOdo
+            : getLatestVehicleOdometer(
+                resolvedVehicleId,
+                nextVehiclesFromNfce,
+                [...newFuelRecords, ...prev.fuelRecords],
+                prev.vehicleMaintenances
+              );
+        const suggestedDue = suggestNextMaintenanceDue(
+          inferredType,
+          purchaseDate,
+          effectiveOdo
+        );
+        const sourceExpenseIds = [
+          ...newCasualExpenses.map((c) => c.id),
+          ...newPriceRecords.map((p) => p.id),
+        ];
 
         const maintenanceEntry: VehicleMaintenance = {
           id: generateId('vmaint'),
@@ -2066,14 +2094,15 @@ export default function App() {
           vehicleName: resolvedVehicleName,
           type: inferredType,
           date: purchaseDate,
-          odometerKm:
-            nfceOdo > 0
-              ? nfceOdo
-              : prev.vehicles.find((v) => v.id === resolvedVehicleId)?.odometerKm ?? 0,
+          odometerKm: effectiveOdo,
+          nextDueKm: suggestedDue.nextDueKm,
+          nextDueDate: suggestedDue.nextDueDate,
           workshop: marketName,
           notes: combinedLineNames.slice(0, 220),
           amount: computedTotal,
           skipFinanceTotal: true,
+          sourceExpenseIds:
+            sourceExpenseIds.length > 0 ? sourceExpenseIds : undefined,
           createdAt: new Date().toISOString(),
         };
         nextVehicleMaintenances = [maintenanceEntry, ...prev.vehicleMaintenances];
@@ -2109,6 +2138,9 @@ export default function App() {
       summaryParts.push(
         `${fuelAddedCount} abastecimento${fuelAddedCount > 1 ? 's' : ''}`
       );
+    }
+    if (willCreateMaintenance) {
+      summaryParts.push('1 manutenção em Veículos');
     }
     if (restockedCount > 0) summaryParts.push(`${restockedCount} reposto(s)`);
     if (addedRoutineCount > 0)
@@ -3061,6 +3093,9 @@ export default function App() {
             vehicles={state.vehicles}
             vehicleMaintenances={state.vehicleMaintenances}
             vehicleDocuments={state.vehicleDocuments}
+            casualExpenses={state.casualExpenses}
+            extraItems={state.extraItems}
+            availableCategories={availableCategories}
             importedReceiptKeys={state.importedReceiptKeys}
             onAddFuelRecord={handleAddFuelRecord}
             onUpdateFuelRecordOdometer={handleUpdateFuelRecordOdometer}

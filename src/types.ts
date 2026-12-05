@@ -159,6 +159,7 @@ export interface VehicleMaintenance {
   workshop?: string;
   amount: number;
   skipFinanceTotal?: boolean;
+  sourceExpenseIds?: string[];
   createdAt?: string;
 }
 

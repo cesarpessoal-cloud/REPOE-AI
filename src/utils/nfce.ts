@@ -978,10 +978,14 @@ export function isFuelReceiptDraft(draft: NfceReceiptDraft | null): boolean {
   );
 }
 
+const VEHICLE_SERVICE_KEYWORD_REGEX =
+  /\b(oleo\s*(motor|5w|0w|10w|15w|cambio|sintet|mineral|lubrific)|filtro\s*(de\s*)?(oleo|ar|combust|cabine)|revisao|alinhamento|balanceamento|geometria|cambagem|pastilha|disco\s*de\s*freio|freio|bateria\s*(autom|moura|heliar|60|45|50|70)|correia\s*dentada|arrefecimento|amortecedor|velas?\s*de\s*ignicao|pneu|pneus|rodizio|oficina|mecanica|auto\s*center|autocenter|auto\s*pecas|autopecas|concessionaria|mao\s*de\s*obra)\b/;
+
 export function isVehicleServiceReceiptDraft(
   draft: NfceReceiptDraft | null
 ): boolean {
   if (!draft) return false;
+  if (isFuelReceiptDraft(draft)) return false;
   if (draft.isVehicleService) return true;
   if (
     draft.detectedVehiclePlate ||
@@ -990,10 +994,24 @@ export function isVehicleServiceReceiptDraft(
   ) {
     return true;
   }
+  const normMarket = normalizeProductName(draft.marketName);
+  if (normMarket && VEHICLE_SERVICE_KEYWORD_REGEX.test(normMarket)) {
+    return true;
+  }
   return draft.items.some((line) => {
     if (line.triageAction === 'ignore') return false;
     const catNorm = normalizeProductName(line.category);
-    return catNorm.includes('veiculo') || catNorm.includes('manutencao');
+    if (
+      catNorm.includes('veiculo') ||
+      catNorm.includes('manutencao') ||
+      catNorm.includes('oficina') ||
+      catNorm.includes('peca') ||
+      catNorm.includes('revisao')
+    ) {
+      return true;
+    }
+    const itemNorm = normalizeProductName(line.rawName);
+    return itemNorm.length > 0 && VEHICLE_SERVICE_KEYWORD_REGEX.test(itemNorm);
   });
 }
 

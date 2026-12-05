@@ -1,10 +1,14 @@
 import {
+  CasualExpense,
+  ExtraShoppingItem,
   FuelRecord,
+  MaintenanceType,
   StockStatus,
   Vehicle,
   VehicleDocument,
   VehicleMaintenance,
 } from '../types';
+import { canonicalizeCategory, normalizeCategoryKey } from './categories';
 import { diffDaysISO, formatDateISO, formatShortDateBR, getTodayISO, parseLocalDate } from './dates';
 
 export function addMonthsISO(isoDate: string, months: number): string {
@@ -350,4 +354,261 @@ export function collectUrgentVehicleAlerts(params: {
     if (a.status !== b.status) return a.status === 'critical' ? -1 : 1;
     return a.label.localeCompare(b.label, 'pt-BR');
   });
+}
+
+export function inferMaintenanceTypeFromText(text: string): MaintenanceType {
+  const norm = normalizeMatchToken(text);
+  if (
+    /\b(oleo|lubrificante|5w30|0w30|5w40|10w40|15w40|filtro|filtros)\b/.test(
+      norm
+    )
+  ) {
+    return 'Troca de Óleo e Filtros';
+  }
+  if (/\b(alinhamento|balanceamento|cambagem|geometria)\b/.test(norm)) {
+    return 'Alinhamento e Balanceamento';
+  }
+  if (/\b(pneu|pneus|rodizio|vulcanizacao)\b/.test(norm)) {
+    return 'Pneus / Rodízio';
+  }
+  if (/\b(correia|dentada|radiador|arrefecimento|aditivo|bomba)\b/.test(norm)) {
+    return 'Correia / Arrefecimento';
+  }
+  if (/\b(freio|freios|pastilha|pastilhas|disco de freio|lona)\b/.test(norm)) {
+    return 'Freios';
+  }
+  if (/\b(bateria|moura|heliar|acumulador)\b/.test(norm)) {
+    return 'Bateria';
+  }
+  if (
+    /\b(revisao|diagnostico|scanner|inspecao|oficina|mecanica|mao de obra|peca|pecas)\b/.test(
+      norm
+    )
+  ) {
+    return 'Revisão Geral';
+  }
+  return 'Revisão Geral';
+}
+
+export function suggestNextMaintenanceDue(
+  type: MaintenanceType,
+  dateISO: string,
+  odometerKm: number
+): { nextDueKm: number | null; nextDueDate: string | null } {
+  const safeDate =
+    dateISO && /^\d{4}-\d{2}-\d{2}$/.test(dateISO) ? dateISO : getTodayISO();
+  if (type === 'Troca de Óleo e Filtros' || type === 'Revisão Geral') {
+    return {
+      nextDueKm: odometerKm > 0 ? Math.round(odometerKm + 10000) : null,
+      nextDueDate: addMonthsISO(safeDate, 12),
+    };
+  }
+  if (type === 'Alinhamento e Balanceamento' || type === 'Pneus / Rodízio') {
+    return {
+      nextDueKm: odometerKm > 0 ? Math.round(odometerKm + 10000) : null,
+      nextDueDate: addMonthsISO(safeDate, 6),
+    };
+  }
+  return {
+    nextDueKm: null,
+    nextDueDate: null,
+  };
+}
+
+const FUEL_EXCLUSION_REGEX =
+  /\b(gasolina|etanol|alcool|diesel|gnv|combustivel|abastecimento)\b/;
+
+const VEHICLE_MAINTENANCE_TEXT_REGEX =
+  /\b(oleo|lubrificante|5w30|0w30|5w40|10w40|15w40|filtro|revisao|alinhamento|balanceamento|cambagem|geometria|freio|freios|pastilha|bateria|pneu|pneus|rodizio|correia|arrefecimento|oficina|mecanica|auto center|autocenter|auto pecas|autopecas|concessionaria|mao de obra)\b/;
+
+export interface FinanceMaintenanceCandidate {
+  groupKey: string;
+  date: string;
+  establishment: string;
+  itemsSummary: string;
+  totalAmount: number;
+  expenseIds: string[];
+  suggestedType: MaintenanceType;
+  suggestedVehicleId: string | null;
+}
+
+export function findUnlinkedFinanceMaintenances(params: {
+  casualExpenses: CasualExpense[];
+  extraItems: ExtraShoppingItem[];
+  maintenances: VehicleMaintenance[];
+  vehicles: Vehicle[];
+  availableCategories?: string[];
+}): FinanceMaintenanceCandidate[] {
+  const {
+    casualExpenses,
+    extraItems,
+    maintenances,
+    vehicles,
+    availableCategories = [],
+  } = params;
+
+  const isMaintenanceCandidateLine = (
+    name: string,
+    category: string,
+    establishment: string
+  ): boolean => {
+    const normCat = normalizeCategoryKey(
+      canonicalizeCategory(category, availableCategories)
+    );
+    const normName = normalizeMatchToken(name);
+    const normEst = normalizeMatchToken(establishment);
+    const combined = `${normName} ${normEst}`.trim();
+
+    if (normCat.includes('combustivel') || FUEL_EXCLUSION_REGEX.test(normName)) {
+      return false;
+    }
+
+    if (
+      normCat.includes('veiculo') ||
+      normCat.includes('manutencao') ||
+      normCat.includes('oficina') ||
+      normCat.includes('revisao')
+    ) {
+      return true;
+    }
+
+    return VEHICLE_MAINTENANCE_TEXT_REGEX.test(combined);
+  };
+
+  interface RawFinanceLine {
+    id: string;
+    name: string;
+    establishment: string;
+    date: string;
+    amount: number;
+  }
+
+  const rawLines: RawFinanceLine[] = [];
+
+  for (const ce of casualExpenses) {
+    const qty = ce.quantity > 0 ? ce.quantity : 1;
+    const total =
+      ce.totalPrice > 0
+        ? ce.totalPrice
+        : Math.round(qty * ce.unitPrice * 100) / 100;
+    if (total <= 0) continue;
+    const est = ce.marketName?.trim() || 'Oficina / Compra avulsa';
+    if (!isMaintenanceCandidateLine(ce.name, ce.category, est)) continue;
+    rawLines.push({
+      id: ce.id,
+      name: ce.name.trim(),
+      establishment: est,
+      date: ce.date || getTodayISO(),
+      amount: Math.round(total * 100) / 100,
+    });
+  }
+
+  for (const ex of extraItems) {
+    const qty = ex.quantity > 0 ? ex.quantity : 1;
+    const unitP = ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
+    const total = Math.round(qty * unitP * 100) / 100;
+    if (total <= 0) continue;
+    const est = ex.marketName?.trim() || 'Oficina / Lista avulsa';
+    if (!isMaintenanceCandidateLine(ex.name, ex.category, est)) continue;
+    rawLines.push({
+      id: ex.id,
+      name: ex.name.trim(),
+      establishment: est,
+      date: ex.addedAt || getTodayISO(),
+      amount: total,
+    });
+  }
+
+  // Group by date + normalized establishment so multi-item workshop receipts map to 1 review card
+  const grouped = new Map<
+    string,
+    {
+      date: string;
+      establishment: string;
+      normEst: string;
+      names: string[];
+      totalAmount: number;
+      expenseIds: string[];
+    }
+  >();
+
+  for (const line of rawLines) {
+    const normEst = normalizeMatchToken(line.establishment) || 'oficina';
+    const key = `${line.date}::${normEst}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.names.push(line.name);
+      existing.totalAmount =
+        Math.round((existing.totalAmount + line.amount) * 100) / 100;
+      existing.expenseIds.push(line.id);
+    } else {
+      grouped.set(key, {
+        date: line.date,
+        establishment: line.establishment,
+        normEst,
+        names: [line.name],
+        totalAmount: line.amount,
+        expenseIds: [line.id],
+      });
+    }
+  }
+
+  const linkedExpenseIds = new Set<string>();
+  for (const m of maintenances) {
+    if (Array.isArray(m.sourceExpenseIds)) {
+      for (const id of m.sourceExpenseIds) {
+        linkedExpenseIds.add(id);
+      }
+    }
+  }
+
+  const candidates: FinanceMaintenanceCandidate[] = [];
+
+  for (const [groupKey, g] of grouped.entries()) {
+    if (g.expenseIds.some((id) => linkedExpenseIds.has(id))) {
+      continue;
+    }
+
+    const alreadyMatchedHeuristically = maintenances.some((m) => {
+      if (m.date !== g.date) return false;
+      const mEst = normalizeMatchToken(m.workshop || '');
+      const sameWorkshop =
+        mEst.length > 0 &&
+        (mEst === g.normEst || mEst.includes(g.normEst) || g.normEst.includes(mEst));
+      const closeAmount =
+        m.amount > 0 && Math.abs(m.amount - g.totalAmount) <= 1.5;
+      if (sameWorkshop && closeAmount) return true;
+      if (closeAmount && g.totalAmount > 0) return true;
+      if (sameWorkshop && m.notes) {
+        const normNotes = normalizeMatchToken(m.notes);
+        if (g.names.some((n) => normNotes.includes(normalizeMatchToken(n)))) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (alreadyMatchedHeuristically) {
+      continue;
+    }
+
+    const combinedText = `${g.establishment} ${g.names.join(' ')}`;
+    const matchedVeh = matchVehicleFromHints(vehicles, {
+      plate: combinedText,
+      model: combinedText,
+    });
+
+    candidates.push({
+      groupKey,
+      date: g.date,
+      establishment: g.establishment,
+      itemsSummary: g.names.join(' · ').slice(0, 220),
+      totalAmount: g.totalAmount,
+      expenseIds: g.expenseIds,
+      suggestedType: inferMaintenanceTypeFromText(combinedText),
+      suggestedVehicleId: matchedVeh?.id ?? null,
+    });
+  }
+
+  return candidates.sort((a, b) => b.date.localeCompare(a.date));
 }

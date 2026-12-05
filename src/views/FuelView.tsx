@@ -25,6 +25,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CasualExpense,
+  ExtraShoppingItem,
   FUEL_TYPES,
   FuelRecord,
   FuelReferencePrices,
@@ -67,6 +69,9 @@ interface FuelViewProps {
   vehicles: Vehicle[];
   vehicleMaintenances?: VehicleMaintenance[];
   vehicleDocuments?: VehicleDocument[];
+  casualExpenses?: CasualExpense[];
+  extraItems?: ExtraShoppingItem[];
+  availableCategories?: string[];
   importedReceiptKeys?: ImportedReceiptEntry[];
   onAddFuelRecord: (
     record: Omit<FuelRecord, 'id' | 'createdAt'>,
@@ -108,6 +113,9 @@ export function FuelView({
   vehicles,
   vehicleMaintenances = [],
   vehicleDocuments = [],
+  casualExpenses = [],
+  extraItems = [],
+  availableCategories = [],
   importedReceiptKeys = [],
   onAddFuelRecord,
   onUpdateFuelRecordOdometer,
@@ -1880,6 +1888,9 @@ export function FuelView({
           selectedVehicleId={selectedVehicleId}
           vehicleOdometers={vehicleOdometers}
           maintenances={vehicleMaintenances}
+          casualExpenses={casualExpenses}
+          extraItems={extraItems}
+          availableCategories={availableCategories}
           showForm={showMaintenanceForm}
           onToggleForm={setShowMaintenanceForm}
           onAddMaintenance={(payload) => onAddVehicleMaintenance?.(payload)}
