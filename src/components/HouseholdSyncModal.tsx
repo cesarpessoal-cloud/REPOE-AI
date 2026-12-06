@@ -439,9 +439,12 @@ export function HouseholdSyncModal({
 
             <div className="space-y-2">
               {linkedHouseholds.map((house) => {
-                const isActive =
-                  syncState.householdId === house.id ||
-                  syncState.inviteCode === house.invite_code;
+                const isActive = syncState.householdId
+                  ? syncState.householdId === house.id
+                  : Boolean(
+                      syncState.inviteCode &&
+                        `local-${syncState.inviteCode}` === house.id
+                    );
                 const isEditingLabel = editingLabelId === house.id;
 
                 return (

@@ -542,7 +542,8 @@ export type VerifyHouseholdAccessResult =
     };
 
 export async function verifyHouseholdAccess(
-  householdId: string
+  householdId: string,
+  expectedInviteCode?: string | null
 ): Promise<VerifyHouseholdAccessResult> {
   if (!householdId?.trim()) {
     return { status: 'not_found' };
@@ -552,11 +553,18 @@ export async function verifyHouseholdAccess(
     return { status: 'network_error', error: 'Supabase não configurado.' };
   }
 
-  const { data, error } = await client
+  const cleanCode = expectedInviteCode
+    ? normalizeInviteCode(expectedInviteCode)
+    : '';
+  let query = client
     .from('households')
     .select('id, invite_code, access_pin')
-    .eq('id', householdId)
-    .maybeSingle();
+    .eq('id', householdId);
+  if (cleanCode) {
+    query = query.eq('invite_code', cleanCode);
+  }
+
+  const { data, error } = await query.maybeSingle();
 
   if (error) {
     if (isMissingColumnError(error)) {
@@ -933,6 +941,7 @@ export interface ScopedFinancesFetchResult {
 
 export async function fetchScopedFinancesFromSupabase(params: {
   householdIds: string[];
+  inviteCodesById: Record<string, string>;
   labelsById: Record<string, string>;
   pinsById: Record<string, string | null | undefined>;
 }): Promise<ScopedFinancesFetchResult | null> {
@@ -947,11 +956,32 @@ export async function fetchScopedFinancesFromSupabase(params: {
   }
 
   const allowedSet = new Set(safeIds);
+  const unauthorizedHouseholdIds: string[] = [];
+  const queryableEntries: Array<{ id: string; inviteCode: string }> = [];
 
-  // Step 1: Fetch ONLY linked household rows by explicit ID and verify PINs BEFORE reading child tables
+  for (const id of safeIds) {
+    const code = normalizeInviteCode(params.inviteCodesById[id] || '');
+    const savedPin = sanitizePinInput(params.pinsById[id] || '');
+    if (!code || !savedPin) {
+      unauthorizedHouseholdIds.push(id);
+      continue;
+    }
+    queryableEntries.push({ id, inviteCode: code });
+  }
+
+  if (queryableEntries.length === 0) {
+    return { datasets: [], unauthorizedHouseholdIds };
+  }
+
+  // Step 1: Fetch ONLY linked household rows filtered strictly by BOTH invite_code and id, then verify PINs BEFORE reading child tables
   const householdRowResults = await Promise.all(
-    safeIds.map((id) =>
-      client.from('households').select('*').eq('id', id).maybeSingle()
+    queryableEntries.map(({ id, inviteCode }) =>
+      client
+        .from('households')
+        .select('*')
+        .eq('invite_code', inviteCode)
+        .eq('id', id)
+        .maybeSingle()
     )
   );
 
@@ -962,14 +992,26 @@ export async function fetchScopedFinancesFromSupabase(params: {
     }
   }
 
-  const unauthorizedHouseholdIds: string[] = [];
   const authorizedRows = new Map<string, Record<string, unknown>>();
 
-  for (const res of householdRowResults) {
-    const row = res.data as Record<string, unknown> | null;
-    if (!row) continue;
+  for (let i = 0; i < queryableEntries.length; i += 1) {
+    const { id: expectedId, inviteCode: expectedCode } = queryableEntries[i];
+    const row = householdRowResults[i]?.data as Record<string, unknown> | null;
+    if (!row) {
+      unauthorizedHouseholdIds.push(expectedId);
+      continue;
+    }
     const rowId = String(row.id || '').trim();
-    if (!rowId || !allowedSet.has(rowId)) continue;
+    const rowCode = normalizeInviteCode(String(row.invite_code || ''));
+    if (
+      !rowId ||
+      rowId !== expectedId ||
+      !allowedSet.has(rowId) ||
+      rowCode !== expectedCode
+    ) {
+      unauthorizedHouseholdIds.push(expectedId);
+      continue;
+    }
 
     const storedPin =
       typeof row.access_pin === 'string' && row.access_pin.trim()
@@ -1117,6 +1159,7 @@ export async function fetchScopedFinancesFromSupabase(params: {
 
 export async function verifyExternalHouseholdPin(params: {
   householdId: string;
+  inviteCode: string;
   candidatePin: string;
 }): Promise<{
   householdId: string;
@@ -1129,6 +1172,11 @@ export async function verifyExternalHouseholdPin(params: {
     throw new Error('Supabase não configurado neste ambiente.');
   }
 
+  const cleanCode = normalizeInviteCode(params.inviteCode || '');
+  if (!cleanCode) {
+    throw new Error('Código da casa inválido.');
+  }
+
   const cleanPin = sanitizePinInput(params.candidatePin);
   if (!isValidPin(cleanPin)) {
     throw new Error('Informe o PIN numérico da casa (4 dígitos).');
@@ -1137,6 +1185,7 @@ export async function verifyExternalHouseholdPin(params: {
   const { data, error } = await client
     .from('households')
     .select('id, invite_code, access_pin')
+    .eq('invite_code', cleanCode)
     .eq('id', params.householdId)
     .maybeSingle();
 

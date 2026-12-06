@@ -330,10 +330,15 @@ export function MetricsView({
     setSearchQuery('');
   }, [currentHouseholdId, setFinancesScope]);
 
-  // Keep financesScope aligned if user unlinks a non-active house
+  // Keep financesScope aligned if user unlinks a house or drops below 2 linked houses
   useEffect(() => {
+    if (financesScope === 'consolidated') {
+      if (linkedHouseholds.length < 2) {
+        setFinancesScope(currentHouseholdId);
+      }
+      return;
+    }
     if (
-      financesScope !== 'consolidated' &&
       financesScope !== currentHouseholdId &&
       !linkedHouseholds.some((h) => h.id === financesScope)
     ) {
@@ -400,11 +405,13 @@ export function MetricsView({
           ? [targetScope]
           : [currentHouseholdId];
 
+      const inviteCodesById: Record<string, string> = {};
       const labelsById: Record<string, string> = {};
       const pinsById: Record<string, string | null | undefined> = {};
       const activeSavedPin = readSavedHouseholdCredentials().pin;
 
       for (const h of linkedHouseholds) {
+        inviteCodesById[h.id] = h.invite_code;
         labelsById[h.id] = h.label;
         pinsById[h.id] =
           readHousePin(h.id) ||
@@ -438,10 +445,11 @@ export function MetricsView({
           }
         } else {
           const pin = pinsById[id]?.trim();
-          if (!pin) {
+          const code = inviteCodesById[id]?.trim();
+          if (!pin || !code) {
             preUnauthorizedIds.push(id);
           } else {
-            // Verify EVERY Supabase house (including currentHouseholdId in Consolidado) against live access_pin
+            // Verify EVERY Supabase house (including currentHouseholdId in Consolidado) against live invite_code + access_pin
             remoteIdsToFetch.push(id);
           }
         }
@@ -459,6 +467,7 @@ export function MetricsView({
       try {
         const res = await fetchScopedFinancesFromSupabase({
           householdIds: remoteIdsToFetch,
+          inviteCodesById,
           labelsById,
           pinsById,
         });
@@ -525,11 +534,17 @@ export function MetricsView({
   const handleValidateExternalPinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pinPromptHouseId) return;
+    const targetHouse = linkedHouseholds.find((h) => h.id === pinPromptHouseId);
+    if (!targetHouse?.invite_code) {
+      setPinPromptError('Casa não encontrada na lista vinculada deste aparelho.');
+      return;
+    }
     setPinPromptError(null);
     setIsValidatingExternalPin(true);
     try {
       const verified = await verifyExternalHouseholdPin({
         householdId: pinPromptHouseId,
+        inviteCode: targetHouse.invite_code,
         candidatePin: pinPromptValue,
       });
       if (verified.isDefaultPin) {
@@ -559,6 +574,13 @@ export function MetricsView({
       return [];
     }
     if (financesScope === currentHouseholdId) {
+      if (
+        supabaseEnabled &&
+        !currentHouseholdId.startsWith('local-') &&
+        !linkedHouseholds.some((h) => h.id === currentHouseholdId)
+      ) {
+        return [];
+      }
       return [activeDataset];
     }
     if (!remoteScopedDatasets) {
@@ -572,6 +594,8 @@ export function MetricsView({
     isLoadingHousehold,
     financesScope,
     currentHouseholdId,
+    supabaseEnabled,
+    linkedHouseholds,
     activeDataset,
     remoteScopedDatasets,
   ]);

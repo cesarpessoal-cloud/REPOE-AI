@@ -170,6 +170,51 @@ export function removeLinkedHousehold(householdId: string): LinkedHousehold[] {
   return saveLinkedHouseholds(existing.filter((h) => h.id !== id));
 }
 
+export function sanitizeLinkedHouseholdsForSession(params: {
+  supabaseEnabled: boolean;
+  localModeOptIn: boolean;
+  activeHouseholdId: string | null;
+  activePin: string | null;
+}): LinkedHousehold[] {
+  const existing = readLinkedHouseholds();
+  const kept: LinkedHousehold[] = [];
+
+  for (const h of existing) {
+    const isLocalEntry = h.id.startsWith('local-');
+    if (params.supabaseEnabled) {
+      if (isLocalEntry) {
+        if (params.localModeOptIn) {
+          kept.push(h);
+        } else {
+          removeHousePin(h.id);
+          removeHouseholdScopedStorage(h.id);
+        }
+        continue;
+      }
+
+      const savedPin = readHousePin(h.id);
+      const matchesActive = Boolean(
+        params.activeHouseholdId &&
+          params.activeHouseholdId === h.id &&
+          params.activePin
+      );
+      if (savedPin || matchesActive) {
+        if (!savedPin && matchesActive && params.activePin) {
+          saveHousePin(h.id, params.activePin);
+        }
+        kept.push(h);
+      } else {
+        removeHousePin(h.id);
+        removeHouseholdScopedStorage(h.id);
+      }
+    } else {
+      kept.push(h);
+    }
+  }
+
+  return saveLinkedHouseholds(kept);
+}
+
 export function saveHousePin(householdId: string, pin: string): void {
   const scope = householdId.trim();
   const cleanPin = sanitizePinInput(pin);
