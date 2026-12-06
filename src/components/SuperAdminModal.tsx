@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Shield,
   ShieldCheck,
   Trash2,
@@ -83,6 +84,9 @@ export function SuperAdminModal({
   const [isMutating, setIsMutating] = useState(false);
   const [createPanelOpen, setCreatePanelOpen] = useState(false);
   const [newHouseCode, setNewHouseCode] = useState('');
+  const [copiedInviteHouseId, setCopiedInviteHouseId] = useState<string | null>(
+    null
+  );
   const [actionFeedback, setActionFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
@@ -103,6 +107,7 @@ export function SuperAdminModal({
     setIsMutating(false);
     setCreatePanelOpen(false);
     setNewHouseCode('');
+    setCopiedInviteHouseId(null);
     setActionFeedback(null);
   };
 
@@ -171,6 +176,36 @@ export function SuperAdminModal({
       setTimeout(() => setCopiedSql(false), 2000);
     } catch {
       // Ignore clipboard failures
+    }
+  };
+
+  const handleCopyHouseInvite = async (house: AdminHouseholdSummary) => {
+    const appLink =
+      typeof window !== 'undefined' ? window.location.origin : '';
+    const message = [
+      'Entre na nossa casa no Repõe Aí para sincronizarmos despensa, compras e finanças em tempo real:',
+      appLink ? `Link: ${appLink}` : null,
+      `Código da Casa: ${house.inviteCode}`,
+      `No primeiro acesso, entre com o PIN inicial ${DEFAULT_INITIAL_PIN} — o aplicativo vai pedir para você criar seu PIN pessoal de 4 dígitos logo em seguida.`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      await navigator.clipboard.writeText(message);
+      setCopiedInviteHouseId(house.id);
+      setActionFeedback({
+        type: 'ok',
+        text: `Convite copiado! Mensagem pronta da casa ${house.inviteCode} copiada para a área de transferência.`,
+      });
+      setTimeout(() => {
+        setCopiedInviteHouseId((prev) => (prev === house.id ? null : prev));
+      }, 2500);
+    } catch {
+      setActionFeedback({
+        type: 'err',
+        text: 'Não foi possível copiar o convite para a área de transferência.',
+      });
     }
   };
 
@@ -806,6 +841,28 @@ export function SuperAdminModal({
                           <span>
                             Membros ({house.members.length})
                           </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyHouseInvite(house)}
+                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                            copiedInviteHouseId === house.id
+                              ? 'border-emerald-300 bg-emerald-50 text-[#059669]'
+                              : 'border-emerald-200 bg-emerald-50/60 text-[#059669] hover:bg-emerald-100'
+                          }`}
+                        >
+                          {copiedInviteHouseId === house.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Convite copiado!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Share2 className="w-3.5 h-3.5" />
+                              <span>Copiar Convite</span>
+                            </>
+                          )}
                         </button>
 
                         <button

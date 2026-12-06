@@ -518,9 +518,21 @@ export default function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [focusedReceiptEntry, setFocusedReceiptEntry] =
     useState<ImportedReceiptEntry | null>(null);
+  const [financesScope, setFinancesScope] = useState<string>(() =>
+    state.sync.householdId ||
+    (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+  );
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
+
+  const activeHouseholdScopeId =
+    state.sync.householdId ||
+    (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local');
+
+  useEffect(() => {
+    setFinancesScope(activeHouseholdScopeId);
+  }, [activeHouseholdScopeId]);
 
   useEffect(() => {
     if (!headerSwitcherOpen) return;
@@ -1139,6 +1151,7 @@ export default function App() {
         },
       }));
       const needsPinSetup = params.mode === 'create' || isDefaultInitialPin(pin);
+      setFinancesScope(localHouseId);
       setSessionStatus(needsPinSetup ? 'pin_change_required' : 'ready');
       setLoginReasonMessage(null);
       setLoginPromptCode(null);
@@ -1249,6 +1262,7 @@ export default function App() {
 
       const requiresPersonalPin =
         params.mode === 'create' || isDefaultInitialPin(verifiedPin);
+      setFinancesScope(snapshot.householdId);
       setSessionStatus(requiresPersonalPin ? 'pin_change_required' : 'ready');
       setLoginReasonMessage(null);
       setLoginPromptCode(null);
@@ -1371,6 +1385,7 @@ export default function App() {
           // Supabase confirmed the PIN matches: activate household and let refreshFromRemote load fresh snapshot
           saveActiveHouseholdId(target.id);
           saveHouseholdSessionCredentials(target.invite_code, savedPin);
+          setFinancesScope(target.id);
           updateLocalState(() =>
             buildCleanEmptyState(memberName, {
               householdId: target.id,
@@ -1392,6 +1407,7 @@ export default function App() {
       if (savedPin) {
         saveHouseholdSessionCredentials(target.invite_code, savedPin);
       }
+      setFinancesScope(target.id);
       const localScoped = loadHouseholdScopedStorage(target.id);
       if (localScoped) {
         updateLocalState(() =>
@@ -3869,14 +3885,10 @@ export default function App() {
 
         {activeTab === 'metricas' && (
           <MetricsView
-            key={
-              state.sync.householdId ||
-              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
-            }
-            currentHouseholdId={
-              state.sync.householdId ||
-              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
-            }
+            key={activeHouseholdScopeId}
+            currentHouseholdId={activeHouseholdScopeId}
+            financesScope={financesScope}
+            onChangeFinancesScope={setFinancesScope}
             activeHouseholdLabel={
               linkedHouseholds.find(
                 (h) =>

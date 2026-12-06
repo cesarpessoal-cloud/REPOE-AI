@@ -82,6 +82,8 @@ import { StatusIndicator } from '../components/StatusIndicator';
 
 interface MetricsViewProps {
   currentHouseholdId: string;
+  financesScope?: string;
+  onChangeFinancesScope?: (scope: string) => void;
   activeHouseholdLabel: string;
   linkedHouseholds: LinkedHousehold[];
   supabaseEnabled: boolean;
@@ -237,6 +239,8 @@ function getPreviousMonthKey(monthKey: string): string {
 
 export function MetricsView({
   currentHouseholdId,
+  financesScope: controlledScope,
+  onChangeFinancesScope,
   activeHouseholdLabel,
   linkedHouseholds,
   supabaseEnabled,
@@ -270,7 +274,19 @@ export function MetricsView({
   const currentMonthKey = todayISO.slice(0, 7);
 
   // Scope: currentHouseholdId | another linkedHouse.id | 'consolidated'
-  const [financesScope, setFinancesScope] = useState<string>(currentHouseholdId);
+  const [internalScope, setInternalScope] = useState<string>(currentHouseholdId);
+  const financesScope = controlledScope ?? internalScope;
+  const setFinancesScope = useCallback(
+    (nextScope: string) => {
+      if (onChangeFinancesScope) {
+        onChangeFinancesScope(nextScope);
+      } else {
+        setInternalScope(nextScope);
+      }
+    },
+    [onChangeFinancesScope]
+  );
+
   const [remoteScopedDatasets, setRemoteScopedDatasets] = useState<
     ScopedHouseholdFinanceDataset[] | null
   >(null);
@@ -297,7 +313,7 @@ export function MetricsView({
     Record<string, boolean>
   >({});
 
-  // Reset scope to active household whenever active household switches
+  // Reset scope and filters to active household whenever active household switches
   useEffect(() => {
     setFinancesScope(currentHouseholdId);
     setRemoteScopedDatasets(null);
@@ -307,7 +323,10 @@ export function MetricsView({
     setPinPromptHouseId(null);
     setPinPromptValue('');
     setPinPromptError(null);
-  }, [currentHouseholdId]);
+    setSelectedEstablishment('all');
+    setSelectedCategory('Todas');
+    setSearchQuery('');
+  }, [currentHouseholdId, setFinancesScope]);
 
   // Keep financesScope aligned if user unlinks a non-active house
   useEffect(() => {
@@ -318,7 +337,7 @@ export function MetricsView({
     ) {
       setFinancesScope(currentHouseholdId);
     }
-  }, [financesScope, currentHouseholdId, linkedHouseholds]);
+  }, [financesScope, currentHouseholdId, linkedHouseholds, setFinancesScope]);
 
   const activeDataset = useMemo<ScopedHouseholdFinanceDataset>(
     () => ({
