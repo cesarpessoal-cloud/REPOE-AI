@@ -720,7 +720,7 @@ export async function fetchHouseholdSnapshot(
     .eq('id', householdId)
     .single();
 
-  if (hErr || !household) {
+  if (hErr || !household || String(household.id) !== householdId) {
     if (hErr) {
       console.error('[Repõe Aí / Supabase] Erro ao buscar casa:', hErr);
     }
@@ -744,8 +744,21 @@ export async function fetchHouseholdSnapshot(
     throw new Error('Erro ao carregar dados sincronizados do Supabase.');
   }
 
+  const scopedHistoryRows = (historyRes.data || []).filter(
+    (row) => String(row.household_id || '') === householdId
+  );
+  const scopedItemRows = (itemsRes.data || []).filter(
+    (row) => String(row.household_id || '') === householdId
+  );
+  const scopedPriceRows = (pricesRes.data || []).filter(
+    (row) => String(row.household_id || '') === householdId
+  );
+  const scopedIgnoredRows = (ignoredRes.data || []).filter(
+    (row) => String(row.household_id || '') === householdId
+  );
+
   const historyByItem = new Map<string, HistoryRecord[]>();
-  for (const row of historyRes.data || []) {
+  for (const row of scopedHistoryRows) {
     const list = historyByItem.get(row.item_id) || [];
     list.push({
       id: String(row.id),
@@ -756,7 +769,7 @@ export async function fetchHouseholdSnapshot(
     historyByItem.set(row.item_id, list);
   }
 
-  const items: PantryItem[] = (itemsRes.data || []).map((row) => ({
+  const items: PantryItem[] = scopedItemRows.map((row) => ({
     id: String(row.id),
     name: String(row.name),
     category: row.category as Category,
@@ -776,7 +789,7 @@ export async function fetchHouseholdSnapshot(
     ),
   }));
 
-  const priceRecords: PriceRecord[] = (pricesRes.data || []).map((row) => ({
+  const priceRecords: PriceRecord[] = scopedPriceRows.map((row) => ({
     id: String(row.id),
     itemId: String(row.item_id),
     marketName: String(row.market_name),
@@ -785,7 +798,7 @@ export async function fetchHouseholdSnapshot(
     date: String(row.recorded_date),
   }));
 
-  const ignoredItems: IgnoredItem[] = (ignoredRes.data || []).map((row) => ({
+  const ignoredItems: IgnoredItem[] = scopedIgnoredRows.map((row) => ({
     id: String(row.id),
     name: String(row.name),
     normalizedName: String(row.normalized_name),
@@ -935,27 +948,26 @@ export async function fetchScopedFinancesFromSupabase(params: {
 
   const allowedSet = new Set(safeIds);
 
-  const [householdsRes, itemsRes, historyRes, pricesRes] = await Promise.all([
-    client.from('households').select('*').in('id', safeIds),
-    client.from('items').select('*').in('household_id', safeIds),
-    client.from('purchase_history').select('*').in('household_id', safeIds),
-    client.from('price_records').select('*').in('household_id', safeIds),
-  ]);
+  // Step 1: Fetch ONLY linked household rows by explicit ID and verify PINs BEFORE reading child tables
+  const householdRowResults = await Promise.all(
+    safeIds.map((id) =>
+      client.from('households').select('*').eq('id', id).maybeSingle()
+    )
+  );
 
-  if (householdsRes.error || itemsRes.error || historyRes.error || pricesRes.error) {
-    console.error('[Repõe Aí / Supabase] Erro ao buscar finanças escopadas:', {
-      households: householdsRes.error,
-      items: itemsRes.error,
-      history: historyRes.error,
-      prices: pricesRes.error,
-    });
-    throw new Error('Erro ao carregar dados financeiros das casas no Supabase.');
+  for (const res of householdRowResults) {
+    if (res.error) {
+      console.error('[Repõe Aí / Supabase] Erro ao buscar casa vinculada:', res.error);
+      throw new Error('Erro ao carregar dados financeiros das casas no Supabase.');
+    }
   }
 
   const unauthorizedHouseholdIds: string[] = [];
   const authorizedRows = new Map<string, Record<string, unknown>>();
 
-  for (const row of householdsRes.data || []) {
+  for (const res of householdRowResults) {
+    const row = res.data as Record<string, unknown> | null;
+    if (!row) continue;
     const rowId = String(row.id || '').trim();
     if (!rowId || !allowedSet.has(rowId)) continue;
 
@@ -975,77 +987,87 @@ export async function fetchScopedFinancesFromSupabase(params: {
       continue;
     }
 
-    authorizedRows.set(rowId, row as Record<string, unknown>);
+    authorizedRows.set(rowId, row);
   }
 
-  const historyByHouseholdAndItem = new Map<string, Map<string, HistoryRecord[]>>();
-  for (const row of historyRes.data || []) {
-    const hId = String(row.household_id || '').trim();
-    if (!authorizedRows.has(hId)) continue;
-    let itemMap = historyByHouseholdAndItem.get(hId);
-    if (!itemMap) {
-      itemMap = new Map<string, HistoryRecord[]>();
-      historyByHouseholdAndItem.set(hId, itemMap);
-    }
-    const itemId = String(row.item_id);
-    const list = itemMap.get(itemId) || [];
-    list.push({
-      id: String(row.id),
-      date: String(row.event_date),
-      quantity: Number(row.quantity) || 0,
-      type: row.event_type === 'finished' ? 'finished' : 'purchase',
-    });
-    itemMap.set(itemId, list);
+  const authorizedIds = safeIds.filter((id) => authorizedRows.has(id));
+  if (authorizedIds.length === 0) {
+    return { datasets: [], unauthorizedHouseholdIds };
   }
 
-  const itemsByHousehold = new Map<string, PantryItem[]>();
-  for (const row of itemsRes.data || []) {
-    const hId = String(row.household_id || '').trim();
-    if (!authorizedRows.has(hId)) continue;
-    const itemMap = historyByHouseholdAndItem.get(hId);
-    const list = itemsByHousehold.get(hId) || [];
-    list.push({
-      id: String(row.id),
-      name: String(row.name),
-      category: row.category as Category,
-      currentQuantity: Number(row.current_quantity) || 0,
-      lastPurchaseQuantity: Number(row.last_purchase_quantity) || 1,
-      unit: (row.unit as Unit) || 'un',
-      lastPurchaseDate: String(row.last_purchase_date),
-      warningMarginDays: Number(row.warning_margin_days) || 3,
-      initialEstimatedDays: Number(row.initial_estimated_days) || 15,
-      manuallyOutOfStock: Boolean(row.manually_out_of_stock),
-      referencePrice:
-        row.reference_price != null ? Number(row.reference_price) : null,
-      lastPaidPrice:
-        row.last_paid_price != null ? Number(row.last_paid_price) : null,
-      history: (itemMap?.get(String(row.id)) || []).sort((a, b) =>
-        a.date.localeCompare(b.date)
-      ),
-    });
-    itemsByHousehold.set(hId, list);
-  }
-
-  const pricesByHousehold = new Map<string, PriceRecord[]>();
-  for (const row of pricesRes.data || []) {
-    const hId = String(row.household_id || '').trim();
-    if (!authorizedRows.has(hId)) continue;
-    const list = pricesByHousehold.get(hId) || [];
-    list.push({
-      id: String(row.id),
-      itemId: String(row.item_id),
-      marketName: String(row.market_name),
-      unitPrice: Number(row.unit_price) || 0,
-      quantity: Number(row.quantity) || 1,
-      date: String(row.recorded_date),
-    });
-    pricesByHousehold.set(hId, list);
-  }
+  // Step 2: Query child tables strictly per authorized household using .eq('household_id', id)
+  const childResults = await Promise.all(
+    authorizedIds.map(async (id) => {
+      const [itemsRes, historyRes, pricesRes] = await Promise.all([
+        client.from('items').select('*').eq('household_id', id),
+        client.from('purchase_history').select('*').eq('household_id', id),
+        client.from('price_records').select('*').eq('household_id', id),
+      ]);
+      if (itemsRes.error || historyRes.error || pricesRes.error) {
+        console.error('[Repõe Aí / Supabase] Erro ao buscar finanças escopadas:', {
+          householdId: id,
+          items: itemsRes.error,
+          history: historyRes.error,
+          prices: pricesRes.error,
+        });
+        throw new Error('Erro ao carregar dados financeiros das casas no Supabase.');
+      }
+      return {
+        id,
+        items: (itemsRes.data || []).filter((r) => String(r.household_id || '') === id),
+        history: (historyRes.data || []).filter((r) => String(r.household_id || '') === id),
+        prices: (pricesRes.data || []).filter((r) => String(r.household_id || '') === id),
+      };
+    })
+  );
 
   const datasets: ScopedHouseholdFinanceDataset[] = [];
-  for (const id of safeIds) {
+  for (const child of childResults) {
+    const id = child.id;
     const row = authorizedRows.get(id);
     if (!row) continue;
+
+    const historyByItem = new Map<string, HistoryRecord[]>();
+    for (const hRow of child.history) {
+      const itemId = String(hRow.item_id);
+      const list = historyByItem.get(itemId) || [];
+      list.push({
+        id: String(hRow.id),
+        date: String(hRow.event_date),
+        quantity: Number(hRow.quantity) || 0,
+        type: hRow.event_type === 'finished' ? 'finished' : 'purchase',
+      });
+      historyByItem.set(itemId, list);
+    }
+
+    const items: PantryItem[] = child.items.map((iRow) => ({
+      id: String(iRow.id),
+      name: String(iRow.name),
+      category: iRow.category as Category,
+      currentQuantity: Number(iRow.current_quantity) || 0,
+      lastPurchaseQuantity: Number(iRow.last_purchase_quantity) || 1,
+      unit: (iRow.unit as Unit) || 'un',
+      lastPurchaseDate: String(iRow.last_purchase_date),
+      warningMarginDays: Number(iRow.warning_margin_days) || 3,
+      initialEstimatedDays: Number(iRow.initial_estimated_days) || 15,
+      manuallyOutOfStock: Boolean(iRow.manually_out_of_stock),
+      referencePrice:
+        iRow.reference_price != null ? Number(iRow.reference_price) : null,
+      lastPaidPrice:
+        iRow.last_paid_price != null ? Number(iRow.last_paid_price) : null,
+      history: (historyByItem.get(String(iRow.id)) || []).sort((a, b) =>
+        a.date.localeCompare(b.date)
+      ),
+    }));
+
+    const priceRecords: PriceRecord[] = child.prices.map((pRow) => ({
+      id: String(pRow.id),
+      itemId: String(pRow.item_id),
+      marketName: String(pRow.market_name),
+      unitPrice: Number(pRow.unit_price) || 0,
+      quantity: Number(pRow.quantity) || 1,
+      date: String(pRow.recorded_date),
+    }));
 
     const inviteCode = String(row.invite_code || '');
     const label = (params.labelsById[id] || '').trim() || inviteCode;
@@ -1079,8 +1101,8 @@ export async function fetchScopedFinancesFromSupabase(params: {
       householdId: id,
       inviteCode,
       label,
-      items: itemsByHousehold.get(id) || [],
-      priceRecords: pricesByHousehold.get(id) || [],
+      items,
+      priceRecords,
       casualExpenses,
       extraItems,
       fuelRecords,
@@ -1139,28 +1161,26 @@ export async function verifyExternalHouseholdPin(params: {
   };
 }
 
-export async function joinOrCreateSupabaseHousehold(params: {
+export type AuthenticatedHouseholdConnect =
+  | {
+      mode: 'join';
+      householdId: string;
+      inviteCode: string;
+      accessPin: string;
+    }
+  | {
+      mode: 'create';
+      inviteCode: string;
+      accessPin: string;
+    };
+
+export async function authenticateHouseholdForConnect(params: {
   inviteCode: string;
   accessPin: string;
   mode: 'join' | 'create';
-  memberName: string;
-  localItems: PantryItem[];
-  localExtraItems: ExtraShoppingItem[];
-  localPriceRecords: PriceRecord[];
-  localIgnoredItems: IgnoredItem[];
-  localCasualExpenses: CasualExpense[];
-  localFuelRecords: FuelRecord[];
-  localFuelReferencePrices: FuelReferencePrices;
-  localVehicles?: Vehicle[];
-  localVehicleMaintenances?: VehicleMaintenance[];
-  localVehicleDocuments?: VehicleDocument[];
-  localCategories?: string[];
-  localImportedReceiptKeys?: ImportedReceiptEntry[];
-}): Promise<RemoteSnapshot | null> {
+}): Promise<AuthenticatedHouseholdConnect | null> {
   const client = getSupabaseClient();
-  if (!client) {
-    return null;
-  }
+  if (!client) return null;
 
   const code = normalizeInviteCode(params.inviteCode);
   const effectivePin =
@@ -1177,7 +1197,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
 
   const { data: existing, error: findErr } = await client
     .from('households')
-    .select('id, access_pin')
+    .select('id, invite_code, access_pin')
     .eq('invite_code', code)
     .maybeSingle();
 
@@ -1215,27 +1235,62 @@ export async function joinOrCreateSupabaseHousehold(params: {
       );
     }
 
-    await registerMemberInHouseholdRow(
-      client,
-      String(existing.id),
-      params.memberName,
-      'Membro'
-    );
-
-    const snapshot = await fetchHouseholdSnapshot(String(existing.id));
-    if (!snapshot) {
-      throw new Error('Falha ao carregar os dados da casa.');
-    }
-    return snapshot;
+    return {
+      mode: 'join',
+      householdId: String(existing.id),
+      inviteCode: String(existing.invite_code || code),
+      accessPin: storedPin,
+    };
   }
 
-  // mode === 'create': every newly created household starts with default PIN "0000"
   if (existing?.id) {
     throw new Error(
       'Este código de casa já está em uso. Clique em "Gerar outro" para criar um código único.'
     );
   }
 
+  return {
+    mode: 'create',
+    inviteCode: code,
+    accessPin: DEFAULT_INITIAL_PIN,
+  };
+}
+
+export async function completeHouseholdConnectAndFetchSnapshot(params: {
+  auth: AuthenticatedHouseholdConnect;
+  memberName: string;
+  localItems: PantryItem[];
+  localExtraItems: ExtraShoppingItem[];
+  localPriceRecords: PriceRecord[];
+  localIgnoredItems: IgnoredItem[];
+  localCasualExpenses: CasualExpense[];
+  localFuelRecords: FuelRecord[];
+  localFuelReferencePrices: FuelReferencePrices;
+  localVehicles?: Vehicle[];
+  localVehicleMaintenances?: VehicleMaintenance[];
+  localVehicleDocuments?: VehicleDocument[];
+  localCategories?: string[];
+  localImportedReceiptKeys?: ImportedReceiptEntry[];
+}): Promise<RemoteSnapshot | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  if (params.auth.mode === 'join') {
+    await registerMemberInHouseholdRow(
+      client,
+      params.auth.householdId,
+      params.memberName,
+      'Membro'
+    );
+
+    const snapshot = await fetchHouseholdSnapshot(params.auth.householdId);
+    if (!snapshot) {
+      throw new Error('Falha ao carregar os dados da casa.');
+    }
+    return snapshot;
+  }
+
+  const code = params.auth.inviteCode;
   const nowISO = new Date().toISOString();
   const creatorMember: HouseholdMember = {
     id: getOrCreateDeviceMemberId(),
@@ -1328,6 +1383,49 @@ export async function joinOrCreateSupabaseHousehold(params: {
     throw new Error('Falha ao confirmar sincronização inicial.');
   }
   return snapshot;
+}
+
+export async function joinOrCreateSupabaseHousehold(params: {
+  inviteCode: string;
+  accessPin: string;
+  mode: 'join' | 'create';
+  memberName: string;
+  localItems: PantryItem[];
+  localExtraItems: ExtraShoppingItem[];
+  localPriceRecords: PriceRecord[];
+  localIgnoredItems: IgnoredItem[];
+  localCasualExpenses: CasualExpense[];
+  localFuelRecords: FuelRecord[];
+  localFuelReferencePrices: FuelReferencePrices;
+  localVehicles?: Vehicle[];
+  localVehicleMaintenances?: VehicleMaintenance[];
+  localVehicleDocuments?: VehicleDocument[];
+  localCategories?: string[];
+  localImportedReceiptKeys?: ImportedReceiptEntry[];
+}): Promise<RemoteSnapshot | null> {
+  const auth = await authenticateHouseholdForConnect({
+    inviteCode: params.inviteCode,
+    accessPin: params.accessPin,
+    mode: params.mode,
+  });
+  if (!auth) return null;
+
+  return completeHouseholdConnectAndFetchSnapshot({
+    auth,
+    memberName: params.memberName,
+    localItems: params.localItems,
+    localExtraItems: params.localExtraItems,
+    localPriceRecords: params.localPriceRecords,
+    localIgnoredItems: params.localIgnoredItems,
+    localCasualExpenses: params.localCasualExpenses,
+    localFuelRecords: params.localFuelRecords,
+    localFuelReferencePrices: params.localFuelReferencePrices,
+    localVehicles: params.localVehicles,
+    localVehicleMaintenances: params.localVehicleMaintenances,
+    localVehicleDocuments: params.localVehicleDocuments,
+    localCategories: params.localCategories,
+    localImportedReceiptKeys: params.localImportedReceiptKeys,
+  });
 }
 
 export async function updateHouseholdPin(params: {
@@ -1538,7 +1636,81 @@ export async function pushFullStateToSupabase(params: {
     }
   }
 
-  // 2. Upsert pantry items and history
+  // Helper: strictly isolate child table writes to householdId using .eq('household_id', householdId)
+  async function syncScopedChildRows<T extends { id: string; household_id: string }>(
+    tableName: 'items' | 'purchase_history' | 'price_records' | 'ignored_items',
+    rows: T[]
+  ): Promise<{ error: { code?: string; message?: string } | null }> {
+    if (rows.length === 0) return { error: null };
+
+    const { data: existingRows, error: selectErr } = await client!
+      .from(tableName)
+      .select('id')
+      .eq('household_id', householdId);
+
+    if (selectErr) {
+      return { error: selectErr };
+    }
+
+    const ownedIdSet = new Set(
+      (existingRows || []).map((r: { id: unknown }) => String(r.id))
+    );
+
+    const toUpdate: T[] = [];
+    const toInsert: T[] = [];
+
+    for (const row of rows) {
+      const scopedRow: T = { ...row, household_id: householdId };
+      if (ownedIdSet.has(String(row.id))) {
+        toUpdate.push(scopedRow);
+      } else {
+        toInsert.push(scopedRow);
+      }
+    }
+
+    if (toUpdate.length > 0) {
+      const updateResults = await Promise.all(
+        toUpdate.map((row) => {
+          const { id, household_id: _hid, ...fields } = row;
+          return client!
+            .from(tableName)
+            .update({ ...fields, household_id: householdId })
+            .eq('household_id', householdId)
+            .eq('id', id);
+        })
+      );
+      const firstUpdateErr = updateResults.find((res) => res.error)?.error;
+      if (firstUpdateErr) {
+        return { error: firstUpdateErr };
+      }
+    }
+
+    if (toInsert.length > 0) {
+      const { error: insertErr } = await client!
+        .from(tableName)
+        .insert(toInsert);
+
+      if (insertErr) {
+        // Never overwrite another household's primary key if a duplicate ID exists elsewhere
+        if (insertErr.code === '23505') {
+          for (const singleRow of toInsert) {
+            const { error: singleErr } = await client!
+              .from(tableName)
+              .insert(singleRow);
+            if (singleErr && singleErr.code !== '23505') {
+              return { error: singleErr };
+            }
+          }
+          return { error: null };
+        }
+        return { error: insertErr };
+      }
+    }
+
+    return { error: null };
+  }
+
+  // 2. Sync pantry items and history strictly scoped by household_id
   if (items.length > 0) {
     const itemRows = items.map((item) => ({
       id: item.id,
@@ -1557,9 +1729,7 @@ export async function pushFullStateToSupabase(params: {
       updated_at: nowISO,
     }));
 
-    const { error: itemsErr } = await client
-      .from('items')
-      .upsert(itemRows, { onConflict: 'id' });
+    const { error: itemsErr } = await syncScopedChildRows('items', itemRows);
 
     if (itemsErr) {
       if (isMissingColumnError(itemsErr)) {
@@ -1585,9 +1755,10 @@ export async function pushFullStateToSupabase(params: {
           manually_out_of_stock: item.manuallyOutOfStock,
           updated_at: nowISO,
         }));
-        const { error: compatErr } = await client
-          .from('items')
-          .upsert(compatItemRows, { onConflict: 'id' });
+        const { error: compatErr } = await syncScopedChildRows(
+          'items',
+          compatItemRows
+        );
 
         if (compatErr) {
           console.error(
@@ -1620,9 +1791,10 @@ export async function pushFullStateToSupabase(params: {
     );
 
     if (historyRows.length > 0) {
-      const { error: histErr } = await client
-        .from('purchase_history')
-        .upsert(historyRows, { onConflict: 'id' });
+      const { error: histErr } = await syncScopedChildRows(
+        'purchase_history',
+        historyRows
+      );
       if (histErr) {
         console.error(
           '[Repõe Aí / Supabase] Erro ao salvar purchase_history:',
@@ -1643,9 +1815,10 @@ export async function pushFullStateToSupabase(params: {
       recorded_date: p.date,
     }));
 
-    const { error: priceErr } = await client
-      .from('price_records')
-      .upsert(priceRows, { onConflict: 'id' });
+    const { error: priceErr } = await syncScopedChildRows(
+      'price_records',
+      priceRows
+    );
     if (priceErr) {
       console.error(
         '[Repõe Aí / Supabase] Erro ao salvar price_records:',
@@ -1665,9 +1838,10 @@ export async function pushFullStateToSupabase(params: {
       ignored_at: ig.ignoredAt,
     }));
 
-    const { error: ignErr } = await client
-      .from('ignored_items')
-      .upsert(ignoredRows, { onConflict: 'id' });
+    const { error: ignErr } = await syncScopedChildRows(
+      'ignored_items',
+      ignoredRows
+    );
     if (ignErr) {
       console.error(
         '[Repõe Aí / Supabase] Erro ao salvar ignored_items:',
@@ -1815,25 +1989,94 @@ export async function deleteRemotePurchaseHistoryRecord(
   return { ok: true };
 }
 
+let activeRealtimeChannel: RealtimeChannel | null = null;
+let activeRealtimeHouseholdId: string | null = null;
+
+export async function clearAllHouseholdRealtimeChannels(): Promise<void> {
+  const client = getSupabaseClient();
+  activeRealtimeHouseholdId = null;
+  if (!client) {
+    activeRealtimeChannel = null;
+    return;
+  }
+
+  const channelsToRemove: RealtimeChannel[] = [];
+  if (activeRealtimeChannel) {
+    channelsToRemove.push(activeRealtimeChannel);
+    activeRealtimeChannel = null;
+  }
+  for (const ch of client.getChannels()) {
+    const topic = String((ch as unknown as { topic?: string }).topic || '');
+    if (topic.includes('household-') && !channelsToRemove.includes(ch)) {
+      channelsToRemove.push(ch);
+    }
+  }
+
+  await Promise.all(
+    channelsToRemove.map((ch) => client.removeChannel(ch).catch(() => {}))
+  );
+}
+
 export function subscribeHouseholdRealtime(
   householdId: string,
   onUpdate: () => void
 ): () => void {
-  if (!householdId?.trim()) return () => {};
+  const cleanId = householdId?.trim();
+  if (!cleanId) return () => {};
   const client = getSupabaseClient();
   if (!client) return () => {};
 
+  // Remove any previous Realtime channel before creating the new subscription
+  if (activeRealtimeChannel) {
+    const staleChannel = activeRealtimeChannel;
+    activeRealtimeChannel = null;
+    void client.removeChannel(staleChannel).catch(() => {});
+  }
+  for (const ch of client.getChannels()) {
+    const topic = String((ch as unknown as { topic?: string }).topic || '');
+    if (topic.includes('household-')) {
+      void client.removeChannel(ch).catch(() => {});
+    }
+  }
+
+  activeRealtimeHouseholdId = cleanId;
+
+  const handleHouseholdRowChange = (payload: {
+    new?: Record<string, unknown>;
+    old?: Record<string, unknown>;
+  }) => {
+    if (activeRealtimeHouseholdId !== cleanId) return;
+    const eventRowId = payload.new?.id ?? payload.old?.id;
+    if (eventRowId !== undefined && eventRowId !== null) {
+      if (String(eventRowId) !== cleanId) return;
+    }
+    onUpdate();
+  };
+
+  const handleChildRowChange = (payload: {
+    new?: Record<string, unknown>;
+    old?: Record<string, unknown>;
+  }) => {
+    if (activeRealtimeHouseholdId !== cleanId) return;
+    const eventHouseholdId =
+      payload.new?.household_id ?? payload.old?.household_id;
+    if (eventHouseholdId !== undefined && eventHouseholdId !== null) {
+      if (String(eventHouseholdId) !== cleanId) return;
+    }
+    onUpdate();
+  };
+
   const channel: RealtimeChannel = client
-    .channel(`household-${householdId}`)
+    .channel(`household-${cleanId}-${Date.now()}`)
     .on(
       'postgres_changes',
       {
         event: '*',
         schema: 'public',
         table: 'households',
-        filter: `id=eq.${householdId}`,
+        filter: `id=eq.${cleanId}`,
       },
-      onUpdate
+      handleHouseholdRowChange
     )
     .on(
       'postgres_changes',
@@ -1841,9 +2084,9 @@ export function subscribeHouseholdRealtime(
         event: '*',
         schema: 'public',
         table: 'items',
-        filter: `household_id=eq.${householdId}`,
+        filter: `household_id=eq.${cleanId}`,
       },
-      onUpdate
+      handleChildRowChange
     )
     .on(
       'postgres_changes',
@@ -1851,9 +2094,9 @@ export function subscribeHouseholdRealtime(
         event: '*',
         schema: 'public',
         table: 'purchase_history',
-        filter: `household_id=eq.${householdId}`,
+        filter: `household_id=eq.${cleanId}`,
       },
-      onUpdate
+      handleChildRowChange
     )
     .on(
       'postgres_changes',
@@ -1861,9 +2104,9 @@ export function subscribeHouseholdRealtime(
         event: '*',
         schema: 'public',
         table: 'price_records',
-        filter: `household_id=eq.${householdId}`,
+        filter: `household_id=eq.${cleanId}`,
       },
-      onUpdate
+      handleChildRowChange
     )
     .on(
       'postgres_changes',
@@ -1871,14 +2114,22 @@ export function subscribeHouseholdRealtime(
         event: '*',
         schema: 'public',
         table: 'ignored_items',
-        filter: `household_id=eq.${householdId}`,
+        filter: `household_id=eq.${cleanId}`,
       },
-      onUpdate
+      handleChildRowChange
     )
     .subscribe();
 
+  activeRealtimeChannel = channel;
+
   return () => {
-    client.removeChannel(channel);
+    if (activeRealtimeHouseholdId === cleanId) {
+      activeRealtimeHouseholdId = null;
+    }
+    if (activeRealtimeChannel === channel) {
+      activeRealtimeChannel = null;
+    }
+    void client.removeChannel(channel).catch(() => {});
   };
 }
 

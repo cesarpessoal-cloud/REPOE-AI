@@ -82,6 +82,7 @@ import { StatusIndicator } from '../components/StatusIndicator';
 
 interface MetricsViewProps {
   currentHouseholdId: string;
+  isLoadingHousehold?: boolean;
   financesScope?: string;
   onChangeFinancesScope?: (scope: string) => void;
   activeHouseholdLabel: string;
@@ -239,6 +240,7 @@ function getPreviousMonthKey(monthKey: string): string {
 
 export function MetricsView({
   currentHouseholdId,
+  isLoadingHousehold = false,
   financesScope: controlledScope,
   onChangeFinancesScope,
   activeHouseholdLabel,
@@ -372,6 +374,13 @@ export function MetricsView({
 
   const loadExternalFinancesScope = useCallback(
     async (targetScope: string) => {
+      if (isLoadingHousehold || !currentHouseholdId) {
+        setRemoteScopedDatasets(null);
+        setUnauthorizedIds([]);
+        setScopeError(null);
+        return;
+      }
+
       if (targetScope === currentHouseholdId) {
         setRemoteScopedDatasets(null);
         setUnauthorizedIds([]);
@@ -404,6 +413,7 @@ export function MetricsView({
 
       const localDatasets: ScopedHouseholdFinanceDataset[] = [];
       const remoteIdsToFetch: string[] = [];
+      const preUnauthorizedIds: string[] = [];
 
       for (const id of allowedIds) {
         if (!supabaseEnabled || id.startsWith('local-')) {
@@ -427,14 +437,19 @@ export function MetricsView({
             });
           }
         } else {
-          // Verify EVERY Supabase house (including currentHouseholdId in Consolidado) against live access_pin
-          remoteIdsToFetch.push(id);
+          const pin = pinsById[id]?.trim();
+          if (!pin) {
+            preUnauthorizedIds.push(id);
+          } else {
+            // Verify EVERY Supabase house (including currentHouseholdId in Consolidado) against live access_pin
+            remoteIdsToFetch.push(id);
+          }
         }
       }
 
       if (remoteIdsToFetch.length === 0) {
         setRemoteScopedDatasets(localDatasets);
-        setUnauthorizedIds([]);
+        setUnauthorizedIds(preUnauthorizedIds);
         setScopeError(null);
         return;
       }
@@ -448,7 +463,9 @@ export function MetricsView({
           pinsById,
         });
 
-        const unauthList = res?.unauthorizedHouseholdIds ?? [];
+        const unauthList = Array.from(
+          new Set([...preUnauthorizedIds, ...(res?.unauthorizedHouseholdIds ?? [])])
+        );
         if (
           unauthList.includes(currentHouseholdId) &&
           onActiveHousePinInvalidated
@@ -492,6 +509,7 @@ export function MetricsView({
       }
     },
     [
+      isLoadingHousehold,
       currentHouseholdId,
       linkedHouseholds,
       activeDataset,
@@ -537,6 +555,9 @@ export function MetricsView({
   };
 
   const effectiveDatasets = useMemo<ScopedHouseholdFinanceDataset[]>(() => {
+    if (isLoadingHousehold) {
+      return [];
+    }
     if (financesScope === currentHouseholdId) {
       return [activeDataset];
     }
@@ -547,7 +568,13 @@ export function MetricsView({
     return remoteScopedDatasets.map((ds) =>
       ds.householdId === currentHouseholdId ? activeDataset : ds
     );
-  }, [financesScope, currentHouseholdId, activeDataset, remoteScopedDatasets]);
+  }, [
+    isLoadingHousehold,
+    financesScope,
+    currentHouseholdId,
+    activeDataset,
+    remoteScopedDatasets,
+  ]);
 
   const isConsolidatedView = financesScope === 'consolidated';
   const showHouseOriginBadge =

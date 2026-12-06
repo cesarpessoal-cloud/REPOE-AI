@@ -61,7 +61,10 @@ import {
   createUniqueHouseholdSeedBundle,
 } from './data/seedData';
 import {
+  authenticateHouseholdForConnect,
+  clearAllHouseholdRealtimeChannels,
   clearHouseholdSessionCredentials,
+  completeHouseholdConnectAndFetchSnapshot,
   DEFAULT_INITIAL_PIN,
   deleteRemoteIgnoredItem,
   deleteRemoteItem,
@@ -72,7 +75,6 @@ import {
   isSupabaseConfigured,
   isValidPersonalFourDigitPin,
   isValidPin,
-  joinOrCreateSupabaseHousehold,
   normalizeInviteCode,
   pinsMatch,
   pushFullStateToSupabase,
@@ -302,15 +304,9 @@ function loadInitialState(): StoredState {
       }
     }
 
+    // On a fresh Supabase session, ALWAYS start with clean empty in-memory arrays
+    // until Supabase validates the household ID + PIN and fetches that household's rows.
     if (activeHouseholdId && savedCreds.code && savedCreds.pin) {
-      const scoped = loadHouseholdScopedStorage(activeHouseholdId);
-      if (scoped) {
-        return hydrateScopedStorageState(scoped, todayISO, {
-          householdId: activeHouseholdId,
-          inviteCode: savedCreds.code,
-          accessPin: savedCreds.pin,
-        });
-      }
       return buildCleanEmptyState('Você', {
         householdId: activeHouseholdId,
         inviteCode: savedCreds.code,
@@ -478,6 +474,14 @@ export default function App() {
   const latestStateRef = useRef<StoredState>(state);
   const syncChainRef = useRef<Promise<void>>(Promise.resolve());
   const householdSessionEpochRef = useRef<number>(0);
+  const initialPendingRemoteLoad = Boolean(
+    isSupabaseConfigured() && state.sync.householdId
+  );
+  const [isLoadingHousehold, setIsLoadingHousehold] = useState<boolean>(
+    initialPendingRemoteLoad
+  );
+  const isLoadingHouseholdRef = useRef<boolean>(initialPendingRemoteLoad);
+  const isHouseholdConfirmedRef = useRef<boolean>(!initialPendingRemoteLoad);
   const [activeTab, setActiveTab] = useState<AppTab>('painel');
 
   // Session gate state
@@ -569,27 +573,29 @@ export default function App() {
     supabaseEnabled && state.sync.householdId
   );
 
-  // Persist strictly to household-prefixed localStorage keys (repoe_fuel_${id}, repoe_maintenances_${id}, repoe_finances_${id}, ...)
+  // Persist strictly to household-prefixed localStorage keys ONLY once the active household is confirmed & loaded
   useEffect(() => {
     latestStateRef.current = state;
     removeLegacyUnscopedStorage();
     if (state.sync.householdId) {
       saveActiveHouseholdId(state.sync.householdId);
-      persistHouseholdScopedStorage(state.sync.householdId, state);
-      if (state.sync.accessPin) {
-        saveHousePin(state.sync.householdId, state.sync.accessPin);
-      }
-      if (state.sync.inviteCode) {
-        setLinkedHouseholds((prev) => {
-          const alreadyLinked = prev.some(
-            (h) => h.id === state.sync.householdId
-          );
-          if (alreadyLinked) return prev;
-          return upsertLinkedHousehold({
-            id: state.sync.householdId!,
-            invite_code: state.sync.inviteCode!,
+      if (!isLoadingHouseholdRef.current && isHouseholdConfirmedRef.current) {
+        persistHouseholdScopedStorage(state.sync.householdId, state);
+        if (state.sync.accessPin) {
+          saveHousePin(state.sync.householdId, state.sync.accessPin);
+        }
+        if (state.sync.inviteCode) {
+          setLinkedHouseholds((prev) => {
+            const alreadyLinked = prev.some(
+              (h) => h.id === state.sync.householdId
+            );
+            if (alreadyLinked) return prev;
+            return upsertLinkedHousehold({
+              id: state.sync.householdId!,
+              invite_code: state.sync.inviteCode!,
+            });
           });
-        });
+        }
       }
       return;
     }
@@ -683,13 +689,24 @@ export default function App() {
       if (
         !skipRemotePush &&
         isSupabaseConfigured() &&
-        enriched.sync.householdId
+        enriched.sync.householdId &&
+        !isLoadingHouseholdRef.current &&
+        isHouseholdConfirmedRef.current
       ) {
         const householdId = enriched.sync.householdId;
+        const pushEpoch = householdSessionEpochRef.current;
         const snapshotToPush = enriched;
         syncChainRef.current = syncChainRef.current
           .catch(() => {})
           .then(async () => {
+            if (
+              householdSessionEpochRef.current !== pushEpoch ||
+              isLoadingHouseholdRef.current ||
+              !isHouseholdConfirmedRef.current ||
+              latestStateRef.current.sync.householdId !== householdId
+            ) {
+              return;
+            }
             try {
               const result = await pushFullStateToSupabase({
                 householdId,
@@ -707,7 +724,10 @@ export default function App() {
                 categories: snapshotToPush.categories,
                 importedReceiptKeys: snapshotToPush.importedReceiptKeys,
               });
-              if (latestStateRef.current.sync.householdId !== householdId) {
+              if (
+                householdSessionEpochRef.current !== pushEpoch ||
+                latestStateRef.current.sync.householdId !== householdId
+              ) {
                 return;
               }
               if (!result.ok) {
@@ -725,7 +745,10 @@ export default function App() {
                 setSyncWarning(result.schemaWarning ?? null);
               }
             } catch (err) {
-              if (latestStateRef.current.sync.householdId !== householdId) {
+              if (
+                householdSessionEpochRef.current !== pushEpoch ||
+                latestStateRef.current.sync.householdId !== householdId
+              ) {
                 return;
               }
               const msg =
@@ -762,6 +785,11 @@ export default function App() {
     (reason: string, suggestedCode?: string | null) => {
       const invalidHouseholdId = latestStateRef.current.sync.householdId;
       householdSessionEpochRef.current += 1;
+      isLoadingHouseholdRef.current = false;
+      setIsLoadingHousehold(false);
+      isHouseholdConfirmedRef.current = false;
+      void clearAllHouseholdRealtimeChannels();
+
       if (invalidHouseholdId) {
         removeHousePin(invalidHouseholdId);
         removeHouseholdScopedStorage(invalidHouseholdId);
@@ -782,14 +810,21 @@ export default function App() {
   const refreshFromRemote = useCallback(async () => {
     const householdId = latestStateRef.current.sync.householdId;
     if (!supabaseEnabled || !householdId) {
+      isLoadingHouseholdRef.current = false;
+      setIsLoadingHousehold(false);
       setSessionStatus((prev) => (prev === 'checking' ? 'ready' : prev));
       return;
     }
 
     const requestEpoch = householdSessionEpochRef.current;
+    const isInitialUnconfirmedLoad = !isHouseholdConfirmedRef.current;
+    if (isInitialUnconfirmedLoad) {
+      isLoadingHouseholdRef.current = true;
+      setIsLoadingHousehold(true);
+    }
     setIsSyncing(true);
     try {
-      // Wait for any pending local write to land before reading back
+      // Wait for any pending local write of the SAME session epoch to land before reading back
       await syncChainRef.current.catch(() => {});
       if (
         householdSessionEpochRef.current !== requestEpoch ||
@@ -818,6 +853,21 @@ export default function App() {
         setSyncError(accessCheck.error);
         const saved = readSavedHouseholdCredentials();
         if (saved.pin) {
+          if (!isHouseholdConfirmedRef.current) {
+            const offlineScoped = loadHouseholdScopedStorage(householdId);
+            if (offlineScoped) {
+              updateLocalState((prev) =>
+                hydrateScopedStorageState(offlineScoped, getTodayISO(), {
+                  ...prev.sync,
+                  householdId,
+                  inviteCode: saved.code || prev.sync.inviteCode,
+                  accessPin: saved.pin,
+                })
+              );
+            }
+          }
+          isLoadingHouseholdRef.current = false;
+          setIsLoadingHousehold(false);
           setSessionStatus(
             isDefaultInitialPin(saved.pin) ? 'pin_change_required' : 'ready'
           );
@@ -875,6 +925,9 @@ export default function App() {
         }
         saveActiveHouseholdId(snapshot.householdId);
 
+        isHouseholdConfirmedRef.current = true;
+        isLoadingHouseholdRef.current = false;
+        setIsLoadingHousehold(false);
         setSyncError(null);
         updateLocalState((prev) => ({
           items: snapshot.items,
@@ -936,6 +989,21 @@ export default function App() {
       setSyncError(msg);
       const saved = readSavedHouseholdCredentials();
       if (saved.pin) {
+        if (!isHouseholdConfirmedRef.current) {
+          const offlineScoped = loadHouseholdScopedStorage(householdId);
+          if (offlineScoped) {
+            updateLocalState((prev) =>
+              hydrateScopedStorageState(offlineScoped, getTodayISO(), {
+                ...prev.sync,
+                householdId,
+                inviteCode: saved.code || prev.sync.inviteCode,
+                accessPin: saved.pin,
+              })
+            );
+          }
+        }
+        isLoadingHouseholdRef.current = false;
+        setIsLoadingHousehold(false);
         setSessionStatus(
           isDefaultInitialPin(saved.pin) ? 'pin_change_required' : 'ready'
         );
@@ -948,26 +1016,41 @@ export default function App() {
     } finally {
       if (householdSessionEpochRef.current === requestEpoch) {
         setIsSyncing(false);
+        if (!isHouseholdConfirmedRef.current) {
+          isLoadingHouseholdRef.current = false;
+          setIsLoadingHousehold(false);
+        }
       }
     }
   }, [supabaseEnabled, updateLocalState, invalidateHouseholdSession]);
 
-  // Pull latest household state on startup and subscribe to Supabase Realtime + focus revalidation
+  // Pull latest household state on startup and subscribe strictly to active household Realtime channel
   useEffect(() => {
-    if (!supabaseEnabled || !state.sync.householdId) {
+    const subscribedId = state.sync.householdId;
+    if (!supabaseEnabled || !subscribedId) {
+      void clearAllHouseholdRealtimeChannels();
       setSessionStatus((prev) => (prev === 'checking' ? 'ready' : prev));
       return;
     }
+
     void refreshFromRemote();
-    const unsubscribe = subscribeHouseholdRealtime(
-      state.sync.householdId,
-      () => {
-        void refreshFromRemote();
+    const unsubscribe = subscribeHouseholdRealtime(subscribedId, () => {
+      if (
+        isLoadingHouseholdRef.current ||
+        !isHouseholdConfirmedRef.current ||
+        latestStateRef.current.sync.householdId !== subscribedId
+      ) {
+        return;
       }
-    );
+      void refreshFromRemote();
+    });
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        !isLoadingHouseholdRef.current &&
+        latestStateRef.current.sync.householdId === subscribedId
+      ) {
         void refreshFromRemote();
       }
     };
@@ -1108,6 +1191,9 @@ export default function App() {
 
     if (!supabaseEnabled) {
       householdSessionEpochRef.current += 1;
+      isLoadingHouseholdRef.current = true;
+      setIsLoadingHousehold(true);
+      isHouseholdConfirmedRef.current = false;
       removeLegacyUnscopedStorage();
       resetTransientUiForHouseholdSwitch();
       updateLocalState(() => buildCleanEmptyState(memberName));
@@ -1124,6 +1210,9 @@ export default function App() {
         label: customLabel,
       });
       setLinkedHouseholds(updatedLinks);
+      isHouseholdConfirmedRef.current = true;
+      isLoadingHouseholdRef.current = false;
+      setIsLoadingHousehold(false);
       updateLocalState(() => ({
         items: uniqueSeed.items,
         extraItems: [],
@@ -1159,22 +1248,48 @@ export default function App() {
       return;
     }
 
-    // Validate/authenticate against Supabase BEFORE clearing the current household state
-    // or writing to repoe_linked_households / localStorage, so a wrong PIN never wipes
-    // the active house nor saves the unauthorized house on this device.
+    // Step 1: Validate invite_code + access_pin ONLY (no data fetched) so a wrong PIN never leaks or saves
     const requestEpochSnapshot = householdSessionEpochRef.current;
     setIsSyncing(true);
     setSyncError(null);
+    let didClearCurrentSession = false;
     try {
+      const auth = await authenticateHouseholdForConnect({
+        inviteCode: code,
+        accessPin: pin,
+        mode: params.mode,
+      });
+
+      if (householdSessionEpochRef.current !== requestEpochSnapshot) {
+        return;
+      }
+
+      if (!auth) {
+        throw new Error(
+          'Não foi possível validar o Código e o PIN no Supabase. Tente novamente.'
+        );
+      }
+
+      // Step 2: Immediately clear ALL in-memory React states & Realtime channels BEFORE fetching household data
+      didClearCurrentSession = true;
+      householdSessionEpochRef.current += 1;
+      const connectEpoch = householdSessionEpochRef.current;
+      isLoadingHouseholdRef.current = true;
+      setIsLoadingHousehold(true);
+      isHouseholdConfirmedRef.current = false;
+      await clearAllHouseholdRealtimeChannels();
+      removeLegacyUnscopedStorage();
+      resetTransientUiForHouseholdSwitch();
+      updateLocalState(() => buildCleanEmptyState(memberName));
+
       const seedBundle =
         params.mode === 'create'
           ? createUniqueHouseholdSeedBundle(todayISO)
           : null;
 
-      const snapshot = await joinOrCreateSupabaseHousehold({
-        inviteCode: code,
-        accessPin: pin,
-        mode: params.mode,
+      // Step 3: Fetch/create the authenticated household snapshot strictly filtered by household_id
+      const snapshot = await completeHouseholdConnectAndFetchSnapshot({
+        auth,
         memberName,
         localItems: seedBundle ? seedBundle.items : [],
         localExtraItems: [],
@@ -1192,21 +1307,15 @@ export default function App() {
         localImportedReceiptKeys: [],
       });
 
-      if (householdSessionEpochRef.current !== requestEpochSnapshot) {
+      if (householdSessionEpochRef.current !== connectEpoch) {
         return;
       }
 
       if (!snapshot) {
         throw new Error(
-          'Não foi possível validar o Código e o PIN no Supabase. Tente novamente.'
+          'Não foi possível carregar os dados da casa no Supabase. Tente novamente.'
         );
       }
-
-      // Now that access is verified (or created), bump epoch and isolate memory/storage cleanly
-      householdSessionEpochRef.current += 1;
-      removeLegacyUnscopedStorage();
-      resetTransientUiForHouseholdSwitch();
-      updateLocalState(() => buildCleanEmptyState(memberName));
 
       const verifiedPin = snapshot.accessPin ?? pin;
       saveActiveHouseholdId(snapshot.householdId);
@@ -1220,7 +1329,11 @@ export default function App() {
         })
       );
 
-      // Populate strictly from the single fetched household row; zero fallback/merge with prev
+      // Step 4: Mark confirmed BEFORE hydrating state so persistence/sync works strictly for the new house
+      isHouseholdConfirmedRef.current = true;
+      isLoadingHouseholdRef.current = false;
+      setIsLoadingHousehold(false);
+
       updateLocalState(() => ({
         items: snapshot.items,
         extraItems: snapshot.extraItems,
@@ -1290,6 +1403,16 @@ export default function App() {
           ? err.message
           : 'Erro ao conectar à casa compartilhada no Supabase.';
       console.error('[Repõe Aí / Sync] Erro ao conectar casa:', msg);
+      if (didClearCurrentSession) {
+        isLoadingHouseholdRef.current = false;
+        setIsLoadingHousehold(false);
+        isHouseholdConfirmedRef.current = false;
+        clearHouseholdSessionCredentials();
+        saveActiveHouseholdId(null);
+        setLoginPromptCode(code);
+        setLoginReasonMessage(msg);
+        setSessionStatus('login_required');
+      }
       setSyncError(msg);
       throw err;
     } finally {
@@ -1312,16 +1435,27 @@ export default function App() {
       const memberName = latestStateRef.current.sync.memberName || 'Você';
       householdSessionEpochRef.current += 1;
       const switchEpoch = householdSessionEpochRef.current;
+      isLoadingHouseholdRef.current = true;
+      setIsLoadingHousehold(true);
+      isHouseholdConfirmedRef.current = false;
+
       removeLegacyUnscopedStorage();
       resetTransientUiForHouseholdSwitch();
 
-      // Zero in-memory React state immediately to guarantee zero cross-household bleed
+      // Zero in-memory React state & close previous Realtime channel immediately before loading target house
       updateLocalState(() => buildCleanEmptyState(memberName));
+      await clearAllHouseholdRealtimeChannels();
+
+      if (householdSessionEpochRef.current !== switchEpoch) {
+        return;
+      }
 
       const savedPin = readHousePin(target.id);
 
       if (supabaseEnabled && !target.id.startsWith('local-')) {
         if (!savedPin) {
+          isLoadingHouseholdRef.current = false;
+          setIsLoadingHousehold(false);
           clearHouseholdSessionCredentials();
           saveActiveHouseholdId(null);
           setLoginPromptCode(target.invite_code);
@@ -1342,6 +1476,8 @@ export default function App() {
           }
 
           if (accessCheck.status === 'not_found') {
+            isLoadingHouseholdRef.current = false;
+            setIsLoadingHousehold(false);
             removeHousePin(target.id);
             removeHouseholdScopedStorage(target.id);
             clearHouseholdSessionCredentials();
@@ -1355,6 +1491,8 @@ export default function App() {
           }
 
           if (accessCheck.status !== 'ok') {
+            isLoadingHouseholdRef.current = false;
+            setIsLoadingHousehold(false);
             clearHouseholdSessionCredentials();
             saveActiveHouseholdId(null);
             setLoginPromptCode(target.invite_code);
@@ -1369,6 +1507,8 @@ export default function App() {
             !accessCheck.accessPin ||
             !pinsMatch(accessCheck.accessPin, savedPin)
           ) {
+            isLoadingHouseholdRef.current = false;
+            setIsLoadingHousehold(false);
             // Owner changed the PIN on another device: purge stale PIN/cache and demand new PIN
             removeHousePin(target.id);
             removeHouseholdScopedStorage(target.id);
@@ -1382,7 +1522,7 @@ export default function App() {
             return;
           }
 
-          // Supabase confirmed the PIN matches: activate household and let refreshFromRemote load fresh snapshot
+          // Supabase confirmed PIN: keep isLoadingHousehold=true & isHouseholdConfirmed=false until refreshFromRemote loads snapshot
           saveActiveHouseholdId(target.id);
           saveHouseholdSessionCredentials(target.invite_code, savedPin);
           setFinancesScope(target.id);
@@ -1408,6 +1548,9 @@ export default function App() {
         saveHouseholdSessionCredentials(target.invite_code, savedPin);
       }
       setFinancesScope(target.id);
+      isHouseholdConfirmedRef.current = true;
+      isLoadingHouseholdRef.current = false;
+      setIsLoadingHousehold(false);
       const localScoped = loadHouseholdScopedStorage(target.id);
       if (localScoped) {
         updateLocalState(() =>
@@ -1563,6 +1706,10 @@ export default function App() {
   const handleDisconnectHousehold = () => {
     const memberName = latestStateRef.current.sync.memberName || 'Você';
     householdSessionEpochRef.current += 1;
+    isLoadingHouseholdRef.current = false;
+    setIsLoadingHousehold(false);
+    isHouseholdConfirmedRef.current = false;
+    void clearAllHouseholdRealtimeChannels();
     clearActiveHouseholdSessionOnly();
     resetTransientUiForHouseholdSwitch();
     updateLocalState(() => buildCleanEmptyState(memberName));
@@ -1848,7 +1995,12 @@ export default function App() {
       };
     });
 
-    if (supabaseEnabled && householdId) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
       deleteRemoteItem(householdId, itemId, memberName).catch(() => {});
     }
 
@@ -1896,7 +2048,12 @@ export default function App() {
       };
     });
 
-    if (supabaseEnabled && householdId) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
       deleteRemoteItem(householdId, item.id, memberName).catch(() => {});
     }
 
@@ -1941,7 +2098,12 @@ export default function App() {
       items: [restoredItem, ...prev.items],
     }));
 
-    if (supabaseEnabled && householdId) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
       deleteRemoteIgnoredItem(householdId, ignoredId, memberName).catch(() => {});
     }
 
@@ -2891,10 +3053,22 @@ export default function App() {
       };
     });
 
-    if (supabaseEnabled && householdId) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
+      const delEpoch = householdSessionEpochRef.current;
       syncChainRef.current = syncChainRef.current
         .catch(() => {})
         .then(async () => {
+          if (
+            householdSessionEpochRef.current !== delEpoch ||
+            latestStateRef.current.sync.householdId !== householdId
+          ) {
+            return;
+          }
           const res = await deleteRemotePriceRecord(
             householdId,
             priceRecordId,
@@ -3028,10 +3202,23 @@ export default function App() {
       };
     });
 
-    if (supabaseEnabled && householdId && payload.priceRecordIds.length > 0) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      payload.priceRecordIds.length > 0 &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
+      const delEpoch = householdSessionEpochRef.current;
       syncChainRef.current = syncChainRef.current
         .catch(() => {})
         .then(async () => {
+          if (
+            householdSessionEpochRef.current !== delEpoch ||
+            latestStateRef.current.sync.householdId !== householdId
+          ) {
+            return;
+          }
           for (const prId of payload.priceRecordIds) {
             await deleteRemotePriceRecord(householdId, prId, memberName);
           }
@@ -3087,10 +3274,22 @@ export default function App() {
       }),
     }));
 
-    if (supabaseEnabled && householdId) {
+    if (
+      supabaseEnabled &&
+      householdId &&
+      !isLoadingHouseholdRef.current &&
+      isHouseholdConfirmedRef.current
+    ) {
+      const delEpoch = householdSessionEpochRef.current;
       syncChainRef.current = syncChainRef.current
         .catch(() => {})
         .then(async () => {
+          if (
+            householdSessionEpochRef.current !== delEpoch ||
+            latestStateRef.current.sync.householdId !== householdId
+          ) {
+            return;
+          }
           const res = await deleteRemotePurchaseHistoryRecord(
             householdId,
             historyId,
@@ -3364,12 +3563,32 @@ export default function App() {
 
   const handleResetDemo = () => {
     const today = getTodayISO();
-    const seedItems = createSeedItems(today);
+    const uniqueSuffix = `${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}`;
+    const itemIdMap = new Map<string, string>();
+    const seedItems = createSeedItems(today).map((item) => {
+      const nextId = `${item.id}-${uniqueSuffix}`;
+      itemIdMap.set(item.id, nextId);
+      return {
+        ...item,
+        id: nextId,
+        history: item.history.map((h) => ({
+          ...h,
+          id: `${h.id}-${uniqueSuffix}`,
+        })),
+      };
+    });
+    const seedPrices = createSeedPriceRecords(today).map((pr) => ({
+      ...pr,
+      id: `${pr.id}-${uniqueSuffix}`,
+      itemId: itemIdMap.get(pr.itemId) || pr.itemId,
+    }));
     commitState((prev) => ({
       ...prev,
       items: seedItems,
       extraItems: [],
-      priceRecords: createSeedPriceRecords(today),
+      priceRecords: seedPrices,
       ignoredItems: [],
       casualExpenses: [],
       fuelRecords: [],
@@ -3887,6 +4106,7 @@ export default function App() {
           <MetricsView
             key={activeHouseholdScopeId}
             currentHouseholdId={activeHouseholdScopeId}
+            isLoadingHousehold={isLoadingHousehold}
             financesScope={financesScope}
             onChangeFinancesScope={setFinancesScope}
             activeHouseholdLabel={
