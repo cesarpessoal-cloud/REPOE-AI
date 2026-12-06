@@ -451,7 +451,7 @@ export function SuperAdminModal({
     <BottomSheet
       open={open}
       onClose={handleClose}
-      maxWidthClass="md:max-w-3xl"
+      maxWidthClass="max-w-4xl w-full"
       title="Painel Super Admin"
       subtitle={
         unlockedSecret
@@ -775,45 +775,51 @@ export function SuperAdminModal({
 
                 return (
                   <li key={house.id} className="p-4 space-y-3">
-                    {/* Primary Row */}
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="font-mono text-sm sm:text-base font-extrabold tracking-wide text-slate-900">
-                            {house.inviteCode || '(sem código)'}
+                    {/* Two-row Card Layout */}
+                    <div className="flex flex-col gap-3">
+                      {/* Top Row: Code, Badge, UUID & Horizontal Summary */}
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="font-mono text-sm sm:text-base font-extrabold tracking-wide text-slate-900 whitespace-nowrap">
+                              {house.inviteCode || '(sem código)'}
+                            </span>
+                            {isProtected && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                                <Lock className="w-3 h-3 text-slate-500" />
+                                <span>Protegida</span>
+                              </span>
+                            )}
+                            {isCurrentSession && (
+                              <span className="text-[11px] font-semibold text-[#059669] whitespace-nowrap">
+                                • Sessão atual
+                              </span>
+                            )}
+                          </div>
+
+                          <span
+                            title={house.id}
+                            className="text-[11px] font-mono text-slate-500 whitespace-nowrap truncate max-w-full"
+                          >
+                            ID: {house.id}
                           </span>
-                          {isProtected && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
-                              <Lock className="w-3 h-3 text-slate-500" />
-                              <span>Protegida</span>
-                            </span>
-                          )}
-                          {isCurrentSession && (
-                            <span className="text-[11px] font-semibold text-[#059669]">
-                              · Sessão atual
-                            </span>
-                          )}
                         </div>
 
-                        <p className="text-[11px] font-mono text-slate-500 break-all">
-                          ID: {house.id}
-                        </p>
-
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
-                          <span className="font-mono tabular-nums">
+                          <span className="font-mono tabular-nums whitespace-nowrap">
                             {house.itemsCount}{' '}
                             {house.itemsCount === 1 ? 'item' : 'itens'}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
+                          <span aria-hidden="true">•</span>
+                          <span className="font-mono tabular-nums whitespace-nowrap">
                             {house.purchaseHistoryCount}{' '}
                             {house.purchaseHistoryCount === 1
                               ? 'histórico'
                               : 'históricos'}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Atualizado:{' '}
+                          <span aria-hidden="true">•</span>
+                          <span className="whitespace-nowrap">
+                            Atualizado em{' '}
                             <span className="font-mono tabular-nums">
                               {formatTimestamp(house.lastUpdatedAt)}
                             </span>
@@ -824,20 +830,20 @@ export function SuperAdminModal({
                         </div>
                       </div>
 
-                      {/* Row Actions */}
-                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {/* Bottom Row: Action Buttons Bar */}
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() =>
                             setExpandedHouseholdId(isExpanded ? null : house.id)
                           }
-                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                          className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                             isExpanded
                               ? 'bg-slate-900 text-white border-slate-900'
                               : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                           }`}
                         >
-                          <Users className="w-3.5 h-3.5" />
+                          <Users className="w-3.5 h-3.5 shrink-0" />
                           <span>
                             Membros ({house.members.length})
                           </span>
@@ -846,7 +852,7 @@ export function SuperAdminModal({
                         <button
                           type="button"
                           onClick={() => void handleCopyHouseInvite(house)}
-                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                          className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                             copiedInviteHouseId === house.id
                               ? 'border-emerald-300 bg-emerald-50 text-[#059669]'
                               : 'border-emerald-200 bg-emerald-50/60 text-[#059669] hover:bg-emerald-100'
@@ -854,12 +860,12 @@ export function SuperAdminModal({
                         >
                           {copiedInviteHouseId === house.id ? (
                             <>
-                              <Check className="w-3.5 h-3.5" />
+                              <Check className="w-3.5 h-3.5 shrink-0" />
                               <span>Convite copiado!</span>
                             </>
                           ) : (
                             <>
-                              <Share2 className="w-3.5 h-3.5" />
+                              <Share2 className="w-3.5 h-3.5 shrink-0" />
                               <span>Copiar Convite</span>
                             </>
                           )}
@@ -879,9 +885,9 @@ export function SuperAdminModal({
                                   }
                             )
                           }
-                          className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-50 whitespace-nowrap"
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50 whitespace-nowrap"
                         >
-                          <Pencil className="w-3.5 h-3.5" />
+                          <Pencil className="w-3.5 h-3.5 shrink-0" />
                           <span>Editar Código</span>
                         </button>
 
@@ -901,16 +907,16 @@ export function SuperAdminModal({
                                 : { kind: 'reset', householdId: house.id }
                             );
                           }}
-                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap ${
+                          className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap ${
                             isProtected
                               ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
                               : 'border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100'
                           }`}
                         >
                           {isProtected ? (
-                            <Lock className="w-3.5 h-3.5" />
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
                           ) : (
-                            <RotateCcw className="w-3.5 h-3.5" />
+                            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                           )}
                           <span>Resetar Dados</span>
                         </button>
@@ -935,16 +941,16 @@ export function SuperAdminModal({
                                   }
                             );
                           }}
-                          className={`min-h-[36px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap ${
+                          className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap ${
                             isProtected
                               ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
                               : 'border-red-200 bg-red-50 text-[#DC2626] hover:bg-red-100'
                           }`}
                         >
                           {isProtected ? (
-                            <Lock className="w-3.5 h-3.5" />
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
                           ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
                           )}
                           <span>Excluir Casa</span>
                         </button>

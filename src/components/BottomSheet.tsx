@@ -39,7 +39,7 @@ export function BottomSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-zinc-950/50 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-end md:items-center justify-center md:p-4 bg-zinc-950/50 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-labelledby="sheet-title"
