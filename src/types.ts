@@ -116,6 +116,7 @@ export interface Vehicle {
   id: string;
   name: string;
   plate?: string;
+  year?: string;
   odometerKm?: number;
 }
 
@@ -202,6 +203,32 @@ export interface HouseholdSyncState {
   memberName: string;
   lastUpdatedBy: string | null;
   lastUpdatedAt: string | null;
+}
+
+export interface LinkedHousehold {
+  id: string;
+  invite_code: string;
+  label: string;
+}
+
+export interface HouseholdMember {
+  id: string;
+  name: string;
+  joinedAt?: string | null;
+  lastSeenAt?: string | null;
+  role?: string | null;
+  source?: 'members' | 'profiles';
+}
+
+export interface AdminHouseholdSummary {
+  id: string;
+  inviteCode: string;
+  lastUpdatedAt: string | null;
+  lastUpdatedBy: string | null;
+  createdAt: string | null;
+  itemsCount: number;
+  purchaseHistoryCount: number;
+  members: HouseholdMember[];
 }
 
 export interface ImportedReceiptEntry {

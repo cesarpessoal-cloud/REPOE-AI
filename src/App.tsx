@@ -2,9 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   Car,
+  Check,
+  ChevronDown,
   Cloud,
   HardDrive,
+  Home,
+  KeyRound,
   LayoutGrid,
+  LogIn,
   Package,
   Plus,
   ShoppingCart,
@@ -24,6 +29,7 @@ import {
   HouseholdSyncState,
   IgnoredItem,
   ImportedReceiptEntry,
+  LinkedHousehold,
   MaintenanceType,
   NfceReceiptDraft,
   PantryItem,
@@ -50,20 +56,21 @@ import {
   resolveReceiptIdentity,
 } from './utils/nfce';
 import {
-  createDefaultVehicles,
-  createSeedFuelRecords,
-  createSeedFuelReferencePrices,
   createSeedItems,
   createSeedPriceRecords,
+  createUniqueHouseholdSeedBundle,
 } from './data/seedData';
 import {
   clearHouseholdSessionCredentials,
+  DEFAULT_INITIAL_PIN,
   deleteRemoteIgnoredItem,
   deleteRemoteItem,
   deleteRemotePriceRecord,
   deleteRemotePurchaseHistoryRecord,
   fetchHouseholdSnapshot,
+  isDefaultInitialPin,
   isSupabaseConfigured,
+  isValidPersonalFourDigitPin,
   isValidPin,
   joinOrCreateSupabaseHousehold,
   normalizeInviteCode,
@@ -85,9 +92,11 @@ import { RestockModal } from './components/RestockModal';
 import { ItemFormModal, ItemFormValues } from './components/ItemFormModal';
 import { ItemDetailModal } from './components/ItemDetailModal';
 import { BackupModal } from './components/BackupModal';
+import { ForcePinChangeModal } from './components/ForcePinChangeModal';
 import { HouseholdLoginScreen } from './components/HouseholdLoginScreen';
 import { HouseholdSyncModal } from './components/HouseholdSyncModal';
 import { NfceScannerModal } from './components/NfceScannerModal';
+import { AdminMutationEvent, SuperAdminModal } from './components/SuperAdminModal';
 import { OfflineBanner, PWAInstallBanner } from './components/PWAInstallPrompt';
 import {
   getNotificationStatus,
@@ -103,8 +112,25 @@ import {
   suggestNextMaintenanceDue,
 } from './utils/vehicles';
 
-const STORAGE_KEY = 'repoe-ai:state:v1';
-const LEGACY_STORAGE_KEY = 'despensa-viva:state:v1';
+import {
+  clearActiveHouseholdSessionOnly,
+  clearAllHouseholdScopedStorage,
+  isLocalModeOptedIn,
+  loadHouseholdScopedStorage,
+  persistHouseholdScopedStorage,
+  readActiveHouseholdId,
+  readHousePin,
+  readLinkedHouseholds,
+  removeHousePin,
+  removeHouseholdScopedStorage,
+  removeLegacyUnscopedStorage,
+  removeLinkedHousehold,
+  renameLinkedHousehold,
+  saveActiveHouseholdId,
+  saveHousePin,
+  setLocalModeOptIn,
+  upsertLinkedHousehold,
+} from './utils/householdStorage';
 
 interface StoredState {
   items: PantryItem[];
@@ -130,8 +156,42 @@ interface ToastState {
   undoSnapshot?: StoredState;
 }
 
-function loadInitialState(): StoredState {
-  const todayISO = getTodayISO();
+function buildCleanEmptyState(
+  memberName: string,
+  syncOverrides?: Partial<HouseholdSyncState>
+): StoredState {
+  return {
+    items: [],
+    extraItems: [],
+    priceRecords: [],
+    ignoredItems: [],
+    casualExpenses: [],
+    fuelRecords: [],
+    fuelReferencePrices: {},
+    vehicles: [],
+    vehicleMaintenances: [],
+    vehicleDocuments: [],
+    categories: mergeAvailableCategories([]),
+    importedReceiptKeys: [],
+    checkedPantryIds: [],
+    pantryQuantities: {},
+    sync: {
+      inviteCode: null,
+      householdId: null,
+      accessPin: null,
+      memberName: memberName.trim() || 'Você',
+      lastUpdatedBy: null,
+      lastUpdatedAt: null,
+      ...syncOverrides,
+    },
+  };
+}
+
+function hydrateScopedStorageState(
+  parsed: Partial<StoredState>,
+  todayISO: string,
+  syncOverrides?: Partial<HouseholdSyncState>
+): StoredState {
   const defaultSync: HouseholdSyncState = {
     inviteCode: null,
     householdId: null,
@@ -141,131 +201,200 @@ function loadInitialState(): StoredState {
     lastUpdatedAt: null,
   };
 
-  try {
-    const raw =
-      localStorage.getItem(STORAGE_KEY) ||
-      localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<StoredState>;
-      if (Array.isArray(parsed.items) && parsed.items.length > 0) {
-        const resolvedPrices =
-          Array.isArray(parsed.priceRecords) && parsed.priceRecords.length > 0
-            ? parsed.priceRecords
-            : createSeedPriceRecords(todayISO);
+  const resolvedPrices = Array.isArray(parsed.priceRecords)
+    ? parsed.priceRecords
+    : [];
+  const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
 
-        const hydratedItems = parsed.items.map((item) => {
-          if (
-            item.referencePrice !== undefined ||
-            item.lastPaidPrice !== undefined
-          ) {
-            return item;
-          }
-          const recs = resolvedPrices
-            .filter((r) => r.itemId === item.id && r.unitPrice > 0)
-            .sort((a, b) => a.date.localeCompare(b.date));
-          if (recs.length === 0) return item;
-          const minPrice = Math.min(...recs.map((r) => r.unitPrice));
-          const latestPrice = recs[recs.length - 1].unitPrice;
-          return {
-            ...item,
-            referencePrice: minPrice,
-            lastPaidPrice: latestPrice,
-          };
-        });
+  const hydratedItems = rawItems.map((item) => {
+    if (
+      item.referencePrice !== undefined ||
+      item.lastPaidPrice !== undefined
+    ) {
+      return item;
+    }
+    const recs = resolvedPrices
+      .filter((r) => r.itemId === item.id && r.unitPrice > 0)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (recs.length === 0) return item;
+    const minPrice = Math.min(...recs.map((r) => r.unitPrice));
+    const latestPrice = recs[recs.length - 1].unitPrice;
+    return {
+      ...item,
+      referencePrice: minPrice,
+      lastPaidPrice: latestPrice,
+    };
+  });
 
-        const defaultFuelRefs = createSeedFuelReferencePrices();
-        const parsedFuelRefs =
-          parsed.fuelReferencePrices &&
-          typeof parsed.fuelReferencePrices === 'object'
-            ? { ...defaultFuelRefs, ...parsed.fuelReferencePrices }
-            : defaultFuelRefs;
+  const parsedExtras = Array.isArray(parsed.extraItems)
+    ? parsed.extraItems
+    : [];
+  const parsedIgnored = Array.isArray(parsed.ignoredItems)
+    ? parsed.ignoredItems
+    : [];
+  const parsedCasual = Array.isArray(parsed.casualExpenses)
+    ? parsed.casualExpenses
+    : [];
+  const rawSync =
+    parsed.sync && typeof parsed.sync === 'object'
+      ? { ...defaultSync, ...parsed.sync }
+      : defaultSync;
 
-        const parsedExtras = Array.isArray(parsed.extraItems)
-          ? parsed.extraItems
-          : [];
-        const parsedIgnored = Array.isArray(parsed.ignoredItems)
-          ? parsed.ignoredItems
-          : [];
-        const parsedCasual = Array.isArray(parsed.casualExpenses)
-          ? parsed.casualExpenses
-          : [];
+  void todayISO;
 
-        const savedCreds = readSavedHouseholdCredentials();
-        const rawSync =
-          parsed.sync && typeof parsed.sync === 'object'
-            ? { ...defaultSync, ...parsed.sync }
-            : defaultSync;
+  return {
+    items: hydratedItems,
+    extraItems: parsedExtras,
+    priceRecords: resolvedPrices,
+    ignoredItems: parsedIgnored,
+    casualExpenses: parsedCasual,
+    fuelRecords: Array.isArray(parsed.fuelRecords) ? parsed.fuelRecords : [],
+    fuelReferencePrices:
+      parsed.fuelReferencePrices &&
+      typeof parsed.fuelReferencePrices === 'object'
+        ? parsed.fuelReferencePrices
+        : {},
+    vehicles: Array.isArray(parsed.vehicles) ? parsed.vehicles : [],
+    vehicleMaintenances: Array.isArray(parsed.vehicleMaintenances)
+      ? parsed.vehicleMaintenances
+      : [],
+    vehicleDocuments: Array.isArray(parsed.vehicleDocuments)
+      ? parsed.vehicleDocuments
+      : [],
+    categories: mergeAvailableCategories(
+      Array.isArray(parsed.categories) ? parsed.categories : [],
+      hydratedItems.map((i) => i.category),
+      parsedExtras.map((e) => e.category),
+      parsedCasual.map((c) => c.category),
+      parsedIgnored.map((ig) => ig.category)
+    ),
+    importedReceiptKeys: Array.isArray(parsed.importedReceiptKeys)
+      ? parsed.importedReceiptKeys
+      : [],
+    checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
+      ? parsed.checkedPantryIds
+      : [],
+    pantryQuantities:
+      parsed.pantryQuantities && typeof parsed.pantryQuantities === 'object'
+        ? parsed.pantryQuantities
+        : {},
+    sync: {
+      ...rawSync,
+      ...syncOverrides,
+    },
+  };
+}
 
-        const resolvedInviteCode = savedCreds.code || rawSync.inviteCode;
-        const resolvedPin = savedCreds.pin;
+function loadInitialState(): StoredState {
+  const todayISO = getTodayISO();
+  const supabaseEnabled = isSupabaseConfigured();
+  const savedCreds = readSavedHouseholdCredentials();
+  let activeHouseholdId = readActiveHouseholdId();
 
-        return {
-          items: hydratedItems,
-          extraItems: parsedExtras,
-          priceRecords: resolvedPrices,
-          ignoredItems: parsedIgnored,
-          casualExpenses: parsedCasual,
-          fuelRecords: Array.isArray(parsed.fuelRecords)
-            ? parsed.fuelRecords
-            : createSeedFuelRecords(todayISO),
-          fuelReferencePrices: parsedFuelRefs,
-          vehicles:
-            Array.isArray(parsed.vehicles) && parsed.vehicles.length > 0
-              ? parsed.vehicles
-              : createDefaultVehicles(),
-          vehicleMaintenances: Array.isArray(parsed.vehicleMaintenances)
-            ? parsed.vehicleMaintenances
-            : [],
-          vehicleDocuments: Array.isArray(parsed.vehicleDocuments)
-            ? parsed.vehicleDocuments
-            : [],
-          categories: mergeAvailableCategories(
-            Array.isArray(parsed.categories) ? parsed.categories : [],
-            hydratedItems.map((i) => i.category),
-            parsedExtras.map((e) => e.category),
-            parsedCasual.map((c) => c.category),
-            parsedIgnored.map((ig) => ig.category)
-          ),
-          importedReceiptKeys: Array.isArray(parsed.importedReceiptKeys)
-            ? parsed.importedReceiptKeys
-            : [],
-          checkedPantryIds: Array.isArray(parsed.checkedPantryIds)
-            ? parsed.checkedPantryIds
-            : [],
-          pantryQuantities:
-            parsed.pantryQuantities && typeof parsed.pantryQuantities === 'object'
-              ? parsed.pantryQuantities
-              : {},
-          sync: {
-            ...rawSync,
-            inviteCode: resolvedInviteCode,
-            accessPin: resolvedPin,
-          },
-        };
+  if (supabaseEnabled) {
+    if (!activeHouseholdId && savedCreds.code && savedCreds.pin) {
+      const matchedLinked = readLinkedHouseholds().find(
+        (h) => h.invite_code === savedCreds.code && !h.id.startsWith('local-')
+      );
+      if (matchedLinked) {
+        activeHouseholdId = matchedLinked.id;
+        saveActiveHouseholdId(matchedLinked.id);
       }
     }
-  } catch {
-    // Fallback to seed data
+
+    if (activeHouseholdId && savedCreds.code && savedCreds.pin) {
+      const scoped = loadHouseholdScopedStorage(activeHouseholdId);
+      if (scoped) {
+        return hydrateScopedStorageState(scoped, todayISO, {
+          householdId: activeHouseholdId,
+          inviteCode: savedCreds.code,
+          accessPin: savedCreds.pin,
+        });
+      }
+      return buildCleanEmptyState('Você', {
+        householdId: activeHouseholdId,
+        inviteCode: savedCreds.code,
+        accessPin: savedCreds.pin,
+      });
+    }
+
+    if (isLocalModeOptedIn()) {
+      const localScope = savedCreds.code ? `local-${savedCreds.code}` : 'local';
+      const localScoped = loadHouseholdScopedStorage(localScope);
+      if (localScoped) {
+        return hydrateScopedStorageState(localScoped, todayISO, {
+          householdId: null,
+          inviteCode: savedCreds.code,
+          accessPin: savedCreds.pin,
+        });
+      }
+      const seedItems = createSeedItems(todayISO);
+      return {
+        items: seedItems,
+        extraItems: [],
+        priceRecords: createSeedPriceRecords(todayISO),
+        ignoredItems: [],
+        casualExpenses: [],
+        fuelRecords: [],
+        fuelReferencePrices: {},
+        vehicles: [],
+        vehicleMaintenances: [],
+        vehicleDocuments: [],
+        categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
+        importedReceiptKeys: [],
+        checkedPantryIds: [],
+        pantryQuantities: {},
+        sync: {
+          inviteCode: savedCreds.code,
+          householdId: null,
+          accessPin: savedCreds.pin,
+          memberName: 'Você',
+          lastUpdatedBy: null,
+          lastUpdatedAt: null,
+        },
+      };
+    }
+
+    // No valid active Supabase household session and local mode not chosen:
+    // clear active session & unscoped legacy keys while preserving linked houses for multi-house switcher.
+    clearActiveHouseholdSessionOnly();
+    return buildCleanEmptyState('Você');
+  }
+
+  // Offline mode (Supabase env not configured): strictly use 'local' scoped storage
+  const localScoped = loadHouseholdScopedStorage('local');
+  if (localScoped) {
+    return hydrateScopedStorageState(localScoped, todayISO, {
+      householdId: null,
+      inviteCode: savedCreds.code,
+      accessPin: savedCreds.pin,
+    });
   }
 
   const seedItems = createSeedItems(todayISO);
-
   return {
     items: seedItems,
     extraItems: [],
     priceRecords: createSeedPriceRecords(todayISO),
     ignoredItems: [],
     casualExpenses: [],
-    fuelRecords: createSeedFuelRecords(todayISO),
-    fuelReferencePrices: createSeedFuelReferencePrices(),
-    vehicles: createDefaultVehicles(),
+    fuelRecords: [],
+    fuelReferencePrices: {},
+    vehicles: [],
     vehicleMaintenances: [],
     vehicleDocuments: [],
     categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
     importedReceiptKeys: [],
     checkedPantryIds: [],
     pantryQuantities: {},
-    sync: defaultSync,
+    sync: {
+      inviteCode: savedCreds.code,
+      householdId: null,
+      accessPin: savedCreds.pin,
+      memberName: 'Você',
+      lastUpdatedBy: null,
+      lastUpdatedAt: null,
+    },
   };
 }
 
@@ -273,6 +402,10 @@ function generateId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random()
     .toString(36)
     .slice(2, 7)}`;
+}
+
+function clearAllLocalHouseholdStorage(): void {
+  clearAllHouseholdScopedStorage();
 }
 
 function pruneImportedReceiptKeysByDeletedRecord(
@@ -339,36 +472,80 @@ function pruneImportedReceiptKeysByDeletedRecord(
 
 export default function App() {
   const [state, setState] = useState<StoredState>(() => loadInitialState());
+  const [linkedHouseholds, setLinkedHouseholds] = useState<LinkedHousehold[]>(
+    () => readLinkedHouseholds()
+  );
   const latestStateRef = useRef<StoredState>(state);
   const syncChainRef = useRef<Promise<void>>(Promise.resolve());
+  const householdSessionEpochRef = useRef<number>(0);
   const [activeTab, setActiveTab] = useState<AppTab>('painel');
 
   // Session gate state
   const [sessionStatus, setSessionStatus] = useState<
-    'checking' | 'ready' | 'login_required'
-  >(() =>
-    isSupabaseConfigured() && Boolean(state.sync.householdId)
-      ? 'checking'
-      : 'ready'
-  );
+    'checking' | 'ready' | 'login_required' | 'pin_change_required'
+  >(() => {
+    if (!isSupabaseConfigured()) {
+      return isDefaultInitialPin(state.sync.accessPin)
+        ? 'pin_change_required'
+        : 'ready';
+    }
+    if (state.sync.householdId) return 'checking';
+    return isLocalModeOptedIn()
+      ? isDefaultInitialPin(state.sync.accessPin)
+        ? 'pin_change_required'
+        : 'ready'
+      : 'login_required';
+  });
   const [loginReasonMessage, setLoginReasonMessage] = useState<string | null>(
     null
   );
   const [loginPromptCode, setLoginPromptCode] = useState<string | null>(null);
 
-  // Modals
+  // Modals & header quick switcher
   const [restockTarget, setRestockTarget] = useState<PantryItem | null>(null);
   const [detailTarget, setDetailTarget] = useState<PantryItem | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<PantryItem | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [syncInitialAddMode, setSyncInitialAddMode] = useState<
+    'join' | 'create' | null
+  >(null);
+  const [headerSwitcherOpen, setHeaderSwitcherOpen] = useState(false);
+  const mobileSwitcherRef = useRef<HTMLDivElement>(null);
+  const desktopSwitcherRef = useRef<HTMLDivElement>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [focusedReceiptEntry, setFocusedReceiptEntry] =
     useState<ImportedReceiptEntry | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!headerSwitcherOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        mobileSwitcherRef.current?.contains(target) ||
+        desktopSwitcherRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setHeaderSwitcherOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHeaderSwitcherOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [headerSwitcherOpen]);
 
   // Toast feedback
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -380,15 +557,47 @@ export default function App() {
     supabaseEnabled && state.sync.householdId
   );
 
-  // Persist to localStorage
+  // Persist strictly to household-prefixed localStorage keys (repoe_fuel_${id}, repoe_maintenances_${id}, repoe_finances_${id}, ...)
   useEffect(() => {
     latestStateRef.current = state;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
+    removeLegacyUnscopedStorage();
+    if (state.sync.householdId) {
+      saveActiveHouseholdId(state.sync.householdId);
+      persistHouseholdScopedStorage(state.sync.householdId, state);
+      if (state.sync.accessPin) {
+        saveHousePin(state.sync.householdId, state.sync.accessPin);
+      }
+      if (state.sync.inviteCode) {
+        setLinkedHouseholds((prev) => {
+          const alreadyLinked = prev.some(
+            (h) => h.id === state.sync.householdId
+          );
+          if (alreadyLinked) return prev;
+          return upsertLinkedHousehold({
+            id: state.sync.householdId!,
+            invite_code: state.sync.inviteCode!,
+          });
+        });
+      }
+      return;
     }
-  }, [state]);
+    if (!supabaseEnabled || isLocalModeOptedIn()) {
+      const localScope = state.sync.inviteCode
+        ? `local-${state.sync.inviteCode}`
+        : 'local';
+      persistHouseholdScopedStorage(localScope, state);
+      if (state.sync.inviteCode) {
+        setLinkedHouseholds((prev) => {
+          const alreadyLinked = prev.some((h) => h.id === localScope);
+          if (alreadyLinked) return prev;
+          return upsertLinkedHousehold({
+            id: localScope,
+            invite_code: state.sync.inviteCode!,
+          });
+        });
+      }
+    }
+  }, [state, supabaseEnabled]);
 
   // Toast auto-dismiss
   useEffect(() => {
@@ -486,6 +695,9 @@ export default function App() {
                 categories: snapshotToPush.categories,
                 importedReceiptKeys: snapshotToPush.importedReceiptKeys,
               });
+              if (latestStateRef.current.sync.householdId !== householdId) {
+                return;
+              }
               if (!result.ok) {
                 const msg =
                   result.error ||
@@ -501,6 +713,9 @@ export default function App() {
                 setSyncWarning(result.schemaWarning ?? null);
               }
             } catch (err) {
+              if (latestStateRef.current.sync.householdId !== householdId) {
+                return;
+              }
               const msg =
                 err instanceof Error
                   ? err.message
@@ -515,52 +730,41 @@ export default function App() {
     [showToast]
   );
 
+  const resetTransientUiForHouseholdSwitch = useCallback(() => {
+    setRestockTarget(null);
+    setDetailTarget(null);
+    setFormOpen(false);
+    setEditingItem(null);
+    setBackupOpen(false);
+    setSyncOpen(false);
+    setSyncInitialAddMode(null);
+    setHeaderSwitcherOpen(false);
+    setScannerOpen(false);
+    setFocusedReceiptEntry(null);
+    setSyncError(null);
+    setSyncWarning(null);
+    setToast(null);
+  }, []);
+
   const invalidateHouseholdSession = useCallback(
     (reason: string, suggestedCode?: string | null) => {
+      const invalidHouseholdId = latestStateRef.current.sync.householdId;
+      householdSessionEpochRef.current += 1;
+      if (invalidHouseholdId) {
+        removeHousePin(invalidHouseholdId);
+        removeHouseholdScopedStorage(invalidHouseholdId);
+      }
       clearHouseholdSessionCredentials();
+      saveActiveHouseholdId(null);
+      resetTransientUiForHouseholdSwitch();
 
-      setRestockTarget(null);
-      setDetailTarget(null);
-      setFormOpen(false);
-      setEditingItem(null);
-      setBackupOpen(false);
-      setSyncOpen(false);
-      setScannerOpen(false);
-      setFocusedReceiptEntry(null);
-      setSyncError(null);
-      setSyncWarning(null);
-
-      updateLocalState((prev) => ({
-        ...prev,
-        items: [],
-        extraItems: [],
-        priceRecords: [],
-        ignoredItems: [],
-        casualExpenses: [],
-        fuelRecords: [],
-        fuelReferencePrices: {},
-        vehicles: createDefaultVehicles(),
-        vehicleMaintenances: [],
-        vehicleDocuments: [],
-        categories: mergeAvailableCategories([]),
-        importedReceiptKeys: [],
-        checkedPantryIds: [],
-        pantryQuantities: {},
-        sync: {
-          inviteCode: null,
-          householdId: null,
-          accessPin: null,
-          memberName: prev.sync.memberName || 'Você',
-          lastUpdatedBy: null,
-          lastUpdatedAt: null,
-        },
-      }));
+      updateLocalState((prev) => buildCleanEmptyState(prev.sync.memberName));
 
       setLoginPromptCode(suggestedCode ?? null);
       setLoginReasonMessage(reason);
       setSessionStatus('login_required');
     },
-    [updateLocalState]
+    [resetTransientUiForHouseholdSwitch, updateLocalState]
   );
 
   const refreshFromRemote = useCallback(async () => {
@@ -570,12 +774,25 @@ export default function App() {
       return;
     }
 
+    const requestEpoch = householdSessionEpochRef.current;
     setIsSyncing(true);
     try {
       // Wait for any pending local write to land before reading back
       await syncChainRef.current.catch(() => {});
+      if (
+        householdSessionEpochRef.current !== requestEpoch ||
+        latestStateRef.current.sync.householdId !== householdId
+      ) {
+        return;
+      }
 
       const accessCheck = await verifyHouseholdAccess(householdId);
+      if (
+        householdSessionEpochRef.current !== requestEpoch ||
+        latestStateRef.current.sync.householdId !== householdId
+      ) {
+        return;
+      }
 
       if (accessCheck.status === 'not_found') {
         invalidateHouseholdSession(
@@ -589,7 +806,9 @@ export default function App() {
         setSyncError(accessCheck.error);
         const saved = readSavedHouseholdCredentials();
         if (saved.pin) {
-          setSessionStatus('ready');
+          setSessionStatus(
+            isDefaultInitialPin(saved.pin) ? 'pin_change_required' : 'ready'
+          );
         } else {
           invalidateHouseholdSession(
             'Não foi possível validar o acesso à casa. Informe o Código da Casa e o PIN atual para continuar.',
@@ -604,8 +823,9 @@ export default function App() {
         const savedPin = savedCreds.pin || '';
 
         if (
-          accessCheck.accessPin &&
-          (!savedPin || !pinsMatch(accessCheck.accessPin, savedPin))
+          !accessCheck.accessPin ||
+          !savedPin ||
+          !pinsMatch(accessCheck.accessPin, savedPin)
         ) {
           invalidateHouseholdSession(
             'Acesso desconectado: o PIN da casa foi alterado ou este aparelho não possui um PIN válido salvo. Informe o Código da Casa e o PIN atual para continuar.',
@@ -616,7 +836,10 @@ export default function App() {
       }
 
       const snapshot = await fetchHouseholdSnapshot(householdId);
-      if (latestStateRef.current.sync.householdId !== householdId) {
+      if (
+        householdSessionEpochRef.current !== requestEpoch ||
+        latestStateRef.current.sync.householdId !== householdId
+      ) {
         return;
       }
 
@@ -634,40 +857,30 @@ export default function App() {
           return;
         }
 
+        const effectivePin = snapshot.accessPin || latestSavedPin || null;
         if (snapshot.accessPin && latestSavedPin) {
           saveHouseholdSessionCredentials(snapshot.inviteCode, latestSavedPin);
         }
+        saveActiveHouseholdId(snapshot.householdId);
 
         setSyncError(null);
         updateLocalState((prev) => ({
-          ...prev,
           items: snapshot.items,
           extraItems: snapshot.extraItems,
           priceRecords: snapshot.priceRecords,
           ignoredItems: snapshot.ignoredItems,
           casualExpenses: snapshot.casualExpenses,
-          fuelRecords:
-            snapshot.fuelRecords !== null
-              ? snapshot.fuelRecords
-              : prev.fuelRecords,
-          fuelReferencePrices:
-            snapshot.fuelReferencePrices !== null
-              ? snapshot.fuelReferencePrices
-              : prev.fuelReferencePrices,
-          vehicles:
-            snapshot.vehicles !== null && snapshot.vehicles.length > 0
-              ? snapshot.vehicles
-              : prev.vehicles.length > 0
-              ? prev.vehicles
-              : createDefaultVehicles(),
-          vehicleMaintenances:
-            snapshot.vehicleMaintenances !== null
-              ? snapshot.vehicleMaintenances
-              : prev.vehicleMaintenances,
-          vehicleDocuments:
-            snapshot.vehicleDocuments !== null
-              ? snapshot.vehicleDocuments
-              : prev.vehicleDocuments,
+          fuelRecords: Array.isArray(snapshot.fuelRecords)
+            ? snapshot.fuelRecords
+            : [],
+          fuelReferencePrices: snapshot.fuelReferencePrices ?? {},
+          vehicles: Array.isArray(snapshot.vehicles) ? snapshot.vehicles : [],
+          vehicleMaintenances: Array.isArray(snapshot.vehicleMaintenances)
+            ? snapshot.vehicleMaintenances
+            : [],
+          vehicleDocuments: Array.isArray(snapshot.vehicleDocuments)
+            ? snapshot.vehicleDocuments
+            : [],
           categories: mergeAvailableCategories(
             snapshot.categories,
             snapshot.items.map((i) => i.category),
@@ -675,10 +888,17 @@ export default function App() {
             snapshot.casualExpenses.map((c) => c.category),
             snapshot.ignoredItems.map((ig) => ig.category)
           ),
-          importedReceiptKeys:
-            snapshot.importedReceiptKeys !== null
-              ? snapshot.importedReceiptKeys
-              : prev.importedReceiptKeys,
+          importedReceiptKeys: Array.isArray(snapshot.importedReceiptKeys)
+            ? snapshot.importedReceiptKeys
+            : [],
+          checkedPantryIds:
+            prev.sync.householdId === snapshot.householdId
+              ? prev.checkedPantryIds
+              : [],
+          pantryQuantities:
+            prev.sync.householdId === snapshot.householdId
+              ? prev.pantryQuantities
+              : {},
           sync: {
             ...prev.sync,
             householdId: snapshot.householdId,
@@ -688,9 +908,14 @@ export default function App() {
             lastUpdatedAt: snapshot.lastUpdatedAt,
           },
         }));
-        setSessionStatus('ready');
+        setSessionStatus(
+          isDefaultInitialPin(effectivePin) ? 'pin_change_required' : 'ready'
+        );
       }
     } catch (err) {
+      if (householdSessionEpochRef.current !== requestEpoch) {
+        return;
+      }
       const msg =
         err instanceof Error
           ? err.message
@@ -699,7 +924,9 @@ export default function App() {
       setSyncError(msg);
       const saved = readSavedHouseholdCredentials();
       if (saved.pin) {
-        setSessionStatus('ready');
+        setSessionStatus(
+          isDefaultInitialPin(saved.pin) ? 'pin_change_required' : 'ready'
+        );
       } else {
         invalidateHouseholdSession(
           'Não foi possível validar o PIN salvo neste dispositivo. Informe o Código da Casa e o PIN atual para continuar.',
@@ -707,7 +934,9 @@ export default function App() {
         );
       }
     } finally {
-      setIsSyncing(false);
+      if (householdSessionEpochRef.current === requestEpoch) {
+        setIsSyncing(false);
+      }
     }
   }, [supabaseEnabled, updateLocalState, invalidateHouseholdSession]);
 
@@ -847,20 +1076,59 @@ export default function App() {
     inviteCode: string;
     accessPin: string;
     memberName: string;
+    label?: string;
     mode: 'join' | 'create';
   }) => {
     const code = normalizeInviteCode(params.inviteCode);
-    const pin = sanitizePinInput(params.accessPin);
+    const pin =
+      params.mode === 'create'
+        ? DEFAULT_INITIAL_PIN
+        : sanitizePinInput(params.accessPin);
     const memberName = params.memberName.trim() || 'Você';
+    const customLabel = params.label?.trim() || undefined;
 
-    if (!isValidPin(pin)) {
+    if (!code) {
+      throw new Error('Informe o código da casa.');
+    }
+    if (params.mode === 'join' && !isValidPin(pin)) {
       throw new Error('Informe um PIN numérico de 4 a 6 dígitos.');
     }
 
     if (!supabaseEnabled) {
+      householdSessionEpochRef.current += 1;
+      removeLegacyUnscopedStorage();
+      resetTransientUiForHouseholdSwitch();
+      updateLocalState(() => buildCleanEmptyState(memberName));
+
+      const uniqueSeed = createUniqueHouseholdSeedBundle(todayISO);
+      const localHouseId = `local-${code}`;
       saveHouseholdSessionCredentials(code, pin);
-      updateLocalState((prev) => ({
-        ...prev,
+      saveActiveHouseholdId(localHouseId);
+      saveHousePin(localHouseId, pin);
+      setLocalModeOptIn(true);
+      const updatedLinks = upsertLinkedHousehold({
+        id: localHouseId,
+        invite_code: code,
+        label: customLabel,
+      });
+      setLinkedHouseholds(updatedLinks);
+      updateLocalState(() => ({
+        items: uniqueSeed.items,
+        extraItems: [],
+        priceRecords: uniqueSeed.priceRecords,
+        ignoredItems: [],
+        casualExpenses: [],
+        fuelRecords: uniqueSeed.fuelRecords,
+        fuelReferencePrices: uniqueSeed.fuelReferencePrices,
+        vehicles: uniqueSeed.vehicles,
+        vehicleMaintenances: [],
+        vehicleDocuments: [],
+        categories: mergeAvailableCategories(
+          uniqueSeed.items.map((i) => i.category)
+        ),
+        importedReceiptKeys: [],
+        checkedPantryIds: [],
+        pantryQuantities: {},
         sync: {
           inviteCode: code,
           householdId: null,
@@ -870,105 +1138,93 @@ export default function App() {
           lastUpdatedAt: new Date().toISOString(),
         },
       }));
-      setSessionStatus('ready');
+      const needsPinSetup = params.mode === 'create' || isDefaultInitialPin(pin);
+      setSessionStatus(needsPinSetup ? 'pin_change_required' : 'ready');
       setLoginReasonMessage(null);
       setLoginPromptCode(null);
-      showToast(`Casa "${code}" configurada em modo local.`);
+      showToast(`Casa "${customLabel || code}" configurada em modo local.`);
       return;
     }
 
+    // Validate/authenticate against Supabase BEFORE clearing the current household state
+    // or writing to repoe_linked_households / localStorage, so a wrong PIN never wipes
+    // the active house nor saves the unauthorized house on this device.
+    const requestEpochSnapshot = householdSessionEpochRef.current;
     setIsSyncing(true);
     setSyncError(null);
     try {
-      const current = latestStateRef.current;
-      const seedFallback =
-        current.items.length > 0 ? current.items : createSeedItems(todayISO);
+      const seedBundle =
+        params.mode === 'create'
+          ? createUniqueHouseholdSeedBundle(todayISO)
+          : null;
+
       const snapshot = await joinOrCreateSupabaseHousehold({
         inviteCode: code,
         accessPin: pin,
         mode: params.mode,
         memberName,
-        localItems: seedFallback,
-        localExtraItems: current.extraItems,
-        localPriceRecords:
-          current.items.length > 0
-            ? current.priceRecords
-            : createSeedPriceRecords(todayISO),
-        localIgnoredItems: current.ignoredItems,
-        localCasualExpenses: current.casualExpenses,
-        localFuelRecords:
-          current.items.length > 0
-            ? current.fuelRecords
-            : createSeedFuelRecords(todayISO),
-        localFuelReferencePrices:
-          Object.keys(current.fuelReferencePrices).length > 0
-            ? current.fuelReferencePrices
-            : createSeedFuelReferencePrices(),
-        localVehicles:
-          current.vehicles.length > 0
-            ? current.vehicles
-            : createDefaultVehicles(),
-        localVehicleMaintenances: current.vehicleMaintenances,
-        localVehicleDocuments: current.vehicleDocuments,
+        localItems: seedBundle ? seedBundle.items : [],
+        localExtraItems: [],
+        localPriceRecords: [],
+        localIgnoredItems: [],
+        localCasualExpenses: [],
+        localFuelRecords: [],
+        localFuelReferencePrices: {},
+        localVehicles: [],
+        localVehicleMaintenances: [],
+        localVehicleDocuments: [],
         localCategories: mergeAvailableCategories(
-          availableCategories,
-          seedFallback.map((i) => i.category)
+          seedBundle ? seedBundle.items.map((i) => i.category) : []
         ),
-        localImportedReceiptKeys: current.importedReceiptKeys,
+        localImportedReceiptKeys: [],
       });
 
-      if (!snapshot) {
-        saveHouseholdSessionCredentials(code, pin);
-        updateLocalState((prev) => ({
-          ...prev,
-          sync: {
-            inviteCode: code,
-            householdId: null,
-            accessPin: pin,
-            memberName,
-            lastUpdatedBy: memberName,
-            lastUpdatedAt: new Date().toISOString(),
-          },
-        }));
-        setSessionStatus('ready');
-        setLoginReasonMessage(null);
-        setLoginPromptCode(null);
-        showToast(`Casa "${code}" configurada em modo local.`);
+      if (householdSessionEpochRef.current !== requestEpochSnapshot) {
         return;
       }
 
-      const verifiedPin = snapshot.accessPin ?? pin;
-      saveHouseholdSessionCredentials(snapshot.inviteCode, verifiedPin);
+      if (!snapshot) {
+        throw new Error(
+          'Não foi possível validar o Código e o PIN no Supabase. Tente novamente.'
+        );
+      }
 
-      updateLocalState((prev) => ({
-        ...prev,
+      // Now that access is verified (or created), bump epoch and isolate memory/storage cleanly
+      householdSessionEpochRef.current += 1;
+      removeLegacyUnscopedStorage();
+      resetTransientUiForHouseholdSwitch();
+      updateLocalState(() => buildCleanEmptyState(memberName));
+
+      const verifiedPin = snapshot.accessPin ?? pin;
+      saveActiveHouseholdId(snapshot.householdId);
+      saveHouseholdSessionCredentials(snapshot.inviteCode, verifiedPin);
+      saveHousePin(snapshot.householdId, verifiedPin);
+      setLinkedHouseholds(
+        upsertLinkedHousehold({
+          id: snapshot.householdId,
+          invite_code: snapshot.inviteCode,
+          label: customLabel,
+        })
+      );
+
+      // Populate strictly from the single fetched household row; zero fallback/merge with prev
+      updateLocalState(() => ({
         items: snapshot.items,
         extraItems: snapshot.extraItems,
         priceRecords: snapshot.priceRecords,
         ignoredItems: snapshot.ignoredItems,
         casualExpenses: snapshot.casualExpenses,
-        fuelRecords:
-          snapshot.fuelRecords !== null
-            ? snapshot.fuelRecords
-            : prev.fuelRecords,
-        fuelReferencePrices:
-          snapshot.fuelReferencePrices !== null
-            ? snapshot.fuelReferencePrices
-            : prev.fuelReferencePrices,
-        vehicles:
-          snapshot.vehicles !== null && snapshot.vehicles.length > 0
-            ? snapshot.vehicles
-            : prev.vehicles.length > 0
-            ? prev.vehicles
-            : createDefaultVehicles(),
-        vehicleMaintenances:
-          snapshot.vehicleMaintenances !== null
-            ? snapshot.vehicleMaintenances
-            : prev.vehicleMaintenances,
-        vehicleDocuments:
-          snapshot.vehicleDocuments !== null
-            ? snapshot.vehicleDocuments
-            : prev.vehicleDocuments,
+        fuelRecords: Array.isArray(snapshot.fuelRecords)
+          ? snapshot.fuelRecords
+          : [],
+        fuelReferencePrices: snapshot.fuelReferencePrices ?? {},
+        vehicles: Array.isArray(snapshot.vehicles) ? snapshot.vehicles : [],
+        vehicleMaintenances: Array.isArray(snapshot.vehicleMaintenances)
+          ? snapshot.vehicleMaintenances
+          : [],
+        vehicleDocuments: Array.isArray(snapshot.vehicleDocuments)
+          ? snapshot.vehicleDocuments
+          : [],
         categories: mergeAvailableCategories(
           snapshot.categories,
           snapshot.items.map((i) => i.category),
@@ -976,10 +1232,11 @@ export default function App() {
           snapshot.casualExpenses.map((c) => c.category),
           snapshot.ignoredItems.map((ig) => ig.category)
         ),
-        importedReceiptKeys:
-          snapshot.importedReceiptKeys !== null
-            ? snapshot.importedReceiptKeys
-            : prev.importedReceiptKeys,
+        importedReceiptKeys: Array.isArray(snapshot.importedReceiptKeys)
+          ? snapshot.importedReceiptKeys
+          : [],
+        checkedPantryIds: [],
+        pantryQuantities: {},
         sync: {
           inviteCode: snapshot.inviteCode,
           householdId: snapshot.householdId,
@@ -989,7 +1246,10 @@ export default function App() {
           lastUpdatedAt: snapshot.lastUpdatedAt,
         },
       }));
-      setSessionStatus('ready');
+
+      const requiresPersonalPin =
+        params.mode === 'create' || isDefaultInitialPin(verifiedPin);
+      setSessionStatus(requiresPersonalPin ? 'pin_change_required' : 'ready');
       setLoginReasonMessage(null);
       setLoginPromptCode(null);
 
@@ -1004,10 +1264,11 @@ export default function App() {
       } else {
         setSyncWarning(null);
       }
+      const displayHouseName = customLabel || snapshot.inviteCode;
       showToast(
-        params.mode === 'create'
-          ? `Casa ${snapshot.inviteCode} criada com PIN e sincronizada!`
-          : `Conectado à casa ${snapshot.inviteCode} em tempo real!`
+        requiresPersonalPin
+          ? `Casa ${displayHouseName} criada! Defina agora seu PIN pessoal.`
+          : `Conectado à casa ${displayHouseName} em tempo real!`
       );
     } catch (err) {
       const msg =
@@ -1021,6 +1282,197 @@ export default function App() {
       setIsSyncing(false);
     }
   };
+
+  const handleSwitchLinkedHousehold = useCallback(
+    async (target: LinkedHousehold) => {
+      setHeaderSwitcherOpen(false);
+      const currentId = latestStateRef.current.sync.householdId;
+      const currentCode = latestStateRef.current.sync.inviteCode;
+      if (
+        (currentId && currentId === target.id) ||
+        (!currentId && currentCode && `local-${currentCode}` === target.id)
+      ) {
+        return;
+      }
+
+      const memberName = latestStateRef.current.sync.memberName || 'Você';
+      householdSessionEpochRef.current += 1;
+      const switchEpoch = householdSessionEpochRef.current;
+      removeLegacyUnscopedStorage();
+      resetTransientUiForHouseholdSwitch();
+
+      // Zero in-memory React state immediately to guarantee zero cross-household bleed
+      updateLocalState(() => buildCleanEmptyState(memberName));
+
+      const savedPin = readHousePin(target.id);
+
+      if (supabaseEnabled && !target.id.startsWith('local-')) {
+        if (!savedPin) {
+          clearHouseholdSessionCredentials();
+          saveActiveHouseholdId(null);
+          setLoginPromptCode(target.invite_code);
+          setLoginReasonMessage(
+            `Informe o PIN atual de "${target.label}" (${target.invite_code}) para alternar para esta casa.`
+          );
+          setSessionStatus('login_required');
+          return;
+        }
+
+        // Hold UI on checking gate until Supabase confirms saved PIN still matches current PIN
+        setSessionStatus('checking');
+        setIsSyncing(true);
+        try {
+          const accessCheck = await verifyHouseholdAccess(target.id);
+          if (householdSessionEpochRef.current !== switchEpoch) {
+            return;
+          }
+
+          if (accessCheck.status === 'not_found') {
+            removeHousePin(target.id);
+            removeHouseholdScopedStorage(target.id);
+            clearHouseholdSessionCredentials();
+            saveActiveHouseholdId(null);
+            setLoginPromptCode(target.invite_code);
+            setLoginReasonMessage(
+              `A casa "${target.label}" (${target.invite_code}) não foi encontrada. Entre novamente com o Código e o PIN.`
+            );
+            setSessionStatus('login_required');
+            return;
+          }
+
+          if (accessCheck.status !== 'ok') {
+            clearHouseholdSessionCredentials();
+            saveActiveHouseholdId(null);
+            setLoginPromptCode(target.invite_code);
+            setLoginReasonMessage(
+              `Não foi possível validar o PIN atual de "${target.label}" (${target.invite_code}) no Supabase. Informe o Código e o PIN atual para continuar.`
+            );
+            setSessionStatus('login_required');
+            return;
+          }
+
+          if (
+            !accessCheck.accessPin ||
+            !pinsMatch(accessCheck.accessPin, savedPin)
+          ) {
+            // Owner changed the PIN on another device: purge stale PIN/cache and demand new PIN
+            removeHousePin(target.id);
+            removeHouseholdScopedStorage(target.id);
+            clearHouseholdSessionCredentials();
+            saveActiveHouseholdId(null);
+            setLoginPromptCode(accessCheck.inviteCode || target.invite_code);
+            setLoginReasonMessage(
+              `O PIN da casa "${target.label}" (${target.invite_code}) foi alterado em outro aparelho. Informe o novo PIN para acessar os dados.`
+            );
+            setSessionStatus('login_required');
+            return;
+          }
+
+          // Supabase confirmed the PIN matches: activate household and let refreshFromRemote load fresh snapshot
+          saveActiveHouseholdId(target.id);
+          saveHouseholdSessionCredentials(target.invite_code, savedPin);
+          updateLocalState(() =>
+            buildCleanEmptyState(memberName, {
+              householdId: target.id,
+              inviteCode: target.invite_code,
+              accessPin: savedPin,
+            })
+          );
+          showToast(`Casa alternada para ${target.label}.`);
+        } finally {
+          if (householdSessionEpochRef.current === switchEpoch) {
+            setIsSyncing(false);
+          }
+        }
+        return;
+      }
+
+      // Offline/local multi-house fallback
+      saveActiveHouseholdId(target.id);
+      if (savedPin) {
+        saveHouseholdSessionCredentials(target.invite_code, savedPin);
+      }
+      const localScoped = loadHouseholdScopedStorage(target.id);
+      if (localScoped) {
+        updateLocalState(() =>
+          hydrateScopedStorageState(localScoped, getTodayISO(), {
+            householdId: null,
+            inviteCode: target.invite_code,
+            accessPin: savedPin,
+            memberName,
+          })
+        );
+      } else {
+        updateLocalState(() =>
+          buildCleanEmptyState(memberName, {
+            householdId: null,
+            inviteCode: target.invite_code,
+            accessPin: savedPin,
+          })
+        );
+      }
+      setSessionStatus(
+        isDefaultInitialPin(savedPin) ? 'pin_change_required' : 'ready'
+      );
+      showToast(`Casa alternada para ${target.label}.`);
+    },
+    [resetTransientUiForHouseholdSwitch, showToast, supabaseEnabled, updateLocalState]
+  );
+
+  const handleRenameLinkedHousehold = useCallback(
+    (householdId: string, newLabel: string) => {
+      const updated = renameLinkedHousehold(householdId, newLabel);
+      setLinkedHouseholds(updated);
+      showToast('Apelido da casa atualizado!');
+    },
+    [showToast]
+  );
+
+  const handleUnlinkLinkedHousehold = useCallback(
+    (householdId: string) => {
+      const nextLinks = removeLinkedHousehold(householdId);
+      setLinkedHouseholds(nextLinks);
+      removeHouseholdScopedStorage(householdId);
+
+      const activeId = latestStateRef.current.sync.householdId;
+      const activeCode = latestStateRef.current.sync.inviteCode;
+      const isRemovingActive =
+        activeId === householdId ||
+        (!activeId && activeCode && `local-${activeCode}` === householdId);
+
+      if (!isRemovingActive) {
+        showToast('Casa removida deste aparelho.');
+        return;
+      }
+
+      if (nextLinks.length > 0) {
+        void handleSwitchLinkedHousehold(nextLinks[0]);
+        return;
+      }
+
+      const memberName = latestStateRef.current.sync.memberName || 'Você';
+      householdSessionEpochRef.current += 1;
+      clearHouseholdSessionCredentials();
+      saveActiveHouseholdId(null);
+      resetTransientUiForHouseholdSwitch();
+      updateLocalState(() => buildCleanEmptyState(memberName));
+
+      if (supabaseEnabled) {
+        setLoginReasonMessage(null);
+        setLoginPromptCode(null);
+        setSessionStatus('login_required');
+      } else {
+        showToast('Casa compartilhada desvinculada.');
+      }
+    },
+    [
+      handleSwitchLinkedHousehold,
+      resetTransientUiForHouseholdSwitch,
+      showToast,
+      supabaseEnabled,
+      updateLocalState,
+    ]
+  );
 
   const handleUpdateHouseholdPin = async (newPin: string) => {
     const cleanPin = sanitizePinInput(newPin);
@@ -1037,6 +1489,9 @@ export default function App() {
     // Update ONLY this device's local credentials before pushing so Realtime echoes do not lock this device out
     if (currentCode) {
       saveHouseholdSessionCredentials(currentCode, cleanPin);
+    }
+    if (householdId) {
+      saveHousePin(householdId, cleanPin);
     }
     updateLocalState((prev) => ({
       ...prev,
@@ -1058,6 +1513,7 @@ export default function App() {
         // Rollback local credential on remote failure
         if (previousSaved.code && previousSaved.pin) {
           saveHouseholdSessionCredentials(previousSaved.code, previousSaved.pin);
+          if (householdId) saveHousePin(householdId, previousSaved.pin);
         } else {
           clearHouseholdSessionCredentials();
         }
@@ -1077,24 +1533,101 @@ export default function App() {
     );
   };
 
-  const handleDisconnectHousehold = () => {
-    clearHouseholdSessionCredentials();
+  const handleSaveForcedPersonalPin = async (newPin: string) => {
+    if (!isValidPersonalFourDigitPin(newPin)) {
+      throw new Error(
+        `Escolha um PIN pessoal de 4 dígitos diferente de ${DEFAULT_INITIAL_PIN}.`
+      );
+    }
     setSyncError(null);
-    setSyncWarning(null);
-    updateLocalState((prev) => ({
-      ...prev,
-      sync: {
-        ...prev.sync,
-        inviteCode: null,
-        householdId: null,
-        accessPin: null,
-      },
-    }));
-    showToast('Casa compartilhada desvinculada.');
+    await handleUpdateHouseholdPin(newPin);
+    setSessionStatus('ready');
   };
 
+  const handleDisconnectHousehold = () => {
+    const memberName = latestStateRef.current.sync.memberName || 'Você';
+    householdSessionEpochRef.current += 1;
+    clearActiveHouseholdSessionOnly();
+    resetTransientUiForHouseholdSwitch();
+    updateLocalState(() => buildCleanEmptyState(memberName));
+
+    if (supabaseEnabled) {
+      setLoginReasonMessage(null);
+      setLoginPromptCode(null);
+      setSessionStatus('login_required');
+      return;
+    }
+
+    showToast('Sessão encerrada. Escolha ou adicione uma casa para continuar.');
+  };
+
+  const handleAdminHouseholdMutated = useCallback(
+    (event: AdminMutationEvent) => {
+      if (event.kind === 'delete') {
+        setLinkedHouseholds(removeLinkedHousehold(event.householdId));
+        removeHouseholdScopedStorage(event.householdId);
+      } else if (event.kind === 'rename') {
+        setLinkedHouseholds((prev) => {
+          const existing = prev.find((h) => h.id === event.householdId);
+          if (!existing) return prev;
+          const preservedLabel =
+            existing.label === existing.invite_code
+              ? event.newInviteCode
+              : existing.label;
+          return upsertLinkedHousehold({
+            id: event.householdId,
+            invite_code: event.newInviteCode,
+            label: preservedLabel,
+          });
+        });
+      }
+
+      const activeId = latestStateRef.current.sync.householdId;
+      if (!activeId || event.householdId !== activeId) return;
+
+      if (event.kind === 'delete') {
+        invalidateHouseholdSession(
+          'Esta casa foi removida no Painel Super Admin.'
+        );
+        return;
+      }
+
+      if (event.kind === 'reset') {
+        updateLocalState((prev) => ({
+          ...buildCleanEmptyState(prev.sync.memberName, prev.sync),
+        }));
+        void refreshFromRemote();
+        showToast('Os dados desta casa foram resetados pelo Super Admin.');
+        return;
+      }
+
+      if (event.kind === 'rename') {
+        const activePin =
+          latestStateRef.current.sync.accessPin ||
+          readSavedHouseholdCredentials().pin;
+        if (activePin) {
+          saveHouseholdSessionCredentials(event.newInviteCode, activePin);
+        }
+        updateLocalState((prev) => ({
+          ...prev,
+          sync: {
+            ...prev.sync,
+            inviteCode: event.newInviteCode,
+          },
+        }));
+        showToast(
+          `Código desta casa atualizado para ${event.newInviteCode}.`
+        );
+      }
+    },
+    [invalidateHouseholdSession, refreshFromRemote, showToast, updateLocalState]
+  );
+
   const handleContinueLocalFromLogin = () => {
-    clearHouseholdSessionCredentials();
+    householdSessionEpochRef.current += 1;
+    clearAllLocalHouseholdStorage();
+    setLocalModeOptIn(true);
+    resetTransientUiForHouseholdSwitch();
     const today = getTodayISO();
     const seedItems = createSeedItems(today);
     updateLocalState((prev) => ({
@@ -1104,9 +1637,9 @@ export default function App() {
       priceRecords: createSeedPriceRecords(today),
       ignoredItems: [],
       casualExpenses: [],
-      fuelRecords: createSeedFuelRecords(today),
-      fuelReferencePrices: createSeedFuelReferencePrices(),
-      vehicles: createDefaultVehicles(),
+      fuelRecords: [],
+      fuelReferencePrices: {},
+      vehicles: [],
       vehicleMaintenances: [],
       vehicleDocuments: [],
       categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
@@ -1812,7 +2345,7 @@ export default function App() {
           model: draft.detectedVehicleModel || combinedVehicleSearchText,
         }) ??
         prev.vehicles[0] ??
-        createDefaultVehicles()[0];
+        null;
       const resolvedVehicleId = draft.vehicleId || fallbackVehicle?.id;
       const resolvedVehicleName = draft.vehicleName || fallbackVehicle?.name;
 
@@ -2607,14 +3140,14 @@ export default function App() {
         id: v.id,
         name: v.name.trim(),
         plate: v.plate?.trim() ? v.plate.trim().toUpperCase() : undefined,
+        year: v.year?.trim() ? v.year.trim() : undefined,
         odometerKm:
           v.odometerKm != null && v.odometerKm > 0
             ? Math.round(v.odometerKm)
             : undefined,
       }))
       .filter((v) => v.name.length > 0);
-    const finalVehicles =
-      cleaned.length > 0 ? cleaned : createDefaultVehicles();
+    const finalVehicles = cleaned;
 
     commitState((prev) => {
       const byId = new Map(finalVehicles.map((v) => [v.id, v]));
@@ -2788,11 +3321,9 @@ export default function App() {
           ? { ...prev.fuelReferencePrices, ...payload.fuelReferencePrices }
           : prev.fuelReferencePrices,
       vehicles:
-        Array.isArray(payload.vehicles) && payload.vehicles.length > 0
+        Array.isArray(payload.vehicles)
           ? payload.vehicles
-          : prev.vehicles.length > 0
-          ? prev.vehicles
-          : createDefaultVehicles(),
+          : prev.vehicles,
       vehicleMaintenances: Array.isArray(payload.vehicleMaintenances)
         ? payload.vehicleMaintenances
         : prev.vehicleMaintenances,
@@ -2825,9 +3356,9 @@ export default function App() {
       priceRecords: createSeedPriceRecords(today),
       ignoredItems: [],
       casualExpenses: [],
-      fuelRecords: createSeedFuelRecords(today),
-      fuelReferencePrices: createSeedFuelReferencePrices(),
-      vehicles: createDefaultVehicles(),
+      fuelRecords: [],
+      fuelReferencePrices: {},
+      vehicles: [],
       vehicleMaintenances: [],
       vehicleDocuments: [],
       categories: mergeAvailableCategories(seedItems.map((i) => i.category)),
@@ -2881,39 +3412,170 @@ export default function App() {
     );
   }
 
-  if (sessionStatus === 'login_required') {
+  const activeLinkedHouse = linkedHouseholds.find(
+    (h) =>
+      (state.sync.householdId && h.id === state.sync.householdId) ||
+      (!state.sync.householdId &&
+        state.sync.inviteCode &&
+        h.invite_code === state.sync.inviteCode)
+  );
+  const activeHouseDisplayName =
+    activeLinkedHouse?.label || state.sync.inviteCode || 'Escolher Casa';
+
+  const openSyncWithMode = (mode: 'join' | 'create' | null) => {
+    setHeaderSwitcherOpen(false);
+    setSyncInitialAddMode(mode);
+    setSyncOpen(true);
+  };
+
+  if (sessionStatus === 'pin_change_required') {
     return (
-      <HouseholdLoginScreen
-        initialMemberName={state.sync.memberName}
-        initialInviteCode={loginPromptCode}
-        reasonMessage={loginReasonMessage}
-        isSubmitting={isSyncing}
-        onConnectHousehold={handleConnectHousehold}
-        onContinueLocal={handleContinueLocalFromLogin}
+      <ForcePinChangeModal
+        open={true}
+        inviteCode={state.sync.inviteCode}
+        houseLabel={activeHouseDisplayName}
+        isSaving={isSyncing}
+        onSaveNewPin={handleSaveForcedPersonalPin}
       />
     );
   }
 
+  if (sessionStatus === 'login_required') {
+    return (
+      <>
+        <HouseholdLoginScreen
+          initialMemberName={state.sync.memberName}
+          initialInviteCode={loginPromptCode}
+          reasonMessage={loginReasonMessage}
+          isSubmitting={isSyncing}
+          onConnectHousehold={handleConnectHousehold}
+          onContinueLocal={handleContinueLocalFromLogin}
+          onOpenAdmin={() => setAdminOpen(true)}
+        />
+        <SuperAdminModal
+          open={adminOpen}
+          onClose={() => setAdminOpen(false)}
+          activeHouseholdId={state.sync.householdId}
+          onHouseholdMutated={handleAdminHouseholdMutated}
+        />
+      </>
+    );
+  }
+
+  const renderQuickHouseDropdown = (align: 'left' | 'right') => (
+    <div
+      className={`absolute top-full mt-2 w-72 rounded-2xl bg-white border border-slate-200 shadow-xl p-2 space-y-1.5 z-50 ${
+        align === 'right' ? 'right-0' : 'left-0'
+      }`}
+    >
+      <div className="px-2.5 py-1 flex items-center justify-between">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+          Minhas Casas neste Aparelho
+        </span>
+        <span className="text-[11px] font-mono text-slate-400">
+          {linkedHouseholds.length}
+        </span>
+      </div>
+
+      {linkedHouseholds.length > 0 ? (
+        <div className="max-h-52 overflow-y-auto space-y-1">
+          {linkedHouseholds.map((house) => {
+            const isActive =
+              state.sync.householdId === house.id ||
+              (!state.sync.householdId &&
+                state.sync.inviteCode === house.invite_code);
+            return (
+              <button
+                key={house.id}
+                type="button"
+                disabled={isSyncing}
+                onClick={() => void handleSwitchLinkedHousehold(house)}
+                className={`w-full px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 transition-colors ${
+                  isActive
+                    ? 'bg-emerald-50 text-[#059669] border border-emerald-200'
+                    : 'hover:bg-slate-50 text-slate-800 border border-transparent'
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="block text-xs font-bold truncate">
+                    {house.label}
+                  </span>
+                  {house.label !== house.invite_code && (
+                    <span className="block text-[10px] font-mono text-slate-500">
+                      {house.invite_code}
+                    </span>
+                  )}
+                </div>
+                {isActive && <Check className="w-4 h-4 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="px-2.5 py-1.5 text-xs text-slate-500">
+          Nenhuma casa conectada neste aparelho ainda.
+        </p>
+      )}
+
+      <div className="border-t border-slate-100 pt-1.5 space-y-1">
+        <button
+          type="button"
+          onClick={() => openSyncWithMode('join')}
+          className="w-full min-h-[38px] px-2.5 rounded-xl text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 transition-colors"
+        >
+          <LogIn className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+          <span>+ Entrar em Outra Casa (Código + PIN)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => openSyncWithMode('create')}
+          className="w-full min-h-[38px] px-2.5 rounded-xl text-xs font-semibold text-[#059669] hover:bg-emerald-50 flex items-center gap-2 transition-colors"
+        >
+          <Plus className="w-3.5 h-3.5 shrink-0" />
+          <span>+ Criar Nova Casa</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => openSyncWithMode(null)}
+          className="w-full min-h-[36px] px-2.5 rounded-xl text-[11px] font-semibold text-slate-500 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2 transition-colors"
+        >
+          <KeyRound className="w-3.5 h-3.5 shrink-0" />
+          <span>Gerenciar casas e PIN de acesso</span>
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="min-h-dvh flex flex-col bg-[#F8FAFC] text-slate-900">
       {/* Mobile Header */}
-      <header className="md:hidden flex items-center justify-between px-4 h-14 bg-white border-b border-slate-200/80">
+      <header className="md:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <span className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
           Repõe Aí
         </span>
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setSyncOpen(true)}
-            className="min-h-[40px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200/70 flex items-center gap-1.5 transition-colors whitespace-nowrap"
-          >
-            {isRealtimeConnected ? (
-              <Cloud className="w-3.5 h-3.5 text-[#059669]" />
-            ) : (
-              <HardDrive className="w-3.5 h-3.5 text-slate-500" />
-            )}
-            <span>{state.sync.inviteCode || 'Sincronizar'}</span>
-          </button>
+          <div ref={mobileSwitcherRef} className="relative">
+            <button
+              type="button"
+              aria-expanded={headerSwitcherOpen}
+              aria-haspopup="menu"
+              onClick={() => setHeaderSwitcherOpen((prev) => !prev)}
+              className="min-h-[40px] px-2.5 rounded-xl text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/70 flex items-center gap-1.5 transition-colors whitespace-nowrap max-w-[200px]"
+            >
+              {isRealtimeConnected ? (
+                <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+              ) : (
+                <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+              <span className="truncate">{activeHouseDisplayName}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-500 shrink-0 transition-transform ${
+                  headerSwitcherOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+            {headerSwitcherOpen && renderQuickHouseDropdown('right')}
+          </div>
           <button
             type="button"
             onClick={() => setBackupOpen(true)}
@@ -2927,14 +3589,39 @@ export default function App() {
 
       {/* Desktop Top Bar */}
       <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <button
-            type="button"
-            onClick={() => setActiveTab('painel')}
-            className="font-display text-xl font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#10B981] rounded-md"
-          >
-            Repõe Aí
-          </button>
+        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-3.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('painel')}
+              className="font-display text-xl font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#10B981] rounded-md"
+            >
+              Repõe Aí
+            </button>
+
+            <div ref={desktopSwitcherRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={headerSwitcherOpen}
+                aria-haspopup="menu"
+                onClick={() => setHeaderSwitcherOpen((prev) => !prev)}
+                className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 flex items-center gap-1.5 transition-colors whitespace-nowrap max-w-[210px]"
+              >
+                {isRealtimeConnected ? (
+                  <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                ) : (
+                  <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                )}
+                <span className="truncate">{activeHouseDisplayName}</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-500 shrink-0 transition-transform ${
+                    headerSwitcherOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {headerSwitcherOpen && renderQuickHouseDropdown('left')}
+            </div>
+          </div>
 
           <nav
             aria-label="Navegação principal"
@@ -2983,48 +3670,101 @@ export default function App() {
         </div>
       </header>
 
-      {/* Household Sync Status Strip + PWA Install / Offline Banners */}
+      {/* Household Sync Status Strip + Quick Multi-House Switcher */}
       <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-white border border-slate-200/80 text-xs">
-          <div className="flex items-center gap-2 text-slate-600 min-w-0">
-            {isRealtimeConnected ? (
-              <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
-            ) : (
-              <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            )}
-            <span className="font-semibold text-slate-800 whitespace-nowrap">
-              {isRealtimeConnected
-                ? 'Sincronizado em tempo real'
-                : 'Modo local'}
-            </span>
-            {state.sync.inviteCode && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono font-semibold text-slate-700">
-                  {state.sync.inviteCode}
-                </span>
-              </>
-            )}
-            {state.sync.lastUpdatedBy && (
-              <>
-                <span aria-hidden="true" className="hidden sm:inline">
-                  ·
-                </span>
-                <span className="hidden sm:inline text-slate-500 truncate">
-                  Última alteração por {state.sync.lastUpdatedBy}
-                </span>
-              </>
-            )}
+        <div className="px-3.5 py-2 rounded-xl bg-white border border-slate-200/80 text-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-slate-600 min-w-0">
+              {isRealtimeConnected ? (
+                <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+              ) : (
+                <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+              <span className="font-semibold text-slate-800 whitespace-nowrap">
+                {isRealtimeConnected
+                  ? 'Sincronizado em tempo real'
+                  : 'Modo local'}
+              </span>
+              {state.sync.inviteCode && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono font-semibold text-slate-700">
+                    {state.sync.inviteCode}
+                  </span>
+                </>
+              )}
+              {state.sync.lastUpdatedBy && (
+                <>
+                  <span aria-hidden="true" className="hidden sm:inline">
+                    ·
+                  </span>
+                  <span className="hidden sm:inline text-slate-500 truncate">
+                    Última alteração por {state.sync.lastUpdatedBy}
+                  </span>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => openSyncWithMode(null)}
+              className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Casa Compartilhada / Sincronizar</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSyncOpen(true)}
-            className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Users className="w-3.5 h-3.5" />
-            <span>Casa Compartilhada / Sincronizar</span>
-          </button>
+          {linkedHouseholds.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 mr-1">
+                <Home className="w-3 h-3" />
+                <span>Minhas Casas:</span>
+              </span>
+              {linkedHouseholds.map((house) => {
+                const isActive =
+                  state.sync.householdId === house.id ||
+                  (!state.sync.householdId &&
+                    state.sync.inviteCode === house.invite_code);
+                return (
+                  <button
+                    key={house.id}
+                    type="button"
+                    disabled={isSyncing}
+                    onClick={() => handleSwitchLinkedHousehold(house)}
+                    className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 border ${
+                      isActive
+                        ? 'bg-emerald-50 border-emerald-300 text-[#059669]'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="truncate max-w-[140px]">{house.label}</span>
+                    {house.label !== house.invite_code && (
+                      <span className="hidden sm:inline font-mono text-[10px] opacity-70">
+                        {house.invite_code}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => openSyncWithMode('join')}
+                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-dashed border-slate-300 text-[11px] font-semibold text-slate-700 hover:text-[#059669] hover:border-emerald-300 hover:bg-emerald-50/40 inline-flex items-center gap-1 transition-colors"
+              >
+                <LogIn className="w-3 h-3" />
+                <span>+ Entrar em Outra Casa</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openSyncWithMode('create')}
+                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-dashed border-emerald-300 text-[11px] font-semibold text-[#059669] hover:bg-emerald-50 inline-flex items-center gap-1 transition-colors"
+              >
+                <Plus className="w-3 h-3" />
+                <span>+ Criar Nova Casa</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <OfflineBanner />
@@ -3035,6 +3775,10 @@ export default function App() {
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-24 md:pb-10">
         {activeTab === 'painel' && (
           <DashboardView
+            key={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
             items={state.items}
             vehicleAlertCount={urgentVehicleAlerts.length}
             vehicleAlerts={urgentVehicleAlerts}
@@ -3055,6 +3799,10 @@ export default function App() {
 
         {activeTab === 'compras' && (
           <ShoppingListView
+            key={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
             items={state.items}
             extraItems={state.extraItems}
             priceRecords={state.priceRecords}
@@ -3075,6 +3823,10 @@ export default function App() {
 
         {activeTab === 'despensa' && (
           <PantryView
+            key={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
             items={state.items}
             ignoredItems={state.ignoredItems}
             onSelectItem={(item) => setDetailTarget(item)}
@@ -3088,6 +3840,10 @@ export default function App() {
 
         {activeTab === 'combustivel' && (
           <FuelView
+            key={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
             fuelRecords={state.fuelRecords}
             fuelReferencePrices={state.fuelReferencePrices}
             vehicles={state.vehicles}
@@ -3113,6 +3869,25 @@ export default function App() {
 
         {activeTab === 'metricas' && (
           <MetricsView
+            key={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
+            currentHouseholdId={
+              state.sync.householdId ||
+              (state.sync.inviteCode ? `local-${state.sync.inviteCode}` : 'local')
+            }
+            activeHouseholdLabel={
+              linkedHouseholds.find(
+                (h) =>
+                  h.id === state.sync.householdId ||
+                  h.invite_code === state.sync.inviteCode
+              )?.label ||
+              state.sync.inviteCode ||
+              'Minha Casa'
+            }
+            linkedHouseholds={linkedHouseholds}
+            supabaseEnabled={supabaseEnabled}
             items={state.items}
             priceRecords={state.priceRecords}
             casualExpenses={state.casualExpenses}
@@ -3126,6 +3901,8 @@ export default function App() {
             onClearFocusedReceipt={() => setFocusedReceiptEntry(null)}
             lastUpdatedBy={state.sync.lastUpdatedBy || state.sync.memberName}
             onSelectItem={(item) => setDetailTarget(item)}
+            onSwitchLinkedHousehold={handleSwitchLinkedHousehold}
+            onActiveHousePinInvalidated={invalidateHouseholdSession}
             onAddCasualExpense={handleAddCasualExpense}
             onUpdateCasualExpense={handleUpdateCasualExpense}
             onDeleteCasualExpense={handleDeleteCasualExpense}
@@ -3284,12 +4061,21 @@ export default function App() {
         onExport={handleExportBackup}
         onImport={handleImportBackup}
         onResetDemo={handleResetDemo}
+        onOpenAdmin={() => {
+          setBackupOpen(false);
+          setAdminOpen(true);
+        }}
       />
 
       <HouseholdSyncModal
         open={syncOpen}
-        onClose={() => setSyncOpen(false)}
+        onClose={() => {
+          setSyncOpen(false);
+          setSyncInitialAddMode(null);
+        }}
         syncState={state.sync}
+        linkedHouseholds={linkedHouseholds}
+        initialAddMode={syncInitialAddMode}
         isSyncing={isSyncing}
         syncError={syncError}
         syncWarning={syncWarning}
@@ -3301,6 +4087,9 @@ export default function App() {
         onOpenVehicles={() => setActiveTab('combustivel')}
         onInstalledToast={(msg) => showToast(msg)}
         onConnectHousehold={handleConnectHousehold}
+        onSwitchLinkedHousehold={handleSwitchLinkedHousehold}
+        onRenameLinkedHousehold={handleRenameLinkedHousehold}
+        onUnlinkLinkedHousehold={handleUnlinkLinkedHousehold}
         onUpdateHouseholdPin={handleUpdateHouseholdPin}
         onDisconnectHousehold={handleDisconnectHousehold}
         onForceRefresh={refreshFromRemote}
@@ -3317,6 +4106,13 @@ export default function App() {
         importedReceiptKeys={state.importedReceiptKeys}
         onViewExistingReceipt={handleViewExistingReceipt}
         onConfirmReceipt={handleConfirmNfceReceipt}
+      />
+
+      <SuperAdminModal
+        open={adminOpen}
+        onClose={() => setAdminOpen(false)}
+        activeHouseholdId={state.sync.householdId}
+        onHouseholdMutated={handleAdminHouseholdMutated}
       />
     </div>
   );

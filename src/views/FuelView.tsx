@@ -280,7 +280,7 @@ export function FuelView({
   // 2. Formulário de Abastecimento + Veículo selecionado
   const [showForm, setShowForm] = useState(false);
   const [formVehicleId, setFormVehicleId] = useState<string>(
-    vehicles[0]?.id ?? 'veh-clio'
+    vehicles[0]?.id ?? ''
   );
   const [formDate, setFormDate] = useState(todayISO);
   const [stationName, setStationName] = useState('');
@@ -296,8 +296,8 @@ export function FuelView({
   useEffect(() => {
     if (selectedVehicleId !== 'all') {
       setFormVehicleId(selectedVehicleId);
-    } else if (!vehicles.some((v) => v.id === formVehicleId) && vehicles[0]) {
-      setFormVehicleId(vehicles[0].id);
+    } else if (!vehicles.some((v) => v.id === formVehicleId)) {
+      setFormVehicleId(vehicles[0]?.id ?? '');
     }
   }, [selectedVehicleId, vehicles, formVehicleId]);
 
@@ -312,23 +312,45 @@ export function FuelView({
   const [editingOdometerId, setEditingOdometerId] = useState<string | null>(null);
   const [editingOdometerValue, setEditingOdometerValue] = useState('');
 
-  // Confirm delete state
+  // Confirm delete state (fuel record or vehicle)
   const [deleteTarget, setDeleteTarget] = useState<{
+    kind?: 'fuel' | 'vehicle';
     id: string;
     payload: ConfirmDeletePayload;
   } | null>(null);
+
+  // Quick "+ Novo Carro" / inline edit vehicle form state
+  const [showNewVehicleForm, setShowNewVehicleForm] = useState<boolean>(
+    () => vehicles.length === 0
+  );
+  const [editingVehicleId, setEditingVehicleId] = useState<string | null>(null);
+  const [quickVehName, setQuickVehName] = useState('');
+  const [quickVehPlate, setQuickVehPlate] = useState('');
+  const [quickVehYear, setQuickVehYear] = useState('');
+  const [quickVehOdo, setQuickVehOdo] = useState('');
+
+  useEffect(() => {
+    if (vehicles.length === 0) {
+      setShowNewVehicleForm(true);
+      setEditingVehicleId(null);
+    }
+  }, [vehicles.length]);
 
   // Manage Vehicles modal state
   const [vehiclesModalOpen, setVehiclesModalOpen] = useState(false);
   const [vehicleDrafts, setVehicleDrafts] = useState<Vehicle[]>(vehicles);
   const [newVehicleName, setNewVehicleName] = useState('');
   const [newVehiclePlate, setNewVehiclePlate] = useState('');
+  const [newVehicleYear, setNewVehicleYear] = useState('');
+  const [newVehicleOdo, setNewVehicleOdo] = useState('');
 
   useEffect(() => {
     if (vehiclesModalOpen) {
       setVehicleDrafts(vehicles.map((v) => ({ ...v })));
       setNewVehicleName('');
       setNewVehiclePlate('');
+      setNewVehicleYear('');
+      setNewVehicleOdo('');
     }
   }, [vehiclesModalOpen, vehicles]);
 
@@ -835,17 +857,95 @@ export function FuelView({
   const formRefPrice = getEffectiveReferencePrice(fuelType);
   const parsedFormPrice = Number(pricePerLiterInput.replace(',', '.')) || 0;
 
+  const openCreateQuickVehicle = () => {
+    setEditingVehicleId(null);
+    setQuickVehName('');
+    setQuickVehPlate('');
+    setQuickVehYear('');
+    setQuickVehOdo('');
+    setShowNewVehicleForm(true);
+  };
+
+  const openEditQuickVehicle = (veh: Vehicle) => {
+    const knownOdo =
+      veh.odometerKm != null && veh.odometerKm > 0
+        ? veh.odometerKm
+        : vehicleOdometers.get(veh.id) ?? 0;
+    setEditingVehicleId(veh.id);
+    setQuickVehName(veh.name);
+    setQuickVehPlate(veh.plate || '');
+    setQuickVehYear(veh.year || '');
+    setQuickVehOdo(knownOdo > 0 ? String(knownOdo) : '');
+    setShowNewVehicleForm(true);
+  };
+
+  const handleSubmitQuickVehicle = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = quickVehName.trim();
+    if (!cleanName) return;
+
+    const cleanPlate = quickVehPlate.trim().toUpperCase();
+    const cleanYear = quickVehYear.trim();
+    const parsedOdo = Number(quickVehOdo.replace(',', '.'));
+    const cleanOdo =
+      Number.isFinite(parsedOdo) && parsedOdo > 0
+        ? Math.round(parsedOdo)
+        : undefined;
+
+    if (editingVehicleId) {
+      const updatedList = vehicles.map((v) =>
+        v.id === editingVehicleId
+          ? {
+              ...v,
+              name: cleanName,
+              plate: cleanPlate || undefined,
+              year: cleanYear || undefined,
+              odometerKm: cleanOdo,
+            }
+          : v
+      );
+      onSaveVehicles(updatedList);
+      setEditingVehicleId(null);
+      setShowNewVehicleForm(false);
+    } else {
+      const created: Vehicle = {
+        id: `veh-${Date.now().toString(36)}`,
+        name: cleanName,
+        plate: cleanPlate || undefined,
+        year: cleanYear || undefined,
+        odometerKm: cleanOdo,
+      };
+      const updatedList = [...vehicles, created];
+      onSaveVehicles(updatedList);
+      setSelectedVehicleId(created.id);
+      setShowNewVehicleForm(false);
+    }
+
+    setQuickVehName('');
+    setQuickVehPlate('');
+    setQuickVehYear('');
+    setQuickVehOdo('');
+  };
+
   const handleAddDraftVehicle = () => {
     const cleanName = newVehicleName.trim();
     if (!cleanName) return;
+    const parsedOdo = Number(newVehicleOdo.replace(',', '.'));
     const newVeh: Vehicle = {
       id: `veh-${Date.now().toString(36)}`,
       name: cleanName,
-      plate: newVehiclePlate.trim().toUpperCase(),
+      plate: newVehiclePlate.trim().toUpperCase() || undefined,
+      year: newVehicleYear.trim() || undefined,
+      odometerKm:
+        Number.isFinite(parsedOdo) && parsedOdo > 0
+          ? Math.round(parsedOdo)
+          : undefined,
     };
     setVehicleDrafts((prev) => [...prev, newVeh]);
     setNewVehicleName('');
     setNewVehiclePlate('');
+    setNewVehicleYear('');
+    setNewVehicleOdo('');
   };
 
   const handleConfirmSaveVehicles = (e: React.FormEvent) => {
@@ -854,23 +954,181 @@ export function FuelView({
       .map((v) => ({
         ...v,
         name: v.name.trim(),
-        plate: v.plate?.trim().toUpperCase() || '',
+        plate: v.plate?.trim().toUpperCase() || undefined,
+        year: v.year?.trim() || undefined,
+        odometerKm:
+          v.odometerKm != null && v.odometerKm > 0
+            ? Math.round(v.odometerKm)
+            : undefined,
       }))
       .filter((v) => v.name.length > 0);
 
     const pendingName = newVehicleName.trim();
     if (pendingName) {
+      const parsedOdo = Number(newVehicleOdo.replace(',', '.'));
       cleaned.push({
         id: `veh-${Date.now().toString(36)}`,
         name: pendingName,
-        plate: newVehiclePlate.trim().toUpperCase(),
+        plate: newVehiclePlate.trim().toUpperCase() || undefined,
+        year: newVehicleYear.trim() || undefined,
+        odometerKm:
+          Number.isFinite(parsedOdo) && parsedOdo > 0
+            ? Math.round(parsedOdo)
+            : undefined,
       });
     }
 
-    if (cleaned.length === 0) return;
     onSaveVehicles(cleaned);
     setVehiclesModalOpen(false);
   };
+
+  const renderQuickVehicleForm = (isEmptyState: boolean) => (
+    <section
+      aria-label={editingVehicleId ? 'Editar veículo' : 'Novo carro da casa'}
+      className={`p-4 sm:p-5 rounded-2xl border-2 transition-all space-y-4 ${
+        isEmptyState
+          ? 'bg-emerald-50/40 border-[#10B981]'
+          : 'bg-white border-emerald-200 shadow-xs'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-[#059669] text-white flex items-center justify-center shrink-0">
+            <Car className="w-4 h-4" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              {editingVehicleId ? 'Editar Veículo' : '+ Novo Carro'}
+            </h3>
+            <p className="text-xs text-slate-500">
+              {editingVehicleId
+                ? 'Atualize os dados do carro selecionado'
+                : 'Informe modelo, placa (opcional), ano e odômetro inicial'}
+            </p>
+          </div>
+        </div>
+
+        {!isEmptyState && (
+          <button
+            type="button"
+            onClick={() => {
+              setShowNewVehicleForm(false);
+              setEditingVehicleId(null);
+            }}
+            aria-label="Fechar formulário de veículo"
+            className="min-h-[36px] min-w-[36px] rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      <form onSubmit={handleSubmitQuickVehicle} className="space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+          <div className="sm:col-span-5">
+            <label
+              htmlFor="quick-veh-name"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Nome / Modelo *
+            </label>
+            <input
+              id="quick-veh-name"
+              type="text"
+              required
+              autoFocus={isEmptyState || showNewVehicleForm}
+              value={quickVehName}
+              onChange={(e) => setQuickVehName(e.target.value)}
+              placeholder="Ex.: Honda Civic / Fiat Strada"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <label
+              htmlFor="quick-veh-plate"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Placa (opcional)
+            </label>
+            <input
+              id="quick-veh-plate"
+              type="text"
+              maxLength={10}
+              value={quickVehPlate}
+              onChange={(e) => setQuickVehPlate(e.target.value.toUpperCase())}
+              placeholder="ABC-1D23"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <label
+              htmlFor="quick-veh-year"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Ano
+            </label>
+            <input
+              id="quick-veh-year"
+              type="text"
+              maxLength={9}
+              inputMode="numeric"
+              value={quickVehYear}
+              onChange={(e) => setQuickVehYear(e.target.value)}
+              placeholder="2022"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <label
+              htmlFor="quick-veh-odo"
+              className="block text-xs font-semibold text-slate-700 mb-1"
+            >
+              Odômetro inicial
+            </label>
+            <input
+              id="quick-veh-odo"
+              type="number"
+              min="0"
+              step="1"
+              inputMode="numeric"
+              value={quickVehOdo}
+              onChange={(e) => setQuickVehOdo(e.target.value)}
+              placeholder="45000"
+              className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          {!isEmptyState && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewVehicleForm(false);
+                setEditingVehicleId(null);
+              }}
+              className="min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs sm:text-sm font-semibold hover:bg-slate-50"
+            >
+              Cancelar
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={!quickVehName.trim()}
+            className="min-h-[44px] px-5 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50 inline-flex items-center gap-1.5 shadow-xs"
+          >
+            <Check className="w-4 h-4" />
+            <span>
+              {editingVehicleId ? 'Salvar Alterações' : 'Cadastrar Veículo'}
+            </span>
+          </button>
+        </div>
+      </form>
+    </section>
+  );
 
   return (
     <div className="space-y-5">
@@ -881,251 +1139,327 @@ export function FuelView({
             Veículos
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Abastecimentos, trocas de óleo, revisões, documentos e odômetro
+            {vehicles.length === 0
+              ? 'Cadastre os veículos desta casa para acompanhar abastecimentos, revisões e alertas'
+              : 'Abastecimentos, trocas de óleo, revisões, documentos e odômetro'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setVehiclesModalOpen(true)}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-slate-50 transition-all whitespace-nowrap shrink-0"
-          >
-            <Car className="w-4 h-4 text-slate-500" />
-            <span>Carros ({vehicles.length})</span>
-          </button>
+        {vehicles.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setVehiclesModalOpen(true)}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-slate-50 transition-all whitespace-nowrap shrink-0"
+            >
+              <Car className="w-4 h-4 text-slate-500" />
+              <span>Carros ({vehicles.length})</span>
+            </button>
 
-          {activeSubTab === 'abastecimentos' && (
-            <>
+            {activeSubTab === 'abastecimentos' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setFuelScannerOpen(true)}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-slate-50 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+                >
+                  <QrCode className="w-4 h-4 text-[#059669]" />
+                  <span>Ler NFC-e do Posto</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowForm((prev) => !prev)}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{showForm ? 'Fechar' : 'Abastecer'}</span>
+                </button>
+              </>
+            )}
+
+            {activeSubTab === 'manutencao' && (
               <button
                 type="button"
-                onClick={() => setFuelScannerOpen(true)}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-slate-50 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
-              >
-                <QrCode className="w-4 h-4 text-[#059669]" />
-                <span>Ler NFC-e do Posto</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowForm((prev) => !prev)}
+                onClick={() => setShowMaintenanceForm((prev) => !prev)}
                 className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
               >
                 <Plus className="w-4 h-4" />
-                <span>{showForm ? 'Fechar' : 'Abastecer'}</span>
+                <span>{showMaintenanceForm ? 'Fechar' : 'Nova Manutenção'}</span>
               </button>
-            </>
-          )}
+            )}
 
-          {activeSubTab === 'manutencao' && (
-            <button
-              type="button"
-              onClick={() => setShowMaintenanceForm((prev) => !prev)}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{showMaintenanceForm ? 'Fechar' : 'Nova Manutenção'}</span>
-            </button>
-          )}
-
-          {activeSubTab === 'documentos' && (
-            <button
-              type="button"
-              onClick={() => setShowDocumentForm((prev) => !prev)}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{showDocumentForm ? 'Fechar' : 'Novo Documento'}</span>
-            </button>
-          )}
-        </div>
+            {activeSubTab === 'documentos' && (
+              <button
+                type="button"
+                onClick={() => setShowDocumentForm((prev) => !prev)}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{showDocumentForm ? 'Fechar' : 'Novo Documento'}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Quick Vehicle Selector (Todos / Renault Clio / Fiat Fastback / ...) */}
-      <div
-        role="tablist"
-        aria-label="Selecionar veículo"
-        className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={selectedVehicleId === 'all'}
-          onClick={() => setSelectedVehicleId('all')}
-          className={`min-h-[40px] px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
-            selectedVehicleId === 'all'
-              ? 'bg-slate-900 text-white shadow-xs'
-              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <span>Todos</span>
-          <span
-            className={`font-mono text-[11px] tabular-nums ${
-              selectedVehicleId === 'all' ? 'text-emerald-300' : 'text-slate-400'
-            }`}
+      {vehicles.length === 0 ? (
+        <div className="space-y-4">
+          <div className="p-6 sm:p-8 rounded-2xl bg-white border border-slate-200/80 text-center space-y-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-[#059669] flex items-center justify-center mx-auto">
+              <Car className="w-6 h-6" />
+            </div>
+            <h3 className="text-base sm:text-lg font-bold text-slate-900">
+              Nenhum veículo cadastrado nesta casa
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto leading-relaxed">
+              Cadastre o primeiro carro usando o formulário abaixo para acompanhar consumo por km/L, trocas de óleo, revisões e vencimentos de documentos.
+            </p>
+          </div>
+
+          {renderQuickVehicleForm(true)}
+        </div>
+      ) : (
+        <>
+          {/* Quick Vehicle Selector (Todos / dynamic vehicles + "+ Novo Carro") */}
+          <div
+            role="tablist"
+            aria-label="Selecionar veículo"
+            className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
           >
-            ({vehicles.length})
-          </span>
-        </button>
-
-        {vehicles.map((veh) => {
-          const isSelected = selectedVehicleId === veh.id;
-
-          return (
             <button
-              key={veh.id}
               type="button"
               role="tab"
-              aria-selected={isSelected}
-              onClick={() => setSelectedVehicleId(veh.id)}
+              aria-selected={selectedVehicleId === 'all'}
+              onClick={() => setSelectedVehicleId('all')}
               className={`min-h-[40px] px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
-                isSelected
+                selectedVehicleId === 'all'
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <Car
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isSelected ? 'text-emerald-300' : 'text-slate-400'
+              <span>Todos</span>
+              <span
+                className={`font-mono text-[11px] tabular-nums ${
+                  selectedVehicleId === 'all' ? 'text-emerald-300' : 'text-slate-400'
                 }`}
-                aria-hidden="true"
-              />
-              <span>{veh.name}</span>
-              {veh.plate && (
-                <span
-                  className={`font-mono text-[10px] ${
-                    isSelected ? 'text-slate-300' : 'text-slate-400'
+              >
+                ({vehicles.length})
+              </span>
+            </button>
+
+            {vehicles.map((veh) => {
+              const isSelected = selectedVehicleId === veh.id;
+
+              return (
+                <button
+                  key={veh.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSelectedVehicleId(veh.id)}
+                  className={`min-h-[40px] px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  · {veh.plate}
+                  <Car
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isSelected ? 'text-emerald-300' : 'text-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>{veh.name}</span>
+                  {veh.year && (
+                    <span
+                      className={`font-mono text-[10px] ${
+                        isSelected ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {veh.year}
+                    </span>
+                  )}
+                  {veh.plate && (
+                    <span
+                      className={`font-mono text-[10px] ${
+                        isSelected ? 'text-slate-300' : 'text-slate-400'
+                      }`}
+                    >
+                      · {veh.plate}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={openCreateQuickVehicle}
+              className="min-h-[40px] px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all inline-flex items-center gap-1.5 border border-dashed border-emerald-400 bg-emerald-50/70 text-[#059669] hover:bg-emerald-100/70"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>+ Novo Carro</span>
+            </button>
+          </div>
+
+          {showNewVehicleForm && renderQuickVehicleForm(false)}
+
+          {/* Latest Registered Odometer Strip */}
+          <section
+            aria-label="Odômetro registrado"
+            className="p-3.5 sm:px-4 rounded-2xl bg-white border border-slate-200/80 flex flex-wrap items-center justify-between gap-3"
+          >
+            {selectedVehicle ? (
+              <>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
+                    <Gauge className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-medium text-slate-500 truncate">
+                      Último odômetro · {selectedVehicle.name}
+                      {selectedVehicle.year ? ` (${selectedVehicle.year})` : ''}
+                      {selectedVehicle.plate ? ` · ${selectedVehicle.plate}` : ''}
+                    </span>
+                    <span className="block text-lg font-extrabold font-mono tabular-nums text-slate-900">
+                      {selectedVehicleOdometer > 0
+                        ? `${selectedVehicleOdometer.toLocaleString('pt-BR')} km`
+                        : 'Ainda não informado'}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEditQuickVehicle(selectedVehicle)}
+                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Editar veículo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteTarget({
+                        kind: 'vehicle',
+                        id: selectedVehicle.id,
+                        payload: {
+                          itemName: selectedVehicle.name,
+                          details: [
+                            selectedVehicle.year
+                              ? `Ano ${selectedVehicle.year}`
+                              : null,
+                            selectedVehicle.plate
+                              ? `Placa ${selectedVehicle.plate}`
+                              : null,
+                            selectedVehicleOdometer > 0
+                              ? `${selectedVehicleOdometer.toLocaleString('pt-BR')} km`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || 'Remover veículo desta casa',
+                        },
+                      })
+                    }
+                    className="min-h-[36px] px-3 rounded-xl border border-red-200 bg-red-50/70 text-xs font-semibold text-[#DC2626] hover:bg-red-100 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Excluir</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="w-full flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Gauge className="w-4 h-4 text-[#059669] shrink-0" />
+                  <span className="text-xs font-semibold text-slate-700">
+                    Odômetro atual:
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                  {vehicles.map((veh) => {
+                    const odo = vehicleOdometers.get(veh.id) ?? 0;
+                    return (
+                      <button
+                        key={veh.id}
+                        type="button"
+                        onClick={() => setSelectedVehicleId(veh.id)}
+                        className="inline-flex items-center gap-1.5 text-slate-700 hover:text-[#059669]"
+                      >
+                        <span className="font-semibold">{veh.name}:</span>
+                        <span className="font-mono font-bold tabular-nums text-slate-900">
+                          {odo > 0 ? `${odo.toLocaleString('pt-BR')} km` : '—'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Internal Sub-Tabs (Abastecimentos / Óleo e Revisões / Documentos/Alertas) */}
+          <div
+            role="tablist"
+            aria-label="Seções de veículos"
+            className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === 'abastecimentos'}
+              onClick={() => setActiveSubTab('abastecimentos')}
+              className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
+                activeSubTab === 'abastecimentos'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Fuel className="w-4 h-4 shrink-0 text-[#059669]" />
+              <span className="truncate">Abastecimentos</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubTab === 'manutencao'}
+              onClick={() => setActiveSubTab('manutencao')}
+              className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
+                activeSubTab === 'manutencao'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Wrench className="w-4 h-4 shrink-0 text-slate-600" />
+              <span className="truncate">Óleo e Revisões</span>
+              {maintenanceAlertCount > 0 && (
+                <span className="font-mono text-[11px] font-bold tabular-nums text-[#DC2626]">
+                  ({maintenanceAlertCount})
                 </span>
               )}
             </button>
-          );
-        })}
-      </div>
 
-      {/* Latest Registered Odometer Strip */}
-      <section
-        aria-label="Odômetro registrado"
-        className="p-3.5 sm:px-4 rounded-2xl bg-white border border-slate-200/80 flex flex-wrap items-center justify-between gap-3"
-      >
-        {selectedVehicle ? (
-          <>
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
-                <Gauge className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <span className="block text-xs font-medium text-slate-500 truncate">
-                  Último odômetro · {selectedVehicle.name}
-                </span>
-                <span className="block text-lg font-extrabold font-mono tabular-nums text-slate-900">
-                  {selectedVehicleOdometer > 0
-                    ? `${selectedVehicleOdometer.toLocaleString('pt-BR')} km`
-                    : 'Ainda não informado'}
-                </span>
-              </div>
-            </div>
             <button
               type="button"
-              onClick={() => setVehiclesModalOpen(true)}
-              className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+              role="tab"
+              aria-selected={activeSubTab === 'documentos'}
+              onClick={() => setActiveSubTab('documentos')}
+              className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
+                activeSubTab === 'documentos'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              Atualizar km
+              <FileText className="w-4 h-4 shrink-0 text-[#F59E0B]" />
+              <span className="truncate">Documentos e Alertas</span>
+              {documentAlertCount > 0 && (
+                <span className="font-mono text-[11px] font-bold tabular-nums text-[#DC2626]">
+                  ({documentAlertCount})
+                </span>
+              )}
             </button>
-          </>
-        ) : (
-          <div className="w-full flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Gauge className="w-4 h-4 text-[#059669] shrink-0" />
-              <span className="text-xs font-semibold text-slate-700">
-                Odômetro atual:
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-              {vehicles.map((veh) => {
-                const odo = vehicleOdometers.get(veh.id) ?? 0;
-                return (
-                  <button
-                    key={veh.id}
-                    type="button"
-                    onClick={() => setSelectedVehicleId(veh.id)}
-                    className="inline-flex items-center gap-1.5 text-slate-700 hover:text-[#059669]"
-                  >
-                    <span className="font-semibold">{veh.name}:</span>
-                    <span className="font-mono font-bold tabular-nums text-slate-900">
-                      {odo > 0 ? `${odo.toLocaleString('pt-BR')} km` : '—'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
           </div>
-        )}
-      </section>
-
-      {/* Internal Sub-Tabs (Abastecimentos / Óleo e Revisões / Documentos/Alertas) */}
-      <div
-        role="tablist"
-        aria-label="Seções de veículos"
-        className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'abastecimentos'}
-          onClick={() => setActiveSubTab('abastecimentos')}
-          className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
-            activeSubTab === 'abastecimentos'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Fuel className="w-4 h-4 shrink-0 text-[#059669]" />
-          <span className="truncate">Abastecimentos</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'manutencao'}
-          onClick={() => setActiveSubTab('manutencao')}
-          className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
-            activeSubTab === 'manutencao'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Wrench className="w-4 h-4 shrink-0 text-slate-600" />
-          <span className="truncate">Óleo e Revisões</span>
-          {maintenanceAlertCount > 0 && (
-            <span className="font-mono text-[11px] font-bold tabular-nums text-[#DC2626]">
-              ({maintenanceAlertCount})
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'documentos'}
-          onClick={() => setActiveSubTab('documentos')}
-          className={`min-h-[42px] px-2.5 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
-            activeSubTab === 'documentos'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <FileText className="w-4 h-4 shrink-0 text-[#F59E0B]" />
-          <span className="truncate">Documentos e Alertas</span>
-          {documentAlertCount > 0 && (
-            <span className="font-mono text-[11px] font-bold tabular-nums text-[#DC2626]">
-              ({documentAlertCount})
-            </span>
-          )}
-        </button>
-      </div>
 
       {activeSubTab === 'abastecimentos' && (
         <>
@@ -1910,6 +2244,8 @@ export function FuelView({
           onDeleteDocument={(id) => onDeleteVehicleDocument?.(id)}
         />
       )}
+        </>
+      )}
 
       {/* Modal: Ler NFC-e do Posto (QR Code / URL / Foto IA) */}
       <BottomSheet
@@ -2191,101 +2527,130 @@ export function FuelView({
         open={vehiclesModalOpen}
         onClose={() => setVehiclesModalOpen(false)}
         title="Veículos da Casa"
-        subtitle="Edite nomes/placas ou adicione outro veículo sincronizado na casa"
+        subtitle="Edite modelo, placa, ano e odômetro ou exclua/adicione carros sincronizados na casa"
       >
         <form onSubmit={handleConfirmSaveVehicles} className="space-y-4">
-          <div className="space-y-2.5">
-            {vehicleDrafts.map((veh, idx) => (
-              <div
-                key={veh.id}
-                className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2"
-              >
-                <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-6">
-                    <label
-                      htmlFor={`veh-name-${veh.id}`}
-                      className="block text-[11px] font-semibold text-slate-600 mb-0.5"
-                    >
-                      Veículo {idx + 1}
-                    </label>
-                    <input
-                      id={`veh-name-${veh.id}`}
-                      type="text"
-                      required
-                      value={veh.name}
-                      onChange={(e) =>
-                        setVehicleDrafts((prev) =>
-                          prev.map((item) =>
-                            item.id === veh.id
-                              ? { ...item, name: e.target.value }
-                              : item
+          {vehicleDrafts.length === 0 ? (
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-600">
+              Nenhum veículo na lista. Preencha abaixo para cadastrar um carro ou salve para manter a casa sem veículos.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {vehicleDrafts.map((veh, idx) => (
+                <div
+                  key={veh.id}
+                  className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2"
+                >
+                  <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <div className="sm:col-span-5">
+                      <label
+                        htmlFor={`veh-name-${veh.id}`}
+                        className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                      >
+                        Veículo {idx + 1}
+                      </label>
+                      <input
+                        id={`veh-name-${veh.id}`}
+                        type="text"
+                        required
+                        value={veh.name}
+                        onChange={(e) =>
+                          setVehicleDrafts((prev) =>
+                            prev.map((item) =>
+                              item.id === veh.id
+                                ? { ...item, name: e.target.value }
+                                : item
+                            )
                           )
-                        )
-                      }
-                      placeholder="Ex.: Renault Clio"
-                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-                    />
-                  </div>
-                  <div className="sm:col-span-3">
-                    <label
-                      htmlFor={`veh-plate-${veh.id}`}
-                      className="block text-[11px] font-semibold text-slate-600 mb-0.5"
-                    >
-                      Placa
-                    </label>
-                    <input
-                      id={`veh-plate-${veh.id}`}
-                      type="text"
-                      maxLength={10}
-                      value={veh.plate || ''}
-                      onChange={(e) =>
-                        setVehicleDrafts((prev) =>
-                          prev.map((item) =>
-                            item.id === veh.id
-                              ? { ...item, plate: e.target.value.toUpperCase() }
-                              : item
+                        }
+                        placeholder="Ex.: Honda Civic / Fiat Strada"
+                        className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label
+                        htmlFor={`veh-plate-${veh.id}`}
+                        className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                      >
+                        Placa
+                      </label>
+                      <input
+                        id={`veh-plate-${veh.id}`}
+                        type="text"
+                        maxLength={10}
+                        value={veh.plate || ''}
+                        onChange={(e) =>
+                          setVehicleDrafts((prev) =>
+                            prev.map((item) =>
+                              item.id === veh.id
+                                ? { ...item, plate: e.target.value.toUpperCase() }
+                                : item
+                            )
                           )
-                        )
-                      }
-                      placeholder="ABC-1D23"
-                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-                    />
-                  </div>
-                  <div className="sm:col-span-3">
-                    <label
-                      htmlFor={`veh-odo-${veh.id}`}
-                      className="block text-[11px] font-semibold text-slate-600 mb-0.5"
-                    >
-                      KM atual
-                    </label>
-                    <input
-                      id={`veh-odo-${veh.id}`}
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={
-                        veh.odometerKm != null && veh.odometerKm > 0
-                          ? veh.odometerKm
-                          : vehicleOdometers.get(veh.id) || ''
-                      }
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const num = raw ? Math.max(0, Math.round(Number(raw))) : 0;
-                        setVehicleDrafts((prev) =>
-                          prev.map((item) =>
-                            item.id === veh.id
-                              ? { ...item, odometerKm: num }
-                              : item
+                        }
+                        placeholder="ABC-1D23"
+                        className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor={`veh-year-${veh.id}`}
+                        className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                      >
+                        Ano
+                      </label>
+                      <input
+                        id={`veh-year-${veh.id}`}
+                        type="text"
+                        maxLength={9}
+                        value={veh.year || ''}
+                        onChange={(e) =>
+                          setVehicleDrafts((prev) =>
+                            prev.map((item) =>
+                              item.id === veh.id
+                                ? { ...item, year: e.target.value }
+                                : item
+                            )
                           )
-                        );
-                      }}
-                      placeholder="Ex.: 45000"
-                      className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-                    />
+                        }
+                        placeholder="2022"
+                        className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor={`veh-odo-${veh.id}`}
+                        className="block text-[11px] font-semibold text-slate-600 mb-0.5"
+                      >
+                        KM atual
+                      </label>
+                      <input
+                        id={`veh-odo-${veh.id}`}
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={
+                          veh.odometerKm != null && veh.odometerKm > 0
+                            ? veh.odometerKm
+                            : vehicleOdometers.get(veh.id) || ''
+                        }
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const num = raw ? Math.max(0, Math.round(Number(raw))) : 0;
+                          setVehicleDrafts((prev) =>
+                            prev.map((item) =>
+                              item.id === veh.id
+                                ? { ...item, odometerKm: num }
+                                : item
+                            )
+                          );
+                        }}
+                        placeholder="45000"
+                        className="w-full min-h-[40px] px-2.5 rounded-lg border border-slate-300 bg-white text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
                   </div>
-                </div>
 
-                {vehicleDrafts.length > 1 && (
                   <button
                     type="button"
                     onClick={() =>
@@ -2298,22 +2663,22 @@ export function FuelView({
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
-                )}
-              </div>
-            ))}
-          </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="pt-2 border-t border-slate-200 space-y-2">
             <span className="block text-xs font-semibold text-slate-700">
-              Adicionar outro veículo
+              + Novo Carro
             </span>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
               <input
                 type="text"
                 value={newVehicleName}
                 onChange={(e) => setNewVehicleName(e.target.value)}
-                placeholder="Ex.: Honda CG 160 / Jeep"
-                className="sm:col-span-7 min-h-[42px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                placeholder="Modelo (Ex.: Onix / Strada)"
+                className="sm:col-span-4 min-h-[42px] px-3 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
               />
               <input
                 type="text"
@@ -2321,7 +2686,24 @@ export function FuelView({
                 value={newVehiclePlate}
                 onChange={(e) => setNewVehiclePlate(e.target.value.toUpperCase())}
                 placeholder="Placa (opc.)"
-                className="sm:col-span-3 min-h-[42px] px-3 rounded-xl border border-slate-300 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                className="sm:col-span-2 min-h-[42px] px-2.5 rounded-xl border border-slate-300 text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+              <input
+                type="text"
+                maxLength={9}
+                value={newVehicleYear}
+                onChange={(e) => setNewVehicleYear(e.target.value)}
+                placeholder="Ano"
+                className="sm:col-span-2 min-h-[42px] px-2.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={newVehicleOdo}
+                onChange={(e) => setNewVehicleOdo(e.target.value)}
+                placeholder="KM inicial"
+                className="sm:col-span-2 min-h-[42px] px-2.5 rounded-xl border border-slate-300 text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
               />
               <button
                 type="button"
@@ -2357,10 +2739,16 @@ export function FuelView({
         target={deleteTarget?.payload ?? null}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => {
-          if (deleteTarget) {
+          if (!deleteTarget) return;
+          if (deleteTarget.kind === 'vehicle') {
+            onSaveVehicles(vehicles.filter((v) => v.id !== deleteTarget.id));
+            if (selectedVehicleId === deleteTarget.id) {
+              setSelectedVehicleId('all');
+            }
+          } else {
             onDeleteFuelRecord(deleteTarget.id);
-            setDeleteTarget(null);
           }
+          setDeleteTarget(null);
         }}
       />
     </div>

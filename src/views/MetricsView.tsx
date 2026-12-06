@@ -1,15 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Building2,
   CalendarClock,
   Check,
   ChevronDown,
   ChevronUp,
+  Eye,
+  EyeOff,
   Fuel,
   History,
+  Home,
+  Lock,
   Pencil,
   PiggyBank,
   Plus,
   ReceiptText,
+  RefreshCw,
   Search,
   ShoppingBag,
   Trash2,
@@ -25,6 +32,7 @@ import {
   ExtraShoppingItem,
   FuelRecord,
   ImportedReceiptEntry,
+  LinkedHousehold,
   PantryItem,
   PriceRecord,
   UNITS,
@@ -32,6 +40,20 @@ import {
   VehicleDocument,
   VehicleMaintenance,
 } from '../types';
+import {
+  fetchScopedFinancesFromSupabase,
+  readSavedHouseholdCredentials,
+  sanitizePinInput,
+  ScopedHouseholdFinanceDataset,
+  verifyExternalHouseholdPin,
+} from '../services/syncService';
+import {
+  loadHouseholdScopedStorage,
+  readHousePin,
+  removeHousePin,
+  removeHouseholdScopedStorage,
+  saveHousePin,
+} from '../utils/householdStorage';
 import {
   canonicalizeCategory,
   inferCategoryFromName,
@@ -59,6 +81,10 @@ import { PriceComparisonTag } from '../components/PriceComparisonTag';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface MetricsViewProps {
+  currentHouseholdId: string;
+  activeHouseholdLabel: string;
+  linkedHouseholds: LinkedHousehold[];
+  supabaseEnabled: boolean;
   items: PantryItem[];
   priceRecords: PriceRecord[];
   casualExpenses: CasualExpense[];
@@ -70,7 +96,13 @@ interface MetricsViewProps {
   importedReceiptKeys?: ImportedReceiptEntry[];
   focusedReceiptEntry?: ImportedReceiptEntry | null;
   onClearFocusedReceipt?: () => void;
+  lastUpdatedBy?: string | null;
   onSelectItem: (item: PantryItem) => void;
+  onSwitchLinkedHousehold?: (house: LinkedHousehold) => void | Promise<void>;
+  onActiveHousePinInvalidated?: (
+    reason: string,
+    suggestedCode?: string | null
+  ) => void;
   onAddCasualExpense: (payload: Omit<CasualExpense, 'id' | 'addedBy'>) => void;
   onUpdateCasualExpense: (
     id: string,
@@ -121,6 +153,8 @@ type SpendingBucket =
 interface SpendingLineItem {
   id: string;
   rawId: string;
+  householdId: string;
+  householdLabel: string;
   source:
     | 'pantry_price'
     | 'casual'
@@ -143,6 +177,8 @@ interface SpendingLineItem {
 
 interface PurchaseGroup {
   id: string;
+  householdId: string;
+  householdLabel: string;
   establishment: string;
   date: string;
   addedBy: string;
@@ -200,6 +236,10 @@ function getPreviousMonthKey(monthKey: string): string {
 }
 
 export function MetricsView({
+  currentHouseholdId,
+  activeHouseholdLabel,
+  linkedHouseholds,
+  supabaseEnabled,
   items,
   priceRecords,
   casualExpenses,
@@ -212,6 +252,8 @@ export function MetricsView({
   focusedReceiptEntry,
   onClearFocusedReceipt,
   onSelectItem,
+  onSwitchLinkedHousehold,
+  onActiveHousePinInvalidated,
   onAddCasualExpense,
   onUpdateCasualExpense,
   onDeleteCasualExpense,
@@ -223,9 +265,27 @@ export function MetricsView({
   onDeleteVehicleDocument,
   onDeletePurchaseGroup,
   onConvertExtraToCasual,
-}: MetricsViewProps & { lastUpdatedBy?: string | null }) {
+}: MetricsViewProps) {
   const todayISO = getTodayISO();
   const currentMonthKey = todayISO.slice(0, 7);
+
+  // Scope: currentHouseholdId | another linkedHouse.id | 'consolidated'
+  const [financesScope, setFinancesScope] = useState<string>(currentHouseholdId);
+  const [remoteScopedDatasets, setRemoteScopedDatasets] = useState<
+    ScopedHouseholdFinanceDataset[] | null
+  >(null);
+  const [unauthorizedIds, setUnauthorizedIds] = useState<string[]>([]);
+  const [isLoadingScope, setIsLoadingScope] = useState(false);
+  const [scopeError, setScopeError] = useState<string | null>(null);
+  const [scopeNotice, setScopeNotice] = useState<{
+    message: string;
+    targetHouse?: LinkedHousehold;
+  } | null>(null);
+  const [pinPromptHouseId, setPinPromptHouseId] = useState<string | null>(null);
+  const [pinPromptValue, setPinPromptValue] = useState('');
+  const [showPinPrompt, setShowPinPrompt] = useState(false);
+  const [isValidatingExternalPin, setIsValidatingExternalPin] = useState(false);
+  const [pinPromptError, setPinPromptError] = useState<string | null>(null);
 
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
   const [selectedEstablishment, setSelectedEstablishment] =
@@ -237,12 +297,251 @@ export function MetricsView({
     Record<string, boolean>
   >({});
 
+  // Reset scope to active household whenever active household switches
+  useEffect(() => {
+    setFinancesScope(currentHouseholdId);
+    setRemoteScopedDatasets(null);
+    setUnauthorizedIds([]);
+    setScopeError(null);
+    setScopeNotice(null);
+    setPinPromptHouseId(null);
+    setPinPromptValue('');
+    setPinPromptError(null);
+  }, [currentHouseholdId]);
+
+  // Keep financesScope aligned if user unlinks a non-active house
+  useEffect(() => {
+    if (
+      financesScope !== 'consolidated' &&
+      financesScope !== currentHouseholdId &&
+      !linkedHouseholds.some((h) => h.id === financesScope)
+    ) {
+      setFinancesScope(currentHouseholdId);
+    }
+  }, [financesScope, currentHouseholdId, linkedHouseholds]);
+
+  const activeDataset = useMemo<ScopedHouseholdFinanceDataset>(
+    () => ({
+      householdId: currentHouseholdId,
+      inviteCode:
+        linkedHouseholds.find((h) => h.id === currentHouseholdId)?.invite_code ||
+        activeHouseholdLabel,
+      label: activeHouseholdLabel,
+      items,
+      priceRecords,
+      casualExpenses,
+      extraItems,
+      fuelRecords,
+      vehicleMaintenances,
+      vehicleDocuments,
+      categories: availableCategories,
+    }),
+    [
+      currentHouseholdId,
+      activeHouseholdLabel,
+      linkedHouseholds,
+      items,
+      priceRecords,
+      casualExpenses,
+      extraItems,
+      fuelRecords,
+      vehicleMaintenances,
+      vehicleDocuments,
+      availableCategories,
+    ]
+  );
+
+  const loadExternalFinancesScope = useCallback(
+    async (targetScope: string) => {
+      if (targetScope === currentHouseholdId) {
+        setRemoteScopedDatasets(null);
+        setUnauthorizedIds([]);
+        setScopeError(null);
+        return;
+      }
+
+      // Clear any previous external datasets before re-validating PINs against Supabase
+      setRemoteScopedDatasets(null);
+      setUnauthorizedIds([]);
+
+      // Strictly restrict query IDs to repoe_linked_households on this device
+      const allowedIds =
+        targetScope === 'consolidated'
+          ? linkedHouseholds.map((h) => h.id)
+          : linkedHouseholds.some((h) => h.id === targetScope)
+          ? [targetScope]
+          : [currentHouseholdId];
+
+      const labelsById: Record<string, string> = {};
+      const pinsById: Record<string, string | null | undefined> = {};
+      const activeSavedPin = readSavedHouseholdCredentials().pin;
+
+      for (const h of linkedHouseholds) {
+        labelsById[h.id] = h.label;
+        pinsById[h.id] =
+          readHousePin(h.id) ||
+          (h.id === currentHouseholdId ? activeSavedPin : null);
+      }
+
+      const localDatasets: ScopedHouseholdFinanceDataset[] = [];
+      const remoteIdsToFetch: string[] = [];
+
+      for (const id of allowedIds) {
+        if (!supabaseEnabled || id.startsWith('local-')) {
+          if (id === currentHouseholdId) {
+            localDatasets.push(activeDataset);
+          } else {
+            const cached = loadHouseholdScopedStorage(id);
+            const houseMeta = linkedHouseholds.find((h) => h.id === id);
+            localDatasets.push({
+              householdId: id,
+              inviteCode: houseMeta?.invite_code || id,
+              label: houseMeta?.label || id,
+              items: cached?.items ?? [],
+              priceRecords: cached?.priceRecords ?? [],
+              casualExpenses: cached?.casualExpenses ?? [],
+              extraItems: cached?.extraItems ?? [],
+              fuelRecords: cached?.fuelRecords ?? [],
+              vehicleMaintenances: cached?.vehicleMaintenances ?? [],
+              vehicleDocuments: cached?.vehicleDocuments ?? [],
+              categories: cached?.categories ?? [],
+            });
+          }
+        } else {
+          // Verify EVERY Supabase house (including currentHouseholdId in Consolidado) against live access_pin
+          remoteIdsToFetch.push(id);
+        }
+      }
+
+      if (remoteIdsToFetch.length === 0) {
+        setRemoteScopedDatasets(localDatasets);
+        setUnauthorizedIds([]);
+        setScopeError(null);
+        return;
+      }
+
+      setIsLoadingScope(true);
+      setScopeError(null);
+      try {
+        const res = await fetchScopedFinancesFromSupabase({
+          householdIds: remoteIdsToFetch,
+          labelsById,
+          pinsById,
+        });
+
+        const unauthList = res?.unauthorizedHouseholdIds ?? [];
+        if (
+          unauthList.includes(currentHouseholdId) &&
+          onActiveHousePinInvalidated
+        ) {
+          onActiveHousePinInvalidated(
+            'O PIN desta casa foi alterado em outro aparelho. Informe o novo PIN para continuar.',
+            activeDataset.inviteCode
+          );
+          return;
+        }
+
+        // Purge stale cached PIN & data for any linked house whose PIN was changed remotely
+        for (const unauthId of unauthList) {
+          if (unauthId !== currentHouseholdId) {
+            removeHousePin(unauthId);
+            removeHouseholdScopedStorage(unauthId);
+          }
+        }
+
+        const fetched = res?.datasets ?? [];
+        const byId = new Map<string, ScopedHouseholdFinanceDataset>();
+        for (const ds of localDatasets) byId.set(ds.householdId, ds);
+        for (const ds of fetched) byId.set(ds.householdId, ds);
+
+        const ordered: ScopedHouseholdFinanceDataset[] = [];
+        for (const id of allowedIds) {
+          const ds = byId.get(id);
+          if (ds) ordered.push(ds);
+        }
+
+        setRemoteScopedDatasets(ordered);
+        setUnauthorizedIds(unauthList);
+      } catch (err) {
+        setScopeError(
+          err instanceof Error
+            ? err.message
+            : 'Erro ao buscar finanças das casas vinculadas.'
+        );
+      } finally {
+        setIsLoadingScope(false);
+      }
+    },
+    [
+      currentHouseholdId,
+      linkedHouseholds,
+      activeDataset,
+      supabaseEnabled,
+      onActiveHousePinInvalidated,
+    ]
+  );
+
+  useEffect(() => {
+    void loadExternalFinancesScope(financesScope);
+  }, [financesScope, loadExternalFinancesScope]);
+
+  const handleValidateExternalPinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinPromptHouseId) return;
+    setPinPromptError(null);
+    setIsValidatingExternalPin(true);
+    try {
+      const verified = await verifyExternalHouseholdPin({
+        householdId: pinPromptHouseId,
+        candidatePin: pinPromptValue,
+      });
+      if (verified.isDefaultPin) {
+        setPinPromptError(
+          'Esta casa ainda usa o PIN inicial 0000. Alterne para ela para definir um PIN pessoal antes de exibi-la no Consolidado.'
+        );
+        return;
+      }
+      saveHousePin(verified.householdId, verified.accessPin);
+      setPinPromptHouseId(null);
+      setPinPromptValue('');
+      setPinPromptError(null);
+      await loadExternalFinancesScope(financesScope);
+    } catch (err) {
+      setPinPromptError(
+        err instanceof Error
+          ? err.message
+          : 'PIN incorreto para esta casa.'
+      );
+    } finally {
+      setIsValidatingExternalPin(false);
+    }
+  };
+
+  const effectiveDatasets = useMemo<ScopedHouseholdFinanceDataset[]>(() => {
+    if (financesScope === currentHouseholdId) {
+      return [activeDataset];
+    }
+    if (!remoteScopedDatasets) {
+      return [];
+    }
+    // Keep active house slice always live with in-memory React state
+    return remoteScopedDatasets.map((ds) =>
+      ds.householdId === currentHouseholdId ? activeDataset : ds
+    );
+  }, [financesScope, currentHouseholdId, activeDataset, remoteScopedDatasets]);
+
+  const isConsolidatedView = financesScope === 'consolidated';
+  const showHouseOriginBadge =
+    isConsolidatedView || linkedHouseholds.length > 1;
+  const isViewingActiveHouseOnly = financesScope === currentHouseholdId;
+
   useEffect(() => {
     if (!focusedReceiptEntry) return;
     const monthKey =
       focusedReceiptEntry.date && focusedReceiptEntry.date.length >= 7
         ? focusedReceiptEntry.date.slice(0, 7)
         : 'all';
+    setFinancesScope(currentHouseholdId);
     setSelectedMonth(monthKey);
     setSelectedEstablishment('all');
     setSelectedCategory('Todas');
@@ -250,14 +549,14 @@ export function MetricsView({
     setHistoryFilter('receipts');
 
     const estNorm = normalizeText(focusedReceiptEntry.marketName || '');
-    const mercadoKey = `mercado::${focusedReceiptEntry.date}::${estNorm}`;
-    const fuelKey = `combustivel::${focusedReceiptEntry.date}::${estNorm}`;
+    const mercadoKey = `mercado::${currentHouseholdId}::${focusedReceiptEntry.date}::${estNorm}`;
+    const fuelKey = `combustivel::${currentHouseholdId}::${focusedReceiptEntry.date}::${estNorm}`;
     setExpandedGroupIds((prev) => ({
       ...prev,
       [mercadoKey]: true,
       [fuelKey]: true,
     }));
-  }, [focusedReceiptEntry]);
+  }, [focusedReceiptEntry, currentHouseholdId]);
 
   // Edit / Create modal state for Avulsos (casual_expenses & extra_items)
   const [editTarget, setEditTarget] = useState<EditModalTarget | null>(null);
@@ -296,6 +595,19 @@ export function MetricsView({
     payload: ConfirmDeletePayload;
   } | null>(null);
 
+  const promptSwitchToHouseForEdit = (
+    targetHouseholdId: string,
+    targetLabel: string
+  ) => {
+    const targetHouse = linkedHouseholds.find(
+      (h) => h.id === targetHouseholdId
+    );
+    setScopeNotice({
+      message: `Este lançamento pertence à casa "${targetLabel}". Alterne para "${targetLabel}" para editar ou excluir.`,
+      targetHouse,
+    });
+  };
+
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
     if (deleteTarget.kind === 'extra') {
@@ -328,188 +640,233 @@ export function MetricsView({
 
   const fallbackMember = lastUpdatedBy?.trim() || 'Casa';
 
-  const itemsById = useMemo(
-    () => new Map(items.map((item) => [item.id, item])),
-    [items]
-  );
-
   const mergedCategories = useMemo(
     () =>
       mergeAvailableCategories(
         availableCategories,
-        items.map((i) => i.category),
-        casualExpenses.map((c) => c.category),
-        extraItems.map((e) => e.category)
+        ...effectiveDatasets.map((ds) => [
+          ...ds.categories,
+          ...ds.items.map((i) => i.category),
+          ...ds.casualExpenses.map((c) => c.category),
+          ...ds.extraItems.map((e) => e.category),
+        ])
       ),
-    [availableCategories, items, casualExpenses, extraItems]
+    [availableCategories, effectiveDatasets]
   );
 
-  // Build unified normalized spending lines across all household synced sources
+  // Scoped tagged collections across selected household(s)
+  const scopedItemsTagged = useMemo(
+    () =>
+      effectiveDatasets.flatMap((ds) =>
+        ds.items.map((item) => ({
+          item,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+        }))
+      ),
+    [effectiveDatasets]
+  );
+
+  const scopedCasualTagged = useMemo(
+    () =>
+      effectiveDatasets.flatMap((ds) =>
+        ds.casualExpenses.map((entry) => ({
+          entry,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+        }))
+      ),
+    [effectiveDatasets]
+  );
+
+  const scopedExtraTagged = useMemo(
+    () =>
+      effectiveDatasets.flatMap((ds) =>
+        ds.extraItems.map((entry) => ({
+          entry,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+        }))
+      ),
+    [effectiveDatasets]
+  );
+
+  // Build unified normalized spending lines strictly from effectiveDatasets
   const allSpendingLines = useMemo<SpendingLineItem[]>(() => {
     const lines: SpendingLineItem[] = [];
 
-    for (const pr of priceRecords) {
-      const pantryItem = itemsById.get(pr.itemId);
-      const itemName = pantryItem?.name || 'Item da despensa';
-      const itemCat = canonicalizeCategory(
-        pantryItem?.category || 'Mercearia',
-        mergedCategories
-      );
-      const qty = pr.quantity > 0 ? pr.quantity : 1;
-      const total = Math.round(pr.unitPrice * qty * 100) / 100;
-      lines.push({
-        id: `pr-${pr.id}`,
-        rawId: pr.id,
-        source: 'pantry_price',
-        name: itemName,
-        categoryLabel: itemCat,
-        establishment: pr.marketName.trim() || 'Supermercado',
-        date: pr.date,
-        quantity: qty,
-        unit: pantryItem?.unit || 'un',
-        unitPrice: pr.unitPrice,
-        totalAmount: total,
-        bucket: itemCat === 'Outros' ? 'outros' : 'mercado',
-        addedBy: pr.addedBy || fallbackMember,
-        pantryItem,
-      });
-    }
+    for (const ds of effectiveDatasets) {
+      const dsItemsById = new Map(ds.items.map((item) => [item.id, item]));
 
-    for (const ce of casualExpenses) {
-      const cat = canonicalizeCategory(ce.category, mergedCategories);
-      const normCat = normalizeCategoryKey(cat);
-      const isVehicleCat =
-        normCat.includes('veiculo') || normCat.includes('manutencao');
-      const qty = ce.quantity > 0 ? ce.quantity : 1;
-      const total =
-        ce.totalPrice > 0
-          ? ce.totalPrice
-          : Math.round(qty * ce.unitPrice * 100) / 100;
-      lines.push({
-        id: `cas-${ce.id}`,
-        rawId: ce.id,
-        source: 'casual',
-        name: ce.name,
-        categoryLabel: cat,
-        establishment: ce.marketName.trim() || 'Compra avulsa',
-        date: ce.date,
-        quantity: qty,
-        unit: ce.unit,
-        unitPrice: ce.unitPrice,
-        totalAmount: total,
-        bucket:
-          cat === 'Outros'
-            ? 'outros'
-            : isVehicleCat
-            ? 'veiculos_manutencao'
-            : 'avulsos',
-        addedBy: ce.addedBy || fallbackMember,
-      });
-    }
+      for (const pr of ds.priceRecords) {
+        const pantryItem = dsItemsById.get(pr.itemId);
+        const itemName = pantryItem?.name || 'Item da despensa';
+        const itemCat = canonicalizeCategory(
+          pantryItem?.category || 'Mercearia',
+          mergedCategories
+        );
+        const qty = pr.quantity > 0 ? pr.quantity : 1;
+        const total = Math.round(pr.unitPrice * qty * 100) / 100;
+        lines.push({
+          id: `${ds.householdId}::pr-${pr.id}`,
+          rawId: pr.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'pantry_price',
+          name: itemName,
+          categoryLabel: itemCat,
+          establishment: pr.marketName.trim() || 'Supermercado',
+          date: pr.date,
+          quantity: qty,
+          unit: pantryItem?.unit || 'un',
+          unitPrice: pr.unitPrice,
+          totalAmount: total,
+          bucket: itemCat === 'Outros' ? 'outros' : 'mercado',
+          addedBy: pr.addedBy || fallbackMember,
+          pantryItem,
+        });
+      }
 
-    for (const ex of extraItems) {
-      const cat = canonicalizeCategory(ex.category, mergedCategories);
-      const normCat = normalizeCategoryKey(cat);
-      const isVehicleCat =
-        normCat.includes('veiculo') || normCat.includes('manutencao');
-      const qty = ex.quantity > 0 ? ex.quantity : 1;
-      const unitP = ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
-      const total = Math.round(qty * unitP * 100) / 100;
-      lines.push({
-        id: `ext-${ex.id}`,
-        rawId: ex.id,
-        source: 'extra',
-        name: ex.name,
-        categoryLabel: cat,
-        establishment: ex.marketName?.trim() || 'Lista de compras (avulso)',
-        date: ex.addedAt || todayISO,
-        quantity: qty,
-        unit: ex.unit,
-        unitPrice: unitP,
-        totalAmount: total,
-        bucket:
-          cat === 'Outros'
-            ? 'outros'
-            : isVehicleCat
-            ? 'veiculos_manutencao'
-            : 'avulsos',
-        addedBy: ex.addedBy || fallbackMember,
-      });
-    }
+      for (const ce of ds.casualExpenses) {
+        const cat = canonicalizeCategory(ce.category, mergedCategories);
+        const normCat = normalizeCategoryKey(cat);
+        const isVehicleCat =
+          normCat.includes('veiculo') || normCat.includes('manutencao');
+        const qty = ce.quantity > 0 ? ce.quantity : 1;
+        const total =
+          ce.totalPrice > 0
+            ? ce.totalPrice
+            : Math.round(qty * ce.unitPrice * 100) / 100;
+        lines.push({
+          id: `${ds.householdId}::cas-${ce.id}`,
+          rawId: ce.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'casual',
+          name: ce.name,
+          categoryLabel: cat,
+          establishment: ce.marketName.trim() || 'Compra avulsa',
+          date: ce.date,
+          quantity: qty,
+          unit: ce.unit,
+          unitPrice: ce.unitPrice,
+          totalAmount: total,
+          bucket:
+            cat === 'Outros'
+              ? 'outros'
+              : isVehicleCat
+              ? 'veiculos_manutencao'
+              : 'avulsos',
+          addedBy: ce.addedBy || fallbackMember,
+        });
+      }
 
-    for (const fr of fuelRecords) {
-      lines.push({
-        id: `fuel-${fr.id}`,
-        rawId: fr.id,
-        source: 'fuel',
-        name: fr.vehicleName ? `${fr.fuelType} · ${fr.vehicleName}` : fr.fuelType,
-        categoryLabel: 'Combustível',
-        establishment: fr.stationName.trim() || 'Posto de combustível',
-        date: fr.date,
-        quantity: fr.liters,
-        unit: 'L',
-        unitPrice: fr.pricePerLiter,
-        totalAmount: fr.totalAmount,
-        bucket: 'combustivel',
-        addedBy: fallbackMember,
-      });
-    }
+      for (const ex of ds.extraItems) {
+        const cat = canonicalizeCategory(ex.category, mergedCategories);
+        const normCat = normalizeCategoryKey(cat);
+        const isVehicleCat =
+          normCat.includes('veiculo') || normCat.includes('manutencao');
+        const qty = ex.quantity > 0 ? ex.quantity : 1;
+        const unitP =
+          ex.unitPrice != null && ex.unitPrice > 0 ? ex.unitPrice : 0;
+        const total = Math.round(qty * unitP * 100) / 100;
+        lines.push({
+          id: `${ds.householdId}::ext-${ex.id}`,
+          rawId: ex.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'extra',
+          name: ex.name,
+          categoryLabel: cat,
+          establishment:
+            ex.marketName?.trim() || 'Lista de compras (avulso)',
+          date: ex.addedAt || todayISO,
+          quantity: qty,
+          unit: ex.unit,
+          unitPrice: unitP,
+          totalAmount: total,
+          bucket:
+            cat === 'Outros'
+              ? 'outros'
+              : isVehicleCat
+              ? 'veiculos_manutencao'
+              : 'avulsos',
+          addedBy: ex.addedBy || fallbackMember,
+        });
+      }
 
-    for (const vm of vehicleMaintenances) {
-      if (vm.skipFinanceTotal) continue;
-      if (!(vm.amount > 0)) continue;
-      lines.push({
-        id: `vmaint-${vm.id}`,
-        rawId: vm.id,
-        source: 'vehicle_maintenance',
-        name: vm.vehicleName ? `${vm.type} · ${vm.vehicleName}` : vm.type,
-        categoryLabel: 'Veículos / Manutenção',
-        establishment: vm.workshop?.trim() || 'Manutenção de veículo',
-        date: vm.date,
-        quantity: 1,
-        unit: 'serv',
-        unitPrice: vm.amount,
-        totalAmount: vm.amount,
-        bucket: 'veiculos_manutencao',
-        addedBy: fallbackMember,
-      });
-    }
+      for (const fr of ds.fuelRecords) {
+        lines.push({
+          id: `${ds.householdId}::fuel-${fr.id}`,
+          rawId: fr.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'fuel',
+          name: fr.vehicleName
+            ? `${fr.fuelType} · ${fr.vehicleName}`
+            : fr.fuelType,
+          categoryLabel: 'Combustível',
+          establishment: fr.stationName.trim() || 'Posto de combustível',
+          date: fr.date,
+          quantity: fr.liters,
+          unit: 'L',
+          unitPrice: fr.pricePerLiter,
+          totalAmount: fr.totalAmount,
+          bucket: 'combustivel',
+          addedBy: fallbackMember,
+        });
+      }
 
-    for (const vd of vehicleDocuments) {
-      const amt = vd.amount ?? 0;
-      if (!(amt > 0)) continue;
-      const targetName = vd.vehicleName?.trim() || vd.holderOrLabel?.trim();
-      lines.push({
-        id: `vdoc-${vd.id}`,
-        rawId: vd.id,
-        source: 'vehicle_document',
-        name: targetName ? `${vd.docType} · ${targetName}` : vd.docType,
-        categoryLabel: 'Veículos / Manutenção',
-        establishment:
-          vd.holderOrLabel?.trim() || 'Documentação e obrigações',
-        date: vd.paidDate || vd.dueDate,
-        quantity: 1,
-        unit: 'doc',
-        unitPrice: amt,
-        totalAmount: amt,
-        bucket: 'veiculos_manutencao',
-        addedBy: fallbackMember,
-      });
+      for (const vm of ds.vehicleMaintenances) {
+        if (vm.skipFinanceTotal) continue;
+        if (!(vm.amount > 0)) continue;
+        lines.push({
+          id: `${ds.householdId}::vmaint-${vm.id}`,
+          rawId: vm.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'vehicle_maintenance',
+          name: vm.vehicleName ? `${vm.type} · ${vm.vehicleName}` : vm.type,
+          categoryLabel: 'Veículos / Manutenção',
+          establishment: vm.workshop?.trim() || 'Manutenção de veículo',
+          date: vm.date,
+          quantity: 1,
+          unit: 'serv',
+          unitPrice: vm.amount,
+          totalAmount: vm.amount,
+          bucket: 'veiculos_manutencao',
+          addedBy: fallbackMember,
+        });
+      }
+
+      for (const vd of ds.vehicleDocuments) {
+        const amt = vd.amount ?? 0;
+        if (!(amt > 0)) continue;
+        const targetName =
+          vd.vehicleName?.trim() || vd.holderOrLabel?.trim();
+        lines.push({
+          id: `${ds.householdId}::vdoc-${vd.id}`,
+          rawId: vd.id,
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          source: 'vehicle_document',
+          name: targetName ? `${vd.docType} · ${targetName}` : vd.docType,
+          categoryLabel: 'Veículos / Manutenção',
+          establishment:
+            vd.holderOrLabel?.trim() || 'Documentação e obrigações',
+          date: vd.paidDate || vd.dueDate,
+          quantity: 1,
+          unit: 'doc',
+          unitPrice: amt,
+          totalAmount: amt,
+          bucket: 'veiculos_manutencao',
+          addedBy: fallbackMember,
+        });
+      }
     }
 
     return lines;
-  }, [
-    priceRecords,
-    casualExpenses,
-    extraItems,
-    fuelRecords,
-    vehicleMaintenances,
-    vehicleDocuments,
-    itemsById,
-    mergedCategories,
-    fallbackMember,
-    todayISO,
-  ]);
+  }, [effectiveDatasets, mergedCategories, fallbackMember, todayISO]);
 
   // Distinct available months & establishments for filters
   const monthOptions = useMemo(() => {
@@ -783,11 +1140,43 @@ export function MetricsView({
     };
   }, [normalizedSearch, filteredLines]);
 
+  // Per-house summary totals for Consolidated View
+  const houseBreakdown = useMemo(() => {
+    const totals = new Map<
+      string,
+      { householdId: string; label: string; amount: number; count: number }
+    >();
+    for (const ds of effectiveDatasets) {
+      totals.set(ds.householdId, {
+        householdId: ds.householdId,
+        label: ds.label,
+        amount: 0,
+        count: 0,
+      });
+    }
+    for (const line of filteredLines) {
+      const entry = totals.get(line.householdId);
+      if (entry) {
+        entry.amount =
+          Math.round((entry.amount + line.totalAmount) * 100) / 100;
+        entry.count += 1;
+      } else {
+        totals.set(line.householdId, {
+          householdId: line.householdId,
+          label: line.householdLabel,
+          amount: Math.round(line.totalAmount * 100) / 100,
+          count: 1,
+        });
+      }
+    }
+    return Array.from(totals.values()).sort((a, b) => b.amount - a.amount);
+  }, [effectiveDatasets, filteredLines]);
+
   // Filtered individual casual / out-of-routine records (both casualExpenses and extraItems)
   const filteredCasualExpenses = useMemo(
     () =>
-      casualExpenses
-        .filter((ce) => {
+      scopedCasualTagged
+        .filter(({ entry: ce }) => {
           if (
             selectedMonth !== 'all' &&
             !ce.date.startsWith(`${selectedMonth}-`)
@@ -810,9 +1199,9 @@ export function MetricsView({
           }
           return true;
         })
-        .sort((a, b) => b.date.localeCompare(a.date)),
+        .sort((a, b) => b.entry.date.localeCompare(a.entry.date)),
     [
-      casualExpenses,
+      scopedCasualTagged,
       selectedMonth,
       selectedEstablishment,
       selectedCategory,
@@ -823,8 +1212,8 @@ export function MetricsView({
 
   const filteredExtraItems = useMemo(
     () =>
-      extraItems
-        .filter((ex) => {
+      scopedExtraTagged
+        .filter(({ entry: ex }) => {
           const exDate = ex.addedAt || todayISO;
           if (
             selectedMonth !== 'all' &&
@@ -848,9 +1237,11 @@ export function MetricsView({
           }
           return true;
         })
-        .sort((a, b) => (b.addedAt || '').localeCompare(a.addedAt || '')),
+        .sort((a, b) =>
+          (b.entry.addedAt || '').localeCompare(a.entry.addedAt || '')
+        ),
     [
-      extraItems,
+      scopedExtraTagged,
       selectedMonth,
       selectedEstablishment,
       selectedCategory,
@@ -860,7 +1251,7 @@ export function MetricsView({
     ]
   );
 
-  // Confirmed purchases / receipts grouped by (date + establishment + kind)
+  // Confirmed purchases / receipts grouped by (householdId + date + establishment + kind)
   const purchaseGroups = useMemo<PurchaseGroup[]>(() => {
     const groupsMap = new Map<string, PurchaseGroup>();
 
@@ -873,7 +1264,9 @@ export function MetricsView({
             line.source === 'vehicle_document'
           ? 'manutencao'
           : 'mercado';
-      const key = `${kind}::${line.date}::${normalizeText(line.establishment)}`;
+      const key = `${kind}::${line.householdId}::${line.date}::${normalizeText(
+        line.establishment
+      )}`;
       const existing = groupsMap.get(key);
       if (existing) {
         existing.lines.push(line);
@@ -885,6 +1278,8 @@ export function MetricsView({
       } else {
         groupsMap.set(key, {
           id: key,
+          householdId: line.householdId,
+          householdLabel: line.householdLabel,
           establishment: line.establishment,
           date: line.date,
           addedBy: line.addedBy,
@@ -903,6 +1298,8 @@ export function MetricsView({
   // Product-level simple price comparison (products with referencePrice OR 2+ purchases)
   const productPriceComparisons = useMemo(() => {
     const rows: Array<{
+      householdId: string;
+      householdLabel: string;
       item: PantryItem;
       lastPaidPrice: number;
       lastMarket: string | null;
@@ -912,43 +1309,47 @@ export function MetricsView({
       recordsCount: number;
     }> = [];
 
-    for (const item of items) {
-      const recs = priceRecords
-        .filter((r) => r.itemId === item.id && r.unitPrice > 0)
-        .sort((a, b) => a.date.localeCompare(b.date));
+    for (const ds of effectiveDatasets) {
+      for (const item of ds.items) {
+        const recs = ds.priceRecords
+          .filter((r) => r.itemId === item.id && r.unitPrice > 0)
+          .sort((a, b) => a.date.localeCompare(b.date));
 
-      const hasRef = item.referencePrice != null && item.referencePrice > 0;
-      const hasMultiplePurchases = recs.length >= 2;
-      if (!hasRef && !hasMultiplePurchases) continue;
+        const hasRef = item.referencePrice != null && item.referencePrice > 0;
+        const hasMultiplePurchases = recs.length >= 2;
+        if (!hasRef && !hasMultiplePurchases) continue;
 
-      const latestRec = recs[recs.length - 1];
-      const lastPaidPrice =
-        item.lastPaidPrice != null && item.lastPaidPrice > 0
-          ? item.lastPaidPrice
-          : latestRec?.unitPrice ?? 0;
+        const latestRec = recs[recs.length - 1];
+        const lastPaidPrice =
+          item.lastPaidPrice != null && item.lastPaidPrice > 0
+            ? item.lastPaidPrice
+            : latestRec?.unitPrice ?? 0;
 
-      if (lastPaidPrice <= 0) continue;
+        if (lastPaidPrice <= 0) continue;
 
-      const recordPrices = recs.map((r) => r.unitPrice);
-      const minFromRecords =
-        recordPrices.length > 0 ? Math.min(...recordPrices) : lastPaidPrice;
-      const minPrice = hasRef
-        ? Math.min(item.referencePrice as number, minFromRecords)
-        : minFromRecords;
+        const recordPrices = recs.map((r) => r.unitPrice);
+        const minFromRecords =
+          recordPrices.length > 0 ? Math.min(...recordPrices) : lastPaidPrice;
+        const minPrice = hasRef
+          ? Math.min(item.referencePrice as number, minFromRecords)
+          : minFromRecords;
 
-      const cheapestRec = recs.find(
-        (r) => Math.abs(r.unitPrice - minFromRecords) < 0.005
-      );
+        const cheapestRec = recs.find(
+          (r) => Math.abs(r.unitPrice - minFromRecords) < 0.005
+        );
 
-      rows.push({
-        item,
-        lastPaidPrice,
-        lastMarket: latestRec?.marketName ?? null,
-        lastDate: latestRec?.date ?? null,
-        minPrice,
-        cheapestMarket: cheapestRec?.marketName ?? null,
-        recordsCount: recs.length,
-      });
+        rows.push({
+          householdId: ds.householdId,
+          householdLabel: ds.label,
+          item,
+          lastPaidPrice,
+          lastMarket: latestRec?.marketName ?? null,
+          lastDate: latestRec?.date ?? null,
+          minPrice,
+          cheapestMarket: cheapestRec?.marketName ?? null,
+          recordsCount: recs.length,
+        });
+      }
     }
 
     return rows.sort((a, b) => {
@@ -956,21 +1357,48 @@ export function MetricsView({
       const diffB = Math.abs(b.lastPaidPrice - b.minPrice);
       return diffB - diffA;
     });
-  }, [items, priceRecords]);
+  }, [effectiveDatasets]);
 
-  // Existing Market Basket Savings + Pantry Forecasts
+  // Existing Market Basket Savings + Pantry Forecasts (strictly scoped to effectiveDatasets)
+  const scopedItemsFlat = useMemo(
+    () => effectiveDatasets.flatMap((ds) => ds.items),
+    [effectiveDatasets]
+  );
+  const scopedPriceRecordsFlat = useMemo(
+    () => effectiveDatasets.flatMap((ds) => ds.priceRecords),
+    [effectiveDatasets]
+  );
+
+  const scopedItemOriginById = useMemo(() => {
+    const map = new Map<
+      string,
+      { householdId: string; householdLabel: string }
+    >();
+    for (const entry of scopedItemsTagged) {
+      map.set(entry.item.id, {
+        householdId: entry.householdId,
+        householdLabel: entry.householdLabel,
+      });
+    }
+    return map;
+  }, [scopedItemsTagged]);
+
   const allPantryComparison = analyzeShoppingListSavings(
-    items.map((item) => ({
+    scopedItemsFlat.map((item) => ({
       item,
       quantity: item.lastPurchaseQuantity > 0 ? item.lastPurchaseQuantity : 1,
     })),
-    priceRecords
+    scopedPriceRecordsFlat
   );
 
-  const itemsWithForecast = items.map((item) => ({
-    item,
-    forecast: calculateForecast(item, todayISO),
-  }));
+  const itemsWithForecast = scopedItemsTagged.map(
+    ({ item, householdId, householdLabel }) => ({
+      item,
+      householdId,
+      householdLabel,
+      forecast: calculateForecast(item, todayISO),
+    })
+  );
 
   const next7Days = itemsWithForecast
     .filter(({ forecast }) => forecast.daysRemaining <= 7)
@@ -1086,6 +1514,9 @@ export function MetricsView({
     const marketName = formMarket.trim() || 'Compra avulsa';
 
     if (editTarget.kind === 'new_casual') {
+      if (!isConsolidatedView && financesScope !== currentHouseholdId) {
+        setFinancesScope(currentHouseholdId);
+      }
       onAddCasualExpense({
         name: cleanName,
         category: resolvedCategory,
@@ -1136,9 +1567,12 @@ export function MetricsView({
 
   const totalAvulsosFilteredValue =
     Math.round(
-      (filteredCasualExpenses.reduce((acc, ce) => acc + ce.totalPrice, 0) +
+      (filteredCasualExpenses.reduce(
+        (acc, { entry: ce }) => acc + ce.totalPrice,
+        0
+      ) +
         filteredExtraItems.reduce(
-          (acc, ex) =>
+          (acc, { entry: ex }) =>
             acc +
             (ex.unitPrice != null && ex.unitPrice > 0
               ? ex.unitPrice * ex.quantity
@@ -1150,7 +1584,7 @@ export function MetricsView({
 
   return (
     <div className="space-y-6">
-      {/* Header + Filters (Month/Year, Establishment, Product Search) */}
+      {/* Header + Multi-Household Scope Selector + Filters */}
       <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1159,10 +1593,21 @@ export function MetricsView({
             </div>
             <div>
               <h1 className="text-base sm:text-lg font-bold text-slate-900">
-                Finanças da Casa
+                {isConsolidatedView
+                  ? 'Finanças · Consolidado'
+                  : `Finanças · ${
+                      linkedHouseholds.find((h) => h.id === financesScope)
+                        ?.label || activeHouseholdLabel
+                    }`}
               </h1>
               <p className="text-xs text-slate-500">
-                Controle mensal, compras, avulsos, combustível e economia
+                {isConsolidatedView
+                  ? `Visão unificada de ${effectiveDatasets.length} ${
+                      effectiveDatasets.length === 1
+                        ? 'casa vinculada'
+                        : 'casas vinculadas'
+                    } neste aparelho`
+                  : 'Controle mensal, compras, avulsos, combustível e economia'}
               </p>
             </div>
           </div>
@@ -1176,6 +1621,233 @@ export function MetricsView({
             <span>Novo Gasto Avulso</span>
           </button>
         </div>
+
+        {/* Multi-Household Scope Switcher (Individual House vs Consolidated) */}
+        {linkedHouseholds.length > 0 && (
+          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <Building2 className="w-3.5 h-3.5 text-[#059669]" />
+                <span>Escopo Financeiro</span>
+              </span>
+              {!isViewingActiveHouseOnly && (
+                <button
+                  type="button"
+                  onClick={() => void loadExternalFinancesScope(financesScope)}
+                  disabled={isLoadingScope}
+                  className="text-[11px] font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${isLoadingScope ? 'animate-spin' : ''}`}
+                  />
+                  <span>Atualizar casas</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {linkedHouseholds.map((house) => {
+                const isSelected = financesScope === house.id;
+                return (
+                  <button
+                    key={house.id}
+                    type="button"
+                    onClick={() => {
+                      setScopeNotice(null);
+                      setFinancesScope(house.id);
+                    }}
+                    className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 border ${
+                      isSelected
+                        ? 'bg-slate-900 border-slate-900 text-white'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Home className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate max-w-[160px]">{house.label}</span>
+                  </button>
+                );
+              })}
+
+              {linkedHouseholds.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScopeNotice(null);
+                    setFinancesScope('consolidated');
+                  }}
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 border ${
+                    isConsolidatedView
+                      ? 'bg-[#059669] border-[#059669] text-white'
+                      : 'bg-white border-emerald-200 text-[#059669] hover:bg-emerald-50'
+                  }`}
+                >
+                  <Building2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Consolidado (Todas)</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {scopeError && (
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-[#DC2626] font-medium">
+            {scopeError}
+          </div>
+        )}
+
+        {unauthorizedIds.length > 0 && (
+          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 space-y-2.5 text-xs text-amber-950">
+            <div className="flex items-start gap-2">
+              <Lock className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+              <div className="space-y-1 flex-1">
+                <p className="font-bold text-amber-950">
+                  PIN alterado ou pendente de validação
+                </p>
+                <p className="leading-relaxed">
+                  Para proteger a privacidade, os dados das casas abaixo ficam ocultos até que o PIN atual seja validado no Supabase:
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {unauthorizedIds.map((id) => {
+                const houseMeta = linkedHouseholds.find((h) => h.id === id);
+                const label = houseMeta?.label || id;
+                const isPromptingThis = pinPromptHouseId === id;
+
+                return (
+                  <div
+                    key={id}
+                    className="p-2.5 rounded-xl bg-white border border-amber-200/80 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-slate-900">{label}</span>
+                        {houseMeta?.invite_code &&
+                          houseMeta.invite_code !== label && (
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                              ({houseMeta.invite_code})
+                            </span>
+                          )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isPromptingThis) {
+                              setPinPromptHouseId(null);
+                              setPinPromptError(null);
+                            } else {
+                              setPinPromptHouseId(id);
+                              setPinPromptValue('');
+                              setPinPromptError(null);
+                            }
+                          }}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-[#059669] text-white text-xs font-semibold hover:bg-emerald-700"
+                        >
+                          {isPromptingThis ? 'Cancelar' : 'Informar novo PIN'}
+                        </button>
+                        {houseMeta && onSwitchLinkedHousehold && (
+                          <button
+                            type="button"
+                            onClick={() => void onSwitchLinkedHousehold(houseMeta)}
+                            className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 text-xs font-semibold hover:bg-slate-100"
+                          >
+                            Alternar casa
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isPromptingThis && (
+                      <form
+                        onSubmit={handleValidateExternalPinSubmit}
+                        className="pt-1 space-y-2"
+                      >
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showPinPrompt ? 'text' : 'password'}
+                              inputMode="numeric"
+                              pattern="[0-9]{4,6}"
+                              maxLength={6}
+                              autoFocus
+                              required
+                              value={pinPromptValue}
+                              onChange={(e) =>
+                                setPinPromptValue(sanitizePinInput(e.target.value))
+                              }
+                              placeholder="Digite o novo PIN (4 dígitos)"
+                              className="w-full min-h-[38px] pl-3 pr-10 rounded-lg border border-slate-300 font-mono text-sm tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPinPrompt((prev) => !prev)}
+                              aria-label={
+                                showPinPrompt ? 'Ocultar PIN' : 'Mostrar PIN'
+                              }
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                            >
+                              {showPinPrompt ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={isValidatingExternalPin}
+                            className="min-h-[38px] px-3.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 shrink-0"
+                          >
+                            {isValidatingExternalPin
+                              ? 'Validando...'
+                              : 'Validar PIN'}
+                          </button>
+                        </div>
+                        {pinPromptError && (
+                          <p className="text-[11px] font-medium text-[#DC2626]">
+                            {pinPromptError}
+                          </p>
+                        )}
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {scopeNotice && (
+          <div className="p-3 rounded-xl bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>{scopeNotice.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {scopeNotice.targetHouse && onSwitchLinkedHousehold && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = scopeNotice.targetHouse;
+                    setScopeNotice(null);
+                    if (target) {
+                      onSwitchLinkedHousehold(target);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white font-semibold transition-colors"
+                >
+                  Alternar para {scopeNotice.targetHouse.label}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setScopeNotice(null)}
+                className="text-slate-300 hover:text-white font-semibold"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Filter Controls */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -1417,6 +2089,52 @@ export function MetricsView({
             ))}
           </div>
         </div>
+
+        {/* Consolidated Per-House Breakdown */}
+        {isConsolidatedView && houseBreakdown.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Total por Casa ({formatMonthLabel(selectedMonth)})
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {houseBreakdown.map((hb) => {
+                const pct =
+                  categoryBreakdown.grandTotal > 0
+                    ? Math.round(
+                        (hb.amount / categoryBreakdown.grandTotal) * 100
+                      )
+                    : 0;
+                return (
+                  <button
+                    key={hb.householdId}
+                    type="button"
+                    onClick={() => setFinancesScope(hb.householdId)}
+                    className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 hover:border-emerald-300 hover:bg-emerald-50/40 text-left space-y-1.5 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-800 truncate inline-flex items-center gap-1.5">
+                        <Home className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <span className="truncate">{hb.label}</span>
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                        {pct}%
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                        {formatCurrencyBR(hb.amount)}
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                        {hb.count}{' '}
+                        {hb.count === 1 ? 'lançamento' : 'lançamentos'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 1. Histórico de Compras e Avulsos (Visibilidade total + Editar/Excluir) */}
@@ -1483,21 +2201,29 @@ export function MetricsView({
             ) : (
               <ul className="divide-y divide-slate-100">
                 {/* Active extra_items from Lista de Compras (households.extra_items) */}
-                {filteredExtraItems.map((ex) => {
+                {filteredExtraItems.map(({ entry: ex, householdId, householdLabel }) => {
                   const total =
                     ex.unitPrice != null && ex.unitPrice > 0
                       ? Math.round(ex.unitPrice * ex.quantity * 100) / 100
                       : null;
+                  const canMutateRow = householdId === currentHouseholdId;
 
                   return (
                     <li
-                      key={`extra-${ex.id}`}
+                      key={`extra-${householdId}-${ex.id}`}
                       className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
                     >
                       <div className="min-w-0 flex-1">
-                        <span className="block text-sm font-semibold text-slate-900 truncate">
-                          {ex.name}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {ex.name}
+                          </span>
+                          {showHouseOriginBadge && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                              {householdLabel}
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
                           <span className="font-medium text-amber-700">
                             Avulso na lista
@@ -1528,7 +2254,7 @@ export function MetricsView({
                           <span className="font-mono text-xs sm:text-sm font-bold tabular-nums text-slate-900 mr-1">
                             {formatCurrencyBR(total)}
                           </span>
-                        ) : (
+                        ) : canMutateRow ? (
                           <button
                             type="button"
                             onClick={() => openEditExtraModal(ex, true)}
@@ -1536,116 +2262,147 @@ export function MetricsView({
                           >
                             Informar R$
                           </button>
+                        ) : null}
+                        {canMutateRow && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditExtraModal(ex, true)}
+                              title="Registrar como compra paga"
+                              aria-label={`Registrar ${ex.name} como compra paga`}
+                              className="min-h-[40px] min-w-[40px] rounded-xl text-[#059669] hover:bg-emerald-50 flex items-center justify-center transition-colors"
+                            >
+                              <Check className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditExtraModal(ex, false)}
+                              aria-label={`Editar ${ex.name}`}
+                              className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({
+                                  kind: 'extra',
+                                  id: ex.id,
+                                  payload: {
+                                    itemName: ex.name,
+                                    details: `${ex.category} · ${formatQuantityBR(
+                                      ex.quantity
+                                    )} ${ex.unit}${
+                                      total !== null
+                                        ? ` · ${formatCurrencyBR(total)}`
+                                        : ''
+                                    }`,
+                                  },
+                                })
+                              }
+                              aria-label={`Excluir ${ex.name}`}
+                              className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => openEditExtraModal(ex, true)}
-                          title="Registrar como compra paga"
-                          aria-label={`Registrar ${ex.name} como compra paga`}
-                          className="min-h-[40px] min-w-[40px] rounded-xl text-[#059669] hover:bg-emerald-50 flex items-center justify-center transition-colors"
-                        >
-                          <Check className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEditExtraModal(ex, false)}
-                          aria-label={`Editar ${ex.name}`}
-                          className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDeleteTarget({
-                              kind: 'extra',
-                              id: ex.id,
-                              payload: {
-                                itemName: ex.name,
-                                details: `${ex.category} · ${formatQuantityBR(
-                                  ex.quantity
-                                )} ${ex.unit}${
-                                  total !== null
-                                    ? ` · ${formatCurrencyBR(total)}`
-                                    : ''
-                                }`,
-                              },
-                            })
-                          }
-                          aria-label={`Excluir ${ex.name}`}
-                          className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
                       </div>
                     </li>
                   );
                 })}
 
                 {/* Recorded casual_expenses (from NFC-e or manual entry) */}
-                {filteredCasualExpenses.map((ce) => (
-                  <li
-                    key={`casual-${ce.id}`}
-                    className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <span className="block text-sm font-semibold text-slate-900 truncate">
-                        {ce.name}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
-                        <span>{ce.category}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{ce.marketName}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          {formatQuantityBR(ce.quantity)} {ce.unit}
-                          {ce.unitPrice > 0
-                            ? ` (${formatCurrencyBR(ce.unitPrice)}/${ce.unit})`
-                            : ''}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          {formatShortDateBR(ce.date)}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>por {ce.addedBy || fallbackMember}</span>
+                {filteredCasualExpenses.map(({ entry: ce, householdId, householdLabel }) => {
+                  const canMutateRow = householdId === currentHouseholdId;
+                  return (
+                    <li
+                      key={`casual-${householdId}-${ce.id}`}
+                      className="py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {ce.name}
+                          </span>
+                          {showHouseOriginBadge && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                              {householdLabel}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
+                          <span>{ce.category}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{ce.marketName}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {formatQuantityBR(ce.quantity)} {ce.unit}
+                            {ce.unitPrice > 0
+                              ? ` (${formatCurrencyBR(ce.unitPrice)}/${ce.unit})`
+                              : ''}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {formatShortDateBR(ce.date)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>por {ce.addedBy || fallbackMember}</span>
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                      <span className="font-mono text-xs sm:text-sm font-bold tabular-nums text-slate-900 mr-1">
-                        {formatCurrencyBR(ce.totalPrice)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => openEditCasualModal(ce)}
-                        aria-label={`Editar ${ce.name}`}
-                        className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDeleteTarget({
-                            kind: 'casual',
-                            id: ce.id,
-                            payload: {
-                              itemName: ce.name,
-                              details: `${ce.marketName} · ${formatShortDateBR(
-                                ce.date
-                              )} · ${formatCurrencyBR(ce.totalPrice)}`,
-                            },
-                          })
-                        }
-                        aria-label={`Excluir ${ce.name}`}
-                        className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </li>
-                ))}
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                        <span className="font-mono text-xs sm:text-sm font-bold tabular-nums text-slate-900 mr-1">
+                          {formatCurrencyBR(ce.totalPrice)}
+                        </span>
+                        {canMutateRow ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditCasualModal(ce)}
+                              aria-label={`Editar ${ce.name}`}
+                              className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center transition-colors"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({
+                                  kind: 'casual',
+                                  id: ce.id,
+                                  payload: {
+                                    itemName: ce.name,
+                                    details: `${ce.marketName} · ${formatShortDateBR(
+                                      ce.date
+                                    )} · ${formatCurrencyBR(ce.totalPrice)}`,
+                                  },
+                                })
+                              }
+                              aria-label={`Excluir ${ce.name}`}
+                              className="min-h-[40px] min-w-[40px] rounded-xl text-slate-400 hover:text-[#EF4444] hover:bg-red-50 flex items-center justify-center transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              promptSwitchToHouseForEdit(
+                                householdId,
+                                householdLabel
+                              )
+                            }
+                            className="min-h-[34px] px-2 rounded-lg border border-slate-200 text-[11px] font-medium text-slate-500 hover:text-slate-800"
+                          >
+                            {householdLabel}
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -1696,6 +2453,8 @@ export function MetricsView({
                     group.date === focusedReceiptEntry.date &&
                     normalizeText(group.establishment) ===
                       normalizeText(focusedReceiptEntry.marketName);
+                  const canMutateGroup =
+                    group.householdId === currentHouseholdId;
 
                   return (
                     <div
@@ -1732,9 +2491,16 @@ export function MetricsView({
                               )}
                             </div>
                             <div className="min-w-0">
-                              <span className="block text-sm font-bold text-slate-900 truncate">
-                                {group.establishment}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-sm font-bold text-slate-900 truncate">
+                                  {group.establishment}
+                                </span>
+                                {showHouseOriginBadge && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                                    {group.householdLabel}
+                                  </span>
+                                )}
+                              </div>
                               <span className="block text-xs text-slate-500 truncate">
                                 <span className="font-mono tabular-nums">
                                   {formatFullDateBR(group.date)}
@@ -1760,7 +2526,7 @@ export function MetricsView({
                           </div>
                         </button>
 
-                        {onDeletePurchaseGroup && (
+                        {onDeletePurchaseGroup && canMutateGroup && (
                           <button
                             type="button"
                             onClick={() => {
@@ -1826,7 +2592,7 @@ export function MetricsView({
                                 className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                               >
                                 <div className="min-w-0 flex-1">
-                                  {line.pantryItem ? (
+                                  {line.pantryItem && canMutateGroup ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -1867,7 +2633,7 @@ export function MetricsView({
                                   <span className="font-mono font-bold tabular-nums text-slate-800 mr-0.5">
                                     {formatCurrencyBR(line.totalAmount)}
                                   </span>
-                                  {line.source !== 'extra' && (
+                                  {line.source !== 'extra' && canMutateGroup && (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -1949,38 +2715,57 @@ export function MetricsView({
         {/* Simple per-product comparison: last paid vs min reference */}
         {productPriceComparisons.length > 0 && (
           <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden">
-            {productPriceComparisons.map((entry) => (
-              <button
-                key={entry.item.id}
-                type="button"
-                onClick={() => onSelectItem(entry.item)}
-                className="w-full px-3.5 py-3 bg-white hover:bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-left transition-colors"
-              >
-                <div className="min-w-0">
-                  <span className="block text-sm font-bold text-slate-900 truncate">
-                    {entry.item.name}
-                  </span>
-                  <span className="block text-xs text-slate-500">
-                    Menor preço:{' '}
-                    <span className="font-mono font-semibold tabular-nums text-slate-700">
-                      {formatCurrencyBR(entry.minPrice)}/{entry.item.unit}
+            {productPriceComparisons.map((entry) => {
+              const canOpenItem = entry.householdId === currentHouseholdId;
+              return (
+                <button
+                  key={`${entry.householdId}-${entry.item.id}`}
+                  type="button"
+                  onClick={() => {
+                    if (canOpenItem) {
+                      onSelectItem(entry.item);
+                    } else {
+                      promptSwitchToHouseForEdit(
+                        entry.householdId,
+                        entry.householdLabel
+                      );
+                    }
+                  }}
+                  className="w-full px-3.5 py-3 bg-white hover:bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-left transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-bold text-slate-900 truncate">
+                        {entry.item.name}
+                      </span>
+                      {showHouseOriginBadge && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                          {entry.householdLabel}
+                        </span>
+                      )}
+                    </div>
+                    <span className="block text-xs text-slate-500">
+                      Menor preço:{' '}
+                      <span className="font-mono font-semibold tabular-nums text-slate-700">
+                        {formatCurrencyBR(entry.minPrice)}/{entry.item.unit}
+                      </span>
+                      {entry.cheapestMarket ? ` (${entry.cheapestMarket})` : ''}
+                      {entry.lastMarket ? ` · Último em ${entry.lastMarket}` : ''}
                     </span>
-                    {entry.cheapestMarket ? ` (${entry.cheapestMarket})` : ''}
-                    {entry.lastMarket ? ` · Último em ${entry.lastMarket}` : ''}
-                  </span>
-                </div>
+                  </div>
 
-                <div className="flex items-center gap-2.5 shrink-0">
-                  <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
-                    {formatCurrencyBR(entry.lastPaidPrice)}/{entry.item.unit}
-                  </span>
-                  <PriceComparisonTag
-                    currentPrice={entry.lastPaidPrice}
-                    referencePrice={entry.minPrice}
-                  />
-                </div>
-              </button>
-            ))}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+                      {formatCurrencyBR(entry.lastPaidPrice)}/{entry.item.unit}
+                    </span>
+                    <PriceComparisonTag
+                      currentPrice={entry.lastPaidPrice}
+                      referencePrice={entry.minPrice}
+                    />
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -1993,7 +2778,7 @@ export function MetricsView({
         ) : (
           <div className="space-y-4">
             <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-xs sm:text-sm text-slate-800">
-              Considerando sua despensa completa, o mercado mais econômico tem
+              Considerando a despensa selecionada, o mercado mais econômico tem
               sido{' '}
               <strong className="text-[#059669]">
                 {allPantryComparison.bestMarket}
@@ -2007,21 +2792,42 @@ export function MetricsView({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {allPantryComparison.itemDetails.map((detail) => {
+                const origin = scopedItemOriginById.get(detail.item.id);
+                const detailHouseholdId =
+                  origin?.householdId ?? currentHouseholdId;
+                const detailHouseholdLabel =
+                  origin?.householdLabel ?? activeHouseholdLabel;
                 const prices = getLatestPricesByMarket(
                   detail.item.id,
-                  priceRecords
+                  scopedPriceRecordsFlat
                 );
                 return (
                   <button
-                    key={detail.item.id}
+                    key={`${detailHouseholdId}-${detail.item.id}`}
                     type="button"
-                    onClick={() => onSelectItem(detail.item)}
+                    onClick={() => {
+                      if (detailHouseholdId === currentHouseholdId) {
+                        onSelectItem(detail.item);
+                      } else {
+                        promptSwitchToHouseForEdit(
+                          detailHouseholdId,
+                          detailHouseholdLabel
+                        );
+                      }
+                    }}
                     className="p-3.5 rounded-xl border border-slate-200/80 bg-slate-50/60 hover:bg-slate-50 text-left space-y-2 transition-colors"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-slate-900 truncate">
-                        {detail.item.name}
-                      </span>
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className="text-sm font-bold text-slate-900 truncate">
+                          {detail.item.name}
+                        </span>
+                        {showHouseOriginBadge && (
+                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                            {detailHouseholdLabel}
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-xs font-bold tabular-nums text-[#059669] shrink-0">
                         Economia de {formatCurrencyBR(detail.totalSaving)}
                       </span>
@@ -2090,17 +2896,30 @@ export function MetricsView({
             </p>
           ) : (
             <ul className="divide-y divide-slate-100">
-              {next7Days.map(({ item, forecast }) => (
-                <li key={item.id}>
+              {next7Days.map(({ item, householdId, householdLabel, forecast }) => (
+                <li key={`${householdId}-${item.id}`}>
                   <button
                     type="button"
-                    onClick={() => onSelectItem(item)}
+                    onClick={() => {
+                      if (householdId === currentHouseholdId) {
+                        onSelectItem(item);
+                      } else {
+                        promptSwitchToHouseForEdit(householdId, householdLabel);
+                      }
+                    }}
                     className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 rounded-lg px-1.5 -mx-1.5 transition-colors min-h-[52px]"
                   >
                     <div className="min-w-0">
-                      <span className="block text-sm font-semibold text-slate-900 truncate">
-                        {item.name}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-semibold text-slate-900 truncate">
+                          {item.name}
+                        </span>
+                        {showHouseOriginBadge && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                            {householdLabel}
+                          </span>
+                        )}
+                      </div>
                       <span className="block text-xs text-slate-500">
                         {item.category} · Previsão{' '}
                         <span className="font-mono tabular-nums">
@@ -2148,7 +2967,7 @@ export function MetricsView({
             </p>
           ) : (
             <div className="space-y-3.5">
-              {highTurnover.map(({ item, forecast }) => {
+              {highTurnover.map(({ item, householdId, householdLabel, forecast }) => {
                 const cycleDays =
                   forecast.averageIntervalDays ?? forecast.expectedCycleDays;
                 const turnoverScore = Math.max(
@@ -2160,14 +2979,25 @@ export function MetricsView({
 
                 return (
                   <button
-                    key={item.id}
+                    key={`${householdId}-${item.id}`}
                     type="button"
-                    onClick={() => onSelectItem(item)}
+                    onClick={() => {
+                      if (householdId === currentHouseholdId) {
+                        onSelectItem(item);
+                      } else {
+                        promptSwitchToHouseForEdit(householdId, householdLabel);
+                      }
+                    }}
                     className="w-full text-left space-y-1.5 group"
                   >
                     <div className="flex items-baseline justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-900 group-hover:text-[#059669] truncate">
-                        {item.name}
+                      <span className="font-semibold text-slate-900 group-hover:text-[#059669] truncate inline-flex items-center gap-1.5">
+                        <span className="truncate">{item.name}</span>
+                        {showHouseOriginBadge && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                            {householdLabel}
+                          </span>
+                        )}
                       </span>
                       <span className="font-mono tabular-nums text-slate-600 shrink-0">
                         a cada <strong>{cycleDays}d</strong> ·{' '}
@@ -2200,7 +3030,7 @@ export function MetricsView({
             ? 'Editar Item Avulso da Lista'
             : 'Editar Gasto Avulso'
         }
-        subtitle="Alterações sincronizadas imediatamente com todos os celulares da casa"
+        subtitle={`Gravado exclusivamente em ${activeHouseholdLabel} e sincronizado com esta casa`}
       >
         <form onSubmit={handleSaveModal} className="space-y-3.5">
           <div>

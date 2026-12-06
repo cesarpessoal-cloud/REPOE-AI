@@ -9,6 +9,7 @@ import consultarNotaHandler, {
   type ApiResponse,
 } from './api/consultar-nota.ts';
 import parsePhotoHandler from './api/nfce/parse-photo.ts';
+import adminVerifyHandler from './api/admin/verify.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,11 +33,19 @@ async function startServer() {
       res as unknown as ApiResponse
     );
 
+  const bridgeAdminVerify = (req: Request, res: Response) =>
+    adminVerifyHandler(
+      req as unknown as ApiRequest,
+      res as unknown as ApiResponse
+    );
+
   app.post('/api/consultar-nota', smallJson, bridgeConsultarNota);
   app.get('/api/consultar-nota', bridgeConsultarNota);
   app.post('/api/nfce/parse', smallJson, bridgeConsultarNota);
   app.post('/api/nfce/parse-photo', photoJson, bridgeParsePhoto);
   app.options('/api/nfce/parse-photo', bridgeParsePhoto);
+  app.post('/api/admin/verify', smallJson, bridgeAdminVerify);
+  app.options('/api/admin/verify', bridgeAdminVerify);
 
   app.use(
     (

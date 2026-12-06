@@ -70,7 +70,7 @@ export function VehicleMaintenancePanel({
   const [formVehicleId, setFormVehicleId] = useState<string>(
     selectedVehicleId !== 'all'
       ? selectedVehicleId
-      : vehicles[0]?.id ?? 'veh-clio'
+      : vehicles[0]?.id ?? ''
   );
   const [formType, setFormType] = useState<MaintenanceType>(
     'Troca de Óleo e Filtros'
@@ -259,7 +259,7 @@ export function VehicleMaintenancePanel({
       override?.vehicleId ||
       candidate.suggestedVehicleId ||
       (selectedVehicleId !== 'all' ? selectedVehicleId : vehicles[0]?.id) ||
-      'veh-clio';
+      '';
     const targetVeh =
       vehicles.find((v) => v.id === targetVehId) ?? vehicles[0];
     const targetType = override?.type ?? candidate.suggestedType;
@@ -707,7 +707,7 @@ export function VehicleMaintenancePanel({
                     (selectedVehicleId !== 'all'
                       ? selectedVehicleId
                       : vehicles[0]?.id) ||
-                    'veh-clio';
+                    '';
                   const maintType = ov?.type ?? cand.suggestedType;
                   const defaultOdo = vehicleOdometers.get(vehId) ?? 0;
                   const odoInput =

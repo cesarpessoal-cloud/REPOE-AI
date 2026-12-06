@@ -3,6 +3,7 @@ import {
   Ban,
   Download,
   RotateCcw,
+  Shield,
   Undo2,
   Upload,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ interface BackupModalProps {
   onExport: () => BackupPayload;
   onImport: (payload: BackupPayload) => void;
   onResetDemo: () => void;
+  onOpenAdmin?: () => void;
 }
 
 export function BackupModal({
@@ -28,6 +30,7 @@ export function BackupModal({
   onExport,
   onImport,
   onResetDemo,
+  onOpenAdmin,
 }: BackupModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -210,6 +213,22 @@ export function BackupModal({
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Restaurar itens iniciais de exemplo</span>
             </button>
+          )}
+
+          {onOpenAdmin && (
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAdmin();
+                }}
+                className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-400 hover:text-slate-700 inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Admin</span>
+              </button>
+            </div>
           )}
         </div>
       </div>

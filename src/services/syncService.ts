@@ -1,11 +1,13 @@
 import { createClient, RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
 import {
+  AdminHouseholdSummary,
   CasualExpense,
   Category,
   ExtraShoppingItem,
   FuelRecord,
   FuelReferencePrices,
   HistoryRecord,
+  HouseholdMember,
   IgnoredItem,
   ImportedReceiptEntry,
   PantryItem,
@@ -129,12 +131,27 @@ export function normalizeInviteCode(raw: string): string {
     .replace(/\s+/g, '-');
 }
 
+export const DEFAULT_INITIAL_PIN = '0000';
+
 export function sanitizePinInput(raw: string): string {
   return raw.replace(/\D/g, '').slice(0, 6);
 }
 
+export function sanitizeFourDigitPinInput(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 4);
+}
+
 export function isValidPin(raw: string): boolean {
   return /^\d{4,6}$/.test(raw.trim());
+}
+
+export function isDefaultInitialPin(raw: string | null | undefined): boolean {
+  return sanitizePinInput(raw || '') === DEFAULT_INITIAL_PIN;
+}
+
+export function isValidPersonalFourDigitPin(raw: string): boolean {
+  const clean = sanitizePinInput(raw);
+  return /^\d{4}$/.test(clean) && clean !== DEFAULT_INITIAL_PIN;
 }
 
 export function pinsMatch(expected: string, candidate: string): boolean {
@@ -148,6 +165,22 @@ export function pinsMatch(expected: string, candidate: string): boolean {
 
 export const HOUSEHOLD_CODE_STORAGE_KEY = 'household_code';
 export const HOUSEHOLD_PIN_STORAGE_KEY = 'household_pin';
+const DEVICE_MEMBER_ID_KEY = 'repoe-ai:device-member-id';
+export const PROTECTED_ADMIN_HOUSEHOLD_CODE = 'CASA-5918';
+
+export function getOrCreateDeviceMemberId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_MEMBER_ID_KEY)?.trim();
+    if (existing) return existing;
+    const created = `usr-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    localStorage.setItem(DEVICE_MEMBER_ID_KEY, created);
+    return created;
+  } catch {
+    return `usr-${Date.now().toString(36)}`;
+  }
+}
 
 export function saveHouseholdSessionCredentials(code: string, pin: string): void {
   try {
@@ -209,6 +242,7 @@ create table if not exists public.households (
   vehicle_documents jsonb not null default '[]'::jsonb,
   categories jsonb not null default '[]'::jsonb,
   imported_receipt_keys jsonb not null default '[]'::jsonb,
+  members jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now()
 );
 
@@ -223,6 +257,7 @@ alter table public.households add column if not exists vehicle_maintenances json
 alter table public.households add column if not exists vehicle_documents jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists categories jsonb not null default '[]'::jsonb;
 alter table public.households add column if not exists imported_receipt_keys jsonb not null default '[]'::jsonb;
+alter table public.households add column if not exists members jsonb not null default '[]'::jsonb;
 
 create table if not exists public.items (
   id text primary key,
@@ -300,7 +335,156 @@ create policy "Allow household access" on public.households for all using (true)
 create policy "Allow items access" on public.items for all using (true) with check (true);
 create policy "Allow history access" on public.purchase_history for all using (true) with check (true);
 create policy "Allow prices access" on public.price_records for all using (true) with check (true);
-create policy "Allow ignored access" on public.ignored_items for all using (true) with check (true);`;
+create policy "Allow ignored access" on public.ignored_items for all using (true) with check (true);
+
+-- Funções RPC do Painel Super Admin (substitua ALTERE-ESTA-SENHA-MESTRA pela sua senha mestra)
+create or replace function public.admin_list_households(admin_secret text)
+returns table (
+  id uuid,
+  invite_code text,
+  last_updated_at timestamptz,
+  last_updated_by text,
+  created_at timestamptz,
+  members jsonb,
+  items_count bigint,
+  purchase_history_count bigint
+)
+language plpgsql
+security definer
+as $$
+begin
+  if coalesce(admin_secret, '') <> 'ALTERE-ESTA-SENHA-MESTRA' then
+    raise exception 'Unauthorized: invalid admin_secret';
+  end if;
+
+  return query
+  select
+    h.id,
+    h.invite_code,
+    h.last_updated_at,
+    h.last_updated_by,
+    h.created_at,
+    coalesce(h.members, '[]'::jsonb) as members,
+    (select count(*) from public.items i where i.household_id = h.id) as items_count,
+    (select count(*) from public.purchase_history ph where ph.household_id = h.id) as purchase_history_count
+  from public.households h
+  order by coalesce(h.last_updated_at, h.created_at) desc;
+end;
+$$;
+
+create or replace function public.admin_update_invite_code(
+  target_household_id uuid,
+  new_invite_code text,
+  admin_secret text
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if coalesce(admin_secret, '') <> 'ALTERE-ESTA-SENHA-MESTRA' then
+    raise exception 'Unauthorized: invalid admin_secret';
+  end if;
+
+  update public.households
+  set invite_code = upper(trim(new_invite_code)),
+      last_updated_at = now()
+  where id = target_household_id;
+end;
+$$;
+
+create or replace function public.admin_reset_household(
+  target_household_id uuid,
+  admin_secret text
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if coalesce(admin_secret, '') <> 'ALTERE-ESTA-SENHA-MESTRA' then
+    raise exception 'Unauthorized: invalid admin_secret';
+  end if;
+
+  if exists (
+    select 1 from public.households
+    where id = target_household_id
+      and upper(trim(invite_code)) = 'CASA-5918'
+  ) then
+    raise exception 'Protected: CASA-5918 cannot be reset';
+  end if;
+
+  delete from public.purchase_history where household_id = target_household_id;
+  delete from public.price_records where household_id = target_household_id;
+  delete from public.ignored_items where household_id = target_household_id;
+  delete from public.items where household_id = target_household_id;
+
+  update public.households
+  set extra_items = '[]'::jsonb,
+      casual_expenses = '[]'::jsonb,
+      fuel_records = '[]'::jsonb,
+      vehicles = '[]'::jsonb,
+      vehicle_maintenances = '[]'::jsonb,
+      vehicle_documents = '[]'::jsonb,
+      imported_receipt_keys = '[]'::jsonb,
+      last_updated_at = now(),
+      last_updated_by = 'Super Admin'
+  where id = target_household_id;
+end;
+$$;
+
+create or replace function public.admin_delete_household(
+  target_household_id uuid,
+  admin_secret text
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if coalesce(admin_secret, '') <> 'ALTERE-ESTA-SENHA-MESTRA' then
+    raise exception 'Unauthorized: invalid admin_secret';
+  end if;
+
+  if exists (
+    select 1 from public.households
+    where id = target_household_id
+      and upper(trim(invite_code)) = 'CASA-5918'
+  ) then
+    raise exception 'Protected: CASA-5918 cannot be deleted';
+  end if;
+
+  delete from public.households where id = target_household_id;
+end;
+$$;
+
+create or replace function public.admin_remove_household_member(
+  target_household_id uuid,
+  target_member_id text,
+  admin_secret text
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if coalesce(admin_secret, '') <> 'ALTERE-ESTA-SENHA-MESTRA' then
+    raise exception 'Unauthorized: invalid admin_secret';
+  end if;
+
+  update public.households
+  set members = coalesce(
+    (
+      select jsonb_agg(elem)
+      from jsonb_array_elements(coalesce(members, '[]'::jsonb)) elem
+      where coalesce(elem->>'id', elem #>> '{}') <> target_member_id
+    ),
+    '[]'::jsonb
+  ),
+  last_updated_at = now()
+  where id = target_household_id;
+end;
+$$;`;
 
 export interface RemoteSnapshot {
   householdId: string;
@@ -360,6 +544,9 @@ export type VerifyHouseholdAccessResult =
 export async function verifyHouseholdAccess(
   householdId: string
 ): Promise<VerifyHouseholdAccessResult> {
+  if (!householdId?.trim()) {
+    return { status: 'not_found' };
+  }
   const client = getSupabaseClient();
   if (!client) {
     return { status: 'network_error', error: 'Supabase não configurado.' };
@@ -392,9 +579,138 @@ export async function verifyHouseholdAccess(
   };
 }
 
+function normalizeMembersList(raw: unknown): HouseholdMember[] {
+  if (!Array.isArray(raw)) return [];
+  const result: HouseholdMember[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (typeof entry === 'string') {
+      const name = entry.trim();
+      if (!name) continue;
+      const id = `name:${name.toLowerCase()}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      result.push({
+        id,
+        name,
+        source: 'members',
+      });
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      const rawName =
+        typeof obj.name === 'string'
+          ? obj.name.trim()
+          : typeof obj.memberName === 'string'
+          ? obj.memberName.trim()
+          : '';
+      const rawId =
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim()
+          : rawName
+          ? `name:${rawName.toLowerCase()}`
+          : `member-${i}`;
+      if (!rawName && !rawId) continue;
+      if (seen.has(rawId)) continue;
+      seen.add(rawId);
+      result.push({
+        id: rawId,
+        name: rawName || rawId,
+        joinedAt: typeof obj.joinedAt === 'string' ? obj.joinedAt : null,
+        lastSeenAt: typeof obj.lastSeenAt === 'string' ? obj.lastSeenAt : null,
+        role: typeof obj.role === 'string' ? obj.role : null,
+        source: 'members',
+      });
+    }
+  }
+
+  return result;
+}
+
+async function registerMemberInHouseholdRow(
+  client: SupabaseClient,
+  householdId: string,
+  memberName: string,
+  role: 'Criador' | 'Membro'
+): Promise<void> {
+  if (!householdId?.trim()) return;
+  const cleanName = memberName.trim() || 'Você';
+  const deviceId = getOrCreateDeviceMemberId();
+  const nowISO = new Date().toISOString();
+
+  const { data, error } = await client
+    .from('households')
+    .select('members')
+    .eq('id', householdId)
+    .maybeSingle();
+
+  if (error) {
+    if (!isMissingColumnError(error)) {
+      console.warn('[Repõe Aí / Supabase] Aviso ao ler members:', error.message);
+    }
+    return;
+  }
+
+  const existingMembers = normalizeMembersList(data?.members);
+  const existingIdx = existingMembers.findIndex(
+    (m) =>
+      m.id === deviceId ||
+      (m.id.startsWith('name:') &&
+        m.name.toLowerCase() === cleanName.toLowerCase())
+  );
+
+  let nextMembers: HouseholdMember[];
+  if (existingIdx >= 0) {
+    nextMembers = existingMembers.map((m, idx) =>
+      idx === existingIdx
+        ? {
+            id: deviceId,
+            name: cleanName,
+            joinedAt: m.joinedAt || nowISO,
+            lastSeenAt: nowISO,
+            role: m.role || role,
+          }
+        : m
+    );
+  } else {
+    nextMembers = [
+      ...existingMembers,
+      {
+        id: deviceId,
+        name: cleanName,
+        joinedAt: nowISO,
+        lastSeenAt: nowISO,
+        role,
+      },
+    ];
+  }
+
+  const { error: updateErr } = await client
+    .from('households')
+    .update({
+      members: nextMembers.map((m) => ({
+        id: m.id,
+        name: m.name,
+        joinedAt: m.joinedAt ?? nowISO,
+        lastSeenAt: m.lastSeenAt ?? nowISO,
+        role: m.role ?? 'Membro',
+      })),
+    })
+    .eq('id', householdId);
+
+  if (updateErr && !isMissingColumnError(updateErr)) {
+    console.warn(
+      '[Repõe Aí / Supabase] Aviso ao atualizar members:',
+      updateErr.message
+    );
+  }
+}
+
 export async function fetchHouseholdSnapshot(
   householdId: string
 ): Promise<RemoteSnapshot | null> {
+  if (!householdId?.trim()) return null;
   const client = getSupabaseClient();
   if (!client) return null;
 
@@ -583,6 +899,246 @@ export async function fetchHouseholdSnapshot(
   };
 }
 
+export interface ScopedHouseholdFinanceDataset {
+  householdId: string;
+  inviteCode: string;
+  label: string;
+  items: PantryItem[];
+  priceRecords: PriceRecord[];
+  casualExpenses: CasualExpense[];
+  extraItems: ExtraShoppingItem[];
+  fuelRecords: FuelRecord[];
+  vehicleMaintenances: VehicleMaintenance[];
+  vehicleDocuments: VehicleDocument[];
+  categories: string[];
+}
+
+export interface ScopedFinancesFetchResult {
+  datasets: ScopedHouseholdFinanceDataset[];
+  unauthorizedHouseholdIds: string[];
+}
+
+export async function fetchScopedFinancesFromSupabase(params: {
+  householdIds: string[];
+  labelsById: Record<string, string>;
+  pinsById: Record<string, string | null | undefined>;
+}): Promise<ScopedFinancesFetchResult | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const safeIds = Array.from(
+    new Set(params.householdIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (safeIds.length === 0) {
+    return { datasets: [], unauthorizedHouseholdIds: [] };
+  }
+
+  const allowedSet = new Set(safeIds);
+
+  const [householdsRes, itemsRes, historyRes, pricesRes] = await Promise.all([
+    client.from('households').select('*').in('id', safeIds),
+    client.from('items').select('*').in('household_id', safeIds),
+    client.from('purchase_history').select('*').in('household_id', safeIds),
+    client.from('price_records').select('*').in('household_id', safeIds),
+  ]);
+
+  if (householdsRes.error || itemsRes.error || historyRes.error || pricesRes.error) {
+    console.error('[Repõe Aí / Supabase] Erro ao buscar finanças escopadas:', {
+      households: householdsRes.error,
+      items: itemsRes.error,
+      history: historyRes.error,
+      prices: pricesRes.error,
+    });
+    throw new Error('Erro ao carregar dados financeiros das casas no Supabase.');
+  }
+
+  const unauthorizedHouseholdIds: string[] = [];
+  const authorizedRows = new Map<string, Record<string, unknown>>();
+
+  for (const row of householdsRes.data || []) {
+    const rowId = String(row.id || '').trim();
+    if (!rowId || !allowedSet.has(rowId)) continue;
+
+    const storedPin =
+      typeof row.access_pin === 'string' && row.access_pin.trim()
+        ? sanitizePinInput(row.access_pin)
+        : '';
+    const savedPin = sanitizePinInput(params.pinsById[rowId] || '');
+
+    if (
+      !storedPin ||
+      !savedPin ||
+      !pinsMatch(storedPin, savedPin) ||
+      isDefaultInitialPin(storedPin)
+    ) {
+      unauthorizedHouseholdIds.push(rowId);
+      continue;
+    }
+
+    authorizedRows.set(rowId, row as Record<string, unknown>);
+  }
+
+  const historyByHouseholdAndItem = new Map<string, Map<string, HistoryRecord[]>>();
+  for (const row of historyRes.data || []) {
+    const hId = String(row.household_id || '').trim();
+    if (!authorizedRows.has(hId)) continue;
+    let itemMap = historyByHouseholdAndItem.get(hId);
+    if (!itemMap) {
+      itemMap = new Map<string, HistoryRecord[]>();
+      historyByHouseholdAndItem.set(hId, itemMap);
+    }
+    const itemId = String(row.item_id);
+    const list = itemMap.get(itemId) || [];
+    list.push({
+      id: String(row.id),
+      date: String(row.event_date),
+      quantity: Number(row.quantity) || 0,
+      type: row.event_type === 'finished' ? 'finished' : 'purchase',
+    });
+    itemMap.set(itemId, list);
+  }
+
+  const itemsByHousehold = new Map<string, PantryItem[]>();
+  for (const row of itemsRes.data || []) {
+    const hId = String(row.household_id || '').trim();
+    if (!authorizedRows.has(hId)) continue;
+    const itemMap = historyByHouseholdAndItem.get(hId);
+    const list = itemsByHousehold.get(hId) || [];
+    list.push({
+      id: String(row.id),
+      name: String(row.name),
+      category: row.category as Category,
+      currentQuantity: Number(row.current_quantity) || 0,
+      lastPurchaseQuantity: Number(row.last_purchase_quantity) || 1,
+      unit: (row.unit as Unit) || 'un',
+      lastPurchaseDate: String(row.last_purchase_date),
+      warningMarginDays: Number(row.warning_margin_days) || 3,
+      initialEstimatedDays: Number(row.initial_estimated_days) || 15,
+      manuallyOutOfStock: Boolean(row.manually_out_of_stock),
+      referencePrice:
+        row.reference_price != null ? Number(row.reference_price) : null,
+      lastPaidPrice:
+        row.last_paid_price != null ? Number(row.last_paid_price) : null,
+      history: (itemMap?.get(String(row.id)) || []).sort((a, b) =>
+        a.date.localeCompare(b.date)
+      ),
+    });
+    itemsByHousehold.set(hId, list);
+  }
+
+  const pricesByHousehold = new Map<string, PriceRecord[]>();
+  for (const row of pricesRes.data || []) {
+    const hId = String(row.household_id || '').trim();
+    if (!authorizedRows.has(hId)) continue;
+    const list = pricesByHousehold.get(hId) || [];
+    list.push({
+      id: String(row.id),
+      itemId: String(row.item_id),
+      marketName: String(row.market_name),
+      unitPrice: Number(row.unit_price) || 0,
+      quantity: Number(row.quantity) || 1,
+      date: String(row.recorded_date),
+    });
+    pricesByHousehold.set(hId, list);
+  }
+
+  const datasets: ScopedHouseholdFinanceDataset[] = [];
+  for (const id of safeIds) {
+    const row = authorizedRows.get(id);
+    if (!row) continue;
+
+    const inviteCode = String(row.invite_code || '');
+    const label = (params.labelsById[id] || '').trim() || inviteCode;
+
+    const extraItems: ExtraShoppingItem[] = Array.isArray(row.extra_items)
+      ? (row.extra_items as ExtraShoppingItem[])
+      : [];
+    const casualExpenses: CasualExpense[] = Array.isArray(row.casual_expenses)
+      ? (row.casual_expenses as CasualExpense[])
+      : [];
+    const fuelRecords: FuelRecord[] = Array.isArray(row.fuel_records)
+      ? (row.fuel_records as FuelRecord[])
+      : [];
+    const vehicleMaintenances: VehicleMaintenance[] = Array.isArray(
+      row.vehicle_maintenances
+    )
+      ? (row.vehicle_maintenances as VehicleMaintenance[])
+      : [];
+    const vehicleDocuments: VehicleDocument[] = Array.isArray(
+      row.vehicle_documents
+    )
+      ? (row.vehicle_documents as VehicleDocument[])
+      : [];
+    const categories: string[] = Array.isArray(row.categories)
+      ? (row.categories as unknown[]).filter(
+          (c): c is string => typeof c === 'string'
+        )
+      : [];
+
+    datasets.push({
+      householdId: id,
+      inviteCode,
+      label,
+      items: itemsByHousehold.get(id) || [],
+      priceRecords: pricesByHousehold.get(id) || [],
+      casualExpenses,
+      extraItems,
+      fuelRecords,
+      vehicleMaintenances,
+      vehicleDocuments,
+      categories,
+    });
+  }
+
+  return { datasets, unauthorizedHouseholdIds };
+}
+
+export async function verifyExternalHouseholdPin(params: {
+  householdId: string;
+  candidatePin: string;
+}): Promise<{
+  householdId: string;
+  inviteCode: string;
+  accessPin: string;
+  isDefaultPin: boolean;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const cleanPin = sanitizePinInput(params.candidatePin);
+  if (!isValidPin(cleanPin)) {
+    throw new Error('Informe o PIN numérico da casa (4 dígitos).');
+  }
+
+  const { data, error } = await client
+    .from('households')
+    .select('id, invite_code, access_pin')
+    .eq('id', params.householdId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Erro ao validar PIN no Supabase: ${error.message}`);
+  }
+  if (!data?.id) {
+    throw new Error('Casa não encontrada no Supabase.');
+  }
+
+  const storedPin =
+    typeof data.access_pin === 'string' ? sanitizePinInput(data.access_pin) : '';
+  if (!storedPin || !pinsMatch(storedPin, cleanPin)) {
+    throw new Error('PIN incorreto para esta casa. Acesso negado.');
+  }
+
+  return {
+    householdId: String(data.id),
+    inviteCode: String(data.invite_code),
+    accessPin: storedPin,
+    isDefaultPin: isDefaultInitialPin(storedPin),
+  };
+}
+
 export async function joinOrCreateSupabaseHousehold(params: {
   inviteCode: string;
   accessPin: string;
@@ -607,13 +1163,16 @@ export async function joinOrCreateSupabaseHousehold(params: {
   }
 
   const code = normalizeInviteCode(params.inviteCode);
-  const pin = sanitizePinInput(params.accessPin);
+  const effectivePin =
+    params.mode === 'create'
+      ? DEFAULT_INITIAL_PIN
+      : sanitizePinInput(params.accessPin);
 
   if (!code) {
     throw new Error('Informe o código da casa.');
   }
-  if (!isValidPin(pin)) {
-    throw new Error('Informe um PIN numérico de 4 a 6 dígitos.');
+  if (params.mode === 'join' && !isValidPin(effectivePin)) {
+    throw new Error('Informe o PIN numérico da casa (4 a 6 dígitos).');
   }
 
   const { data: existing, error: findErr } = await client
@@ -635,7 +1194,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
   if (params.mode === 'join') {
     if (!existing?.id) {
       throw new Error(
-        'Casa não encontrada com este código. Confira o código ou gere um novo código de casa.'
+        'Casa não encontrada com este código. Confira o código ou crie uma nova casa.'
       );
     }
 
@@ -650,11 +1209,18 @@ export async function joinOrCreateSupabaseHousehold(params: {
       );
     }
 
-    if (!pinsMatch(storedPin, pin)) {
+    if (!pinsMatch(storedPin, effectivePin)) {
       throw new Error(
-        'PIN incorreto para esta casa. Confira o PIN com quem compartilhou o convite.'
+        'PIN incorreto para esta casa. Acesso bloqueado — a casa não foi salva neste aparelho.'
       );
     }
+
+    await registerMemberInHouseholdRow(
+      client,
+      String(existing.id),
+      params.memberName,
+      'Membro'
+    );
 
     const snapshot = await fetchHouseholdSnapshot(String(existing.id));
     if (!snapshot) {
@@ -663,7 +1229,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     return snapshot;
   }
 
-  // mode === 'create'
+  // mode === 'create': every newly created household starts with default PIN "0000"
   if (existing?.id) {
     throw new Error(
       'Este código de casa já está em uso. Clique em "Gerar outro" para criar um código único.'
@@ -671,9 +1237,17 @@ export async function joinOrCreateSupabaseHousehold(params: {
   }
 
   const nowISO = new Date().toISOString();
+  const creatorMember: HouseholdMember = {
+    id: getOrCreateDeviceMemberId(),
+    name: params.memberName.trim() || 'Você',
+    joinedAt: nowISO,
+    lastSeenAt: nowISO,
+    role: 'Criador',
+  };
+
   const fullInsertPayload = {
     invite_code: code,
-    access_pin: pin,
+    access_pin: DEFAULT_INITIAL_PIN,
     last_updated_by: params.memberName,
     last_updated_at: nowISO,
     extra_items: params.localExtraItems,
@@ -685,6 +1259,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
     vehicle_documents: params.localVehicleDocuments ?? [],
     categories: params.localCategories ?? [],
     imported_receipt_keys: params.localImportedReceiptKeys ?? [],
+    members: [creatorMember],
   };
 
   let created: { id: string } | null = null;
@@ -707,7 +1282,7 @@ export async function joinOrCreateSupabaseHousehold(params: {
       .from('households')
       .insert({
         invite_code: code,
-        access_pin: pin,
+        access_pin: DEFAULT_INITIAL_PIN,
         last_updated_by: params.memberName,
         last_updated_at: nowISO,
         extra_items: params.localExtraItems,
@@ -813,6 +1388,10 @@ export async function pushFullStateToSupabase(params: {
   categories?: string[];
   importedReceiptKeys?: ImportedReceiptEntry[];
 }): Promise<SyncPushResult> {
+  if (!params.householdId?.trim()) {
+    return { ok: false, error: 'Casa inválida para sincronização.' };
+  }
+
   const client = getSupabaseClient();
   if (!client) return { ok: true };
 
@@ -1105,6 +1684,7 @@ export async function deleteRemoteItem(
   itemId: string,
   memberName: string
 ): Promise<void> {
+  if (!householdId?.trim() || !itemId?.trim()) return;
   const client = getSupabaseClient();
   if (!client) return;
 
@@ -1128,6 +1708,7 @@ export async function deleteRemoteIgnoredItem(
   ignoredId: string,
   memberName: string
 ): Promise<void> {
+  if (!householdId?.trim() || !ignoredId?.trim()) return;
   const client = getSupabaseClient();
   if (!client) return;
 
@@ -1151,6 +1732,7 @@ export async function deleteRemotePriceRecord(
   priceRecordId: string,
   memberName: string
 ): Promise<{ ok: boolean; error?: string }> {
+  if (!householdId?.trim() || !priceRecordId?.trim()) return { ok: true };
   const client = getSupabaseClient();
   if (!client) return { ok: true };
 
@@ -1194,6 +1776,7 @@ export async function deleteRemotePurchaseHistoryRecord(
   historyId: string,
   memberName: string
 ): Promise<{ ok: boolean; error?: string }> {
+  if (!householdId?.trim() || !historyId?.trim()) return { ok: true };
   const client = getSupabaseClient();
   if (!client) return { ok: true };
 
@@ -1236,6 +1819,7 @@ export function subscribeHouseholdRealtime(
   householdId: string,
   onUpdate: () => void
 ): () => void {
+  if (!householdId?.trim()) return () => {};
   const client = getSupabaseClient();
   if (!client) return () => {};
 
@@ -1295,5 +1879,733 @@ export function subscribeHouseholdRealtime(
 
   return () => {
     client.removeChannel(channel);
+  };
+}
+
+// ============================================================================
+// Super Admin Panel RPC & Multi-Household Management Helpers
+// ============================================================================
+
+function isMissingRpcError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = (err.message || '').toLowerCase();
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    msg.includes('could not find the function') ||
+    msg.includes('function') && msg.includes('does not exist')
+  );
+}
+
+function isAuthRpcError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = (err.code || '').toUpperCase();
+  const msg = (err.message || '').toLowerCase();
+  return (
+    code === '42501' ||
+    code === '28000' ||
+    code === '28P01' ||
+    msg.includes('unauthorized') ||
+    msg.includes('forbidden') ||
+    msg.includes('invalid admin') ||
+    msg.includes('admin_secret') ||
+    msg.includes('senha') ||
+    msg.includes('inválid') ||
+    msg.includes('invalida') ||
+    msg.includes('incorret') ||
+    msg.includes('negad') ||
+    msg.includes('permission')
+  );
+}
+
+async function fetchProfilesForHouseholds(
+  client: SupabaseClient,
+  householdIds: string[]
+): Promise<Map<string, HouseholdMember[]>> {
+  const byHousehold = new Map<string, HouseholdMember[]>();
+  if (householdIds.length === 0) return byHousehold;
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .in('household_id', householdIds);
+
+  if (error || !Array.isArray(data)) {
+    return byHousehold;
+  }
+
+  for (const row of data) {
+    const rec = row as Record<string, unknown>;
+    const hId = typeof rec.household_id === 'string' ? rec.household_id : '';
+    if (!hId) continue;
+    const mId = String(rec.id || rec.user_id || '');
+    const mName = String(
+      rec.name || rec.full_name || rec.display_name || rec.email || mId
+    ).trim();
+    if (!mId && !mName) continue;
+    const list = byHousehold.get(hId) || [];
+    list.push({
+      id: mId || `profile:${mName.toLowerCase()}`,
+      name: mName || mId,
+      joinedAt: typeof rec.created_at === 'string' ? rec.created_at : null,
+      role: typeof rec.role === 'string' ? rec.role : 'Perfil',
+      source: 'profiles',
+    });
+    byHousehold.set(hId, list);
+  }
+  return byHousehold;
+}
+
+function mergeMembersLists(
+  rowMembers: HouseholdMember[],
+  profileMembers: HouseholdMember[]
+): HouseholdMember[] {
+  const merged = [...rowMembers];
+  const seenIds = new Set(merged.map((m) => m.id));
+  for (const pm of profileMembers) {
+    if (!seenIds.has(pm.id)) {
+      seenIds.add(pm.id);
+      merged.push(pm);
+    }
+  }
+  return merged;
+}
+
+async function fetchAdminHouseholdsFallback(
+  client: SupabaseClient
+): Promise<AdminHouseholdSummary[]> {
+  let rows: Array<Record<string, unknown>> = [];
+
+  const primary = await client
+    .from('households')
+    .select('id, invite_code, last_updated_at, last_updated_by, created_at, members')
+    .order('last_updated_at', { ascending: false, nullsFirst: false });
+
+  if (primary.error && isMissingColumnError(primary.error)) {
+    const compat = await client
+      .from('households')
+      .select('id, invite_code, last_updated_at, last_updated_by, created_at')
+      .order('last_updated_at', { ascending: false, nullsFirst: false });
+    if (compat.error) {
+      throw new Error(compat.error.message);
+    }
+    rows = (compat.data || []) as Array<Record<string, unknown>>;
+  } else if (primary.error) {
+    throw new Error(primary.error.message);
+  } else {
+    rows = (primary.data || []) as Array<Record<string, unknown>>;
+  }
+
+  const householdIds = rows
+    .map((r) => String(r.id || ''))
+    .filter((id) => id.length > 0);
+  const profilesMap = await fetchProfilesForHouseholds(client, householdIds);
+
+  const summaries = await Promise.all(
+    rows.map(async (row) => {
+      const id = String(row.id);
+      const [itemsCountRes, historyCountRes] = await Promise.all([
+        client
+          .from('items')
+          .select('id', { count: 'exact', head: true })
+          .eq('household_id', id),
+        client
+          .from('purchase_history')
+          .select('id', { count: 'exact', head: true })
+          .eq('household_id', id),
+      ]);
+
+      const rowMembers = normalizeMembersList(row.members);
+      const profileMembers = profilesMap.get(id) || [];
+
+      return {
+        id,
+        inviteCode: String(row.invite_code || ''),
+        lastUpdatedAt:
+          typeof row.last_updated_at === 'string' ? row.last_updated_at : null,
+        lastUpdatedBy:
+          typeof row.last_updated_by === 'string' ? row.last_updated_by : null,
+        createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+        itemsCount: itemsCountRes.count ?? 0,
+        purchaseHistoryCount: historyCountRes.count ?? 0,
+        members: mergeMembersLists(rowMembers, profileMembers),
+      };
+    })
+  );
+
+  return summaries;
+}
+
+function getConfiguredViteAdminSecret(): string | null {
+  const raw = String(import.meta.env.VITE_ADMIN_SECRET || '').trim();
+  if (!raw || raw === 'MY_ADMIN_SECRET') return null;
+  return raw;
+}
+
+function isVerifiedByViteAdminSecret(secret: string): boolean {
+  const configured = getConfiguredViteAdminSecret();
+  return Boolean(configured && secret.trim() === configured);
+}
+
+export async function verifyAdminAndFetchHouseholds(
+  adminSecret: string
+): Promise<AdminHouseholdSummary[]> {
+  const secret = adminSecret.trim();
+  if (!secret) {
+    throw new Error('Informe a senha mestra (admin_secret).');
+  }
+
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+  const clientEnvVerified =
+    Boolean(configuredViteSecret) && secret === configuredViteSecret;
+
+  // Optional server-side ADMIN_SECRET check (when configured in process.env)
+  let serverVerified = false;
+  try {
+    const resp = await fetch('/api/admin/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminSecret: secret }),
+    });
+    const payload = (await resp.json().catch(() => null)) as {
+      verified?: boolean;
+      serverConfigured?: boolean;
+      message?: string;
+    } | null;
+
+    if (payload?.serverConfigured) {
+      if (!resp.ok || !payload.verified) {
+        throw new Error(payload.message || 'Senha mestra incorreta.');
+      }
+      serverVerified = true;
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message === 'Senha mestra incorreta.') {
+      throw err;
+    }
+    // Static hosting without Node /api/admin/verify falls through to VITE_ADMIN_SECRET / Supabase RPC verification
+  }
+
+  // Primary: Supabase RPC admin_list_households
+  const { data: rpcRows, error: rpcErr } = await client.rpc(
+    'admin_list_households',
+    { admin_secret: secret }
+  );
+
+  if (!rpcErr && Array.isArray(rpcRows)) {
+    const ids = rpcRows
+      .map((r: Record<string, unknown>) => String(r.id || ''))
+      .filter((id: string) => id.length > 0);
+    const profilesMap = await fetchProfilesForHouseholds(client, ids);
+
+    return rpcRows.map((row: Record<string, unknown>) => {
+      const id = String(row.id);
+      const rowMembers = normalizeMembersList(row.members);
+      const profileMembers = profilesMap.get(id) || [];
+      return {
+        id,
+        inviteCode: String(row.invite_code || ''),
+        lastUpdatedAt:
+          typeof row.last_updated_at === 'string' ? row.last_updated_at : null,
+        lastUpdatedBy:
+          typeof row.last_updated_by === 'string' ? row.last_updated_by : null,
+        createdAt: typeof row.created_at === 'string' ? row.created_at : null,
+        itemsCount: Number(row.items_count ?? 0) || 0,
+        purchaseHistoryCount: Number(row.purchase_history_count ?? 0) || 0,
+        members: mergeMembersLists(rowMembers, profileMembers),
+      };
+    });
+  }
+
+  if (clientEnvVerified || serverVerified) {
+    return fetchAdminHouseholdsFallback(client);
+  }
+
+  if (rpcErr && isAuthRpcError(rpcErr)) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  if (rpcErr && !isMissingRpcError(rpcErr)) {
+    throw new Error(rpcErr.message);
+  }
+
+  // Fallback: verify admin_secret via admin_update_invite_code probe if neither env secret was configured
+  const { error: probeErr } = await client.rpc('admin_update_invite_code', {
+    target_household_id: '00000000-0000-0000-0000-000000000000',
+    new_invite_code: '__VERIFY__',
+    admin_secret: secret,
+  });
+
+  if (probeErr && isAuthRpcError(probeErr)) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  if (probeErr && isMissingRpcError(probeErr)) {
+    throw new Error(
+      'As funções RPC de administrador ainda não existem no Supabase e VITE_ADMIN_SECRET não está configurada. Configure VITE_ADMIN_SECRET ou execute o SQL de Super Admin antes de acessar.'
+    );
+  }
+
+  return fetchAdminHouseholdsFallback(client);
+}
+
+export async function adminUpdateInviteCode(params: {
+  targetHouseholdId: string;
+  newInviteCode: string;
+  adminSecret: string;
+}): Promise<string> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const secret = params.adminSecret.trim();
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  const normalized = normalizeInviteCode(params.newInviteCode);
+  if (!normalized || normalized.length < 3) {
+    throw new Error('Informe um novo código de casa válido.');
+  }
+
+  const { error } = await client.rpc('admin_update_invite_code', {
+    target_household_id: params.targetHouseholdId,
+    new_invite_code: normalized,
+    admin_secret: secret,
+  });
+
+  if (error) {
+    if (
+      isVerifiedByViteAdminSecret(secret) &&
+      (isMissingRpcError(error) || isAuthRpcError(error))
+    ) {
+      const { error: updateErr } = await client
+        .from('households')
+        .update({
+          invite_code: normalized,
+          last_updated_at: new Date().toISOString(),
+        })
+        .eq('id', params.targetHouseholdId);
+
+      if (updateErr) {
+        throw new Error(
+          updateErr.message || 'Falha ao atualizar código da casa.'
+        );
+      }
+      return normalized;
+    }
+    if (isAuthRpcError(error)) {
+      throw new Error('Senha mestra incorreta.');
+    }
+    throw new Error(error.message || 'Falha ao atualizar código da casa.');
+  }
+
+  return normalized;
+}
+
+export async function adminResetHousehold(params: {
+  targetHouseholdId: string;
+  targetInviteCode?: string;
+  adminSecret: string;
+}): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const secret = params.adminSecret.trim();
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  let effectiveInviteCode = params.targetInviteCode
+    ? normalizeInviteCode(params.targetInviteCode)
+    : '';
+  if (!effectiveInviteCode) {
+    const { data: row } = await client
+      .from('households')
+      .select('invite_code')
+      .eq('id', params.targetHouseholdId)
+      .maybeSingle();
+    effectiveInviteCode = normalizeInviteCode(String(row?.invite_code || ''));
+  }
+
+  if (effectiveInviteCode === PROTECTED_ADMIN_HOUSEHOLD_CODE) {
+    throw new Error(
+      `A casa ${PROTECTED_ADMIN_HOUSEHOLD_CODE} é protegida e não pode ser resetada.`
+    );
+  }
+
+  const { error } = await client.rpc('admin_reset_household', {
+    target_household_id: params.targetHouseholdId,
+    admin_secret: secret,
+  });
+
+  if (error) {
+    if (
+      isVerifiedByViteAdminSecret(secret) &&
+      (isMissingRpcError(error) || isAuthRpcError(error))
+    ) {
+      await Promise.all([
+        client
+          .from('purchase_history')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('price_records')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('ignored_items')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('items')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+      ]);
+
+      const { error: resetUpdateErr } = await client
+        .from('households')
+        .update({
+          extra_items: [],
+          casual_expenses: [],
+          fuel_records: [],
+          vehicles: [],
+          vehicle_maintenances: [],
+          vehicle_documents: [],
+          imported_receipt_keys: [],
+          last_updated_at: new Date().toISOString(),
+          last_updated_by: 'Super Admin',
+        })
+        .eq('id', params.targetHouseholdId);
+
+      if (resetUpdateErr) {
+        throw new Error(
+          resetUpdateErr.message || 'Falha ao resetar os dados da casa.'
+        );
+      }
+      return;
+    }
+
+    if (isAuthRpcError(error)) {
+      throw new Error('Senha mestra incorreta.');
+    }
+    throw new Error(error.message || 'Falha ao resetar os dados da casa.');
+  }
+}
+
+export async function adminDeleteHousehold(params: {
+  targetHouseholdId: string;
+  targetInviteCode: string;
+  adminSecret: string;
+}): Promise<void> {
+  if (
+    normalizeInviteCode(params.targetInviteCode) ===
+    PROTECTED_ADMIN_HOUSEHOLD_CODE
+  ) {
+    throw new Error(
+      `A casa ${PROTECTED_ADMIN_HOUSEHOLD_CODE} é protegida e não pode ser excluída.`
+    );
+  }
+
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const secret = params.adminSecret.trim();
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  const { error } = await client.rpc('admin_delete_household', {
+    target_household_id: params.targetHouseholdId,
+    admin_secret: secret,
+  });
+
+  if (error) {
+    if (
+      isVerifiedByViteAdminSecret(secret) &&
+      (isMissingRpcError(error) || isAuthRpcError(error))
+    ) {
+      await Promise.all([
+        client
+          .from('purchase_history')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('price_records')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('ignored_items')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+        client
+          .from('items')
+          .delete()
+          .eq('household_id', params.targetHouseholdId),
+      ]);
+
+      const { error: deleteErr } = await client
+        .from('households')
+        .delete()
+        .eq('id', params.targetHouseholdId);
+
+      if (deleteErr) {
+        throw new Error(deleteErr.message || 'Falha ao excluir a casa.');
+      }
+      return;
+    }
+
+    if (isAuthRpcError(error)) {
+      throw new Error('Senha mestra incorreta.');
+    }
+    throw new Error(error.message || 'Falha ao excluir a casa.');
+  }
+}
+
+export async function adminRemoveHouseholdMember(params: {
+  targetHouseholdId: string;
+  member: HouseholdMember;
+  adminSecret: string;
+}): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const { targetHouseholdId, member, adminSecret } = params;
+  const secret = adminSecret.trim();
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  if (member.source === 'profiles') {
+    const { error: profErr } = await client
+      .from('profiles')
+      .delete()
+      .eq('household_id', targetHouseholdId)
+      .eq('id', member.id);
+
+    if (profErr) {
+      throw new Error(
+        profErr.message || 'Falha ao remover usuário da tabela profiles.'
+      );
+    }
+    return;
+  }
+
+  const { error: rpcErr } = await client.rpc('admin_remove_household_member', {
+    target_household_id: targetHouseholdId,
+    target_member_id: member.id,
+    admin_secret: secret,
+  });
+
+  if (!rpcErr) {
+    return;
+  }
+
+  if (
+    !isMissingRpcError(rpcErr) &&
+    !(isVerifiedByViteAdminSecret(secret) && isAuthRpcError(rpcErr))
+  ) {
+    if (isAuthRpcError(rpcErr)) {
+      throw new Error('Senha mestra incorreta.');
+    }
+    throw new Error(rpcErr.message || 'Falha ao remover membro da casa.');
+  }
+
+  // Fallback: direct update on households.members
+  const { data, error: fetchErr } = await client
+    .from('households')
+    .select('members')
+    .eq('id', targetHouseholdId)
+    .single();
+
+  if (fetchErr) {
+    throw new Error(
+      fetchErr.message || 'Não foi possível ler os membros desta casa.'
+    );
+  }
+
+  const currentMembers = normalizeMembersList(data?.members);
+  const nextMembers = currentMembers
+    .filter(
+      (m) =>
+        m.id !== member.id &&
+        m.name.toLowerCase() !== member.name.toLowerCase()
+    )
+    .map((m) => ({
+      id: m.id,
+      name: m.name,
+      joinedAt: m.joinedAt ?? null,
+      lastSeenAt: m.lastSeenAt ?? null,
+      role: m.role ?? 'Membro',
+    }));
+
+  const { error: updateErr } = await client
+    .from('households')
+    .update({
+      members: nextMembers,
+      last_updated_at: new Date().toISOString(),
+    })
+    .eq('id', targetHouseholdId);
+
+  if (updateErr) {
+    throw new Error(
+      updateErr.message || 'Falha ao atualizar lista de membros no Supabase.'
+    );
+  }
+}
+
+export async function adminCreateHousehold(params: {
+  adminSecret: string;
+  inviteCode?: string;
+}): Promise<{ id: string; inviteCode: string }> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase não configurado neste ambiente.');
+  }
+
+  const secret = params.adminSecret.trim();
+  const configuredViteSecret = getConfiguredViteAdminSecret();
+  if (configuredViteSecret && secret !== configuredViteSecret) {
+    throw new Error('Senha mestra incorreta.');
+  }
+
+  let authorized = Boolean(configuredViteSecret) && secret === configuredViteSecret;
+  if (!authorized) {
+    try {
+      const resp = await fetch('/api/admin/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminSecret: secret }),
+      });
+      const payload = (await resp.json().catch(() => null)) as {
+        verified?: boolean;
+        serverConfigured?: boolean;
+      } | null;
+      if (payload?.serverConfigured) {
+        if (!resp.ok || !payload.verified) {
+          throw new Error('Senha mestra incorreta.');
+        }
+        authorized = true;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Senha mestra incorreta.') {
+        throw err;
+      }
+    }
+  }
+
+  if (!authorized) {
+    const { error: probeErr } = await client.rpc('admin_update_invite_code', {
+      target_household_id: '00000000-0000-0000-0000-000000000000',
+      new_invite_code: '__VERIFY__',
+      admin_secret: secret,
+    });
+    if (probeErr && isAuthRpcError(probeErr)) {
+      throw new Error('Senha mestra incorreta.');
+    }
+    if (probeErr && isMissingRpcError(probeErr)) {
+      throw new Error(
+        'Autenticação de Super Admin não configurada no servidor/Supabase.'
+      );
+    }
+  }
+
+  const code = params.inviteCode?.trim()
+    ? normalizeInviteCode(params.inviteCode)
+    : generateInviteCode();
+
+  if (!code || code.length < 3) {
+    throw new Error('Informe um código de casa válido.');
+  }
+
+  const { data: existing } = await client
+    .from('households')
+    .select('id')
+    .eq('invite_code', code)
+    .maybeSingle();
+
+  if (existing?.id) {
+    throw new Error(`O código ${code} já está em uso. Gere outro código.`);
+  }
+
+  const nowISO = new Date().toISOString();
+  const fullPayload = {
+    invite_code: code,
+    access_pin: DEFAULT_INITIAL_PIN,
+    last_updated_by: 'Super Admin',
+    last_updated_at: nowISO,
+    extra_items: [],
+    casual_expenses: [],
+    fuel_records: [],
+    fuel_reference_prices: {},
+    vehicles: [],
+    vehicle_maintenances: [],
+    vehicle_documents: [],
+    categories: [],
+    imported_receipt_keys: [],
+    members: [],
+  };
+
+  let created: { id: string } | null = null;
+  let createErr: { code?: string; message?: string } | null = null;
+
+  const firstAttempt = await client
+    .from('households')
+    .insert(fullPayload)
+    .select('id')
+    .single();
+  created = firstAttempt.data;
+  createErr = firstAttempt.error;
+
+  if (createErr && isMissingColumnError(createErr)) {
+    const fallbackAttempt = await client
+      .from('households')
+      .insert({
+        invite_code: code,
+        access_pin: DEFAULT_INITIAL_PIN,
+        last_updated_by: 'Super Admin',
+        last_updated_at: nowISO,
+        extra_items: [],
+        casual_expenses: [],
+      })
+      .select('id')
+      .single();
+    created = fallbackAttempt.data;
+    createErr = fallbackAttempt.error;
+  }
+
+  if (createErr || !created?.id) {
+    throw new Error(
+      createErr?.message || 'Não foi possível criar a nova casa no Supabase.'
+    );
+  }
+
+  return {
+    id: String(created.id),
+    inviteCode: code,
   };
 }

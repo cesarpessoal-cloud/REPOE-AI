@@ -6,6 +6,7 @@ interface BottomSheetProps {
   onClose: () => void;
   title: string;
   subtitle?: string;
+  maxWidthClass?: string;
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -15,6 +16,7 @@ export function BottomSheet({
   onClose,
   title,
   subtitle,
+  maxWidthClass = 'md:max-w-lg',
   children,
   footer,
 }: BottomSheetProps) {
@@ -44,7 +46,7 @@ export function BottomSheet({
       onClick={onClose}
     >
       <div
-        className="w-full md:max-w-lg bg-white rounded-t-3xl md:rounded-2xl shadow-2xl border border-zinc-200/80 max-h-[90dvh] flex flex-col overflow-hidden"
+        className={`w-full ${maxWidthClass} bg-white rounded-t-3xl md:rounded-2xl shadow-2xl border border-zinc-200/80 max-h-[90dvh] flex flex-col overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Mobile grab handle */}

@@ -9,16 +9,23 @@ import {
   Eye,
   EyeOff,
   HardDrive,
+  Home,
   KeyRound,
   Lock,
+  Pencil,
+  Plus,
   RefreshCw,
   Share2,
   ShieldCheck,
+  Trash2,
   Users,
+  X,
 } from 'lucide-react';
-import { HouseholdSyncState } from '../types';
+import { HouseholdSyncState, LinkedHousehold } from '../types';
 import {
+  DEFAULT_INITIAL_PIN,
   generateInviteCode,
+  isDefaultInitialPin,
   isSupabaseConfigured,
   isValidPin,
   normalizeInviteCode,
@@ -35,6 +42,8 @@ interface HouseholdSyncModalProps {
   open: boolean;
   onClose: () => void;
   syncState: HouseholdSyncState;
+  linkedHouseholds: LinkedHousehold[];
+  initialAddMode?: 'join' | 'create' | null;
   isSyncing: boolean;
   syncError?: string | null;
   syncWarning?: string | null;
@@ -49,8 +58,12 @@ interface HouseholdSyncModalProps {
     inviteCode: string;
     accessPin: string;
     memberName: string;
+    label?: string;
     mode: 'join' | 'create';
   }) => Promise<void>;
+  onSwitchLinkedHousehold: (house: LinkedHousehold) => Promise<void>;
+  onRenameLinkedHousehold: (householdId: string, newLabel: string) => void;
+  onUnlinkLinkedHousehold: (householdId: string) => void;
   onUpdateHouseholdPin: (newPin: string) => Promise<void>;
   onDisconnectHousehold: () => void;
   onForceRefresh: () => Promise<void>;
@@ -60,6 +73,8 @@ export function HouseholdSyncModal({
   open,
   onClose,
   syncState,
+  linkedHouseholds,
+  initialAddMode = null,
   isSyncing,
   syncError,
   syncWarning,
@@ -71,6 +86,9 @@ export function HouseholdSyncModal({
   onOpenVehicles,
   onInstalledToast,
   onConnectHousehold,
+  onSwitchLinkedHousehold,
+  onRenameLinkedHousehold,
+  onUnlinkLinkedHousehold,
   onUpdateHouseholdPin,
   onDisconnectHousehold,
   onForceRefresh,
@@ -79,6 +97,7 @@ export function HouseholdSyncModal({
   const currentPin = syncState.accessPin?.trim() || '';
 
   const [memberName, setMemberName] = useState(syncState.memberName || 'Você');
+  const [houseLabelInput, setHouseLabelInput] = useState('');
   const [inviteInput, setInviteInput] = useState('');
   const [joinPinInput, setJoinPinInput] = useState('');
   const [showJoinPin, setShowJoinPin] = useState(false);
@@ -87,8 +106,10 @@ export function HouseholdSyncModal({
   const [pendingCreateCode, setPendingCreateCode] = useState<string | null>(
     null
   );
-  const [createPinInput, setCreatePinInput] = useState('');
-  const [showCreatePin, setShowCreatePin] = useState(false);
+
+  // Rename linked household inline
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [editingLabelValue, setEditingLabelValue] = useState('');
 
   // Connected household PIN management
   const [showCurrentPin, setShowCurrentPin] = useState(false);
@@ -102,7 +123,9 @@ export function HouseholdSyncModal({
   } | null>(null);
 
   // Collapsible switch-house form when already connected
-  const [showSwitchForm, setShowSwitchForm] = useState(!isConnected);
+  const [showSwitchForm, setShowSwitchForm] = useState(
+    !isConnected || Boolean(initialAddMode)
+  );
   const [showSql, setShowSql] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
@@ -114,23 +137,38 @@ export function HouseholdSyncModal({
   useEffect(() => {
     if (!open) return;
     setMemberName(syncState.memberName || 'Você');
+    setHouseLabelInput('');
     setErrorMsg(null);
     setPinFeedback(null);
-    setPendingCreateCode(null);
-    setCreatePinInput('');
     setJoinPinInput('');
+    setEditingLabelId(null);
+    setEditingLabelValue('');
     setShowCurrentPin(false);
     setEditingPinOpen(Boolean(syncState.inviteCode && !syncState.accessPin));
     setNewPinInput('');
-    setShowSwitchForm(!syncState.inviteCode);
-  }, [open, syncState.inviteCode, syncState.accessPin, syncState.memberName]);
+
+    if (initialAddMode === 'create') {
+      setPendingCreateCode(generateInviteCode());
+      setShowSwitchForm(true);
+    } else if (initialAddMode === 'join') {
+      setPendingCreateCode(null);
+      setShowSwitchForm(true);
+    } else {
+      setPendingCreateCode(null);
+      setShowSwitchForm(!syncState.inviteCode);
+    }
+  }, [
+    open,
+    syncState.inviteCode,
+    syncState.accessPin,
+    syncState.memberName,
+    initialAddMode,
+  ]);
 
   const handleStartCreateFlow = () => {
     setErrorMsg(null);
     const code = generateInviteCode();
     setPendingCreateCode(code);
-    setCreatePinInput('');
-    setShowCreatePin(true);
     setShowSwitchForm(true);
   };
 
@@ -139,21 +177,16 @@ export function HouseholdSyncModal({
     if (!pendingCreateCode) return;
     setErrorMsg(null);
 
-    const cleanPin = sanitizePinInput(createPinInput);
-    if (!isValidPin(cleanPin)) {
-      setErrorMsg('Defina um PIN numérico de 4 a 6 dígitos para proteger a casa.');
-      return;
-    }
-
     try {
       await onConnectHousehold({
         inviteCode: pendingCreateCode,
-        accessPin: cleanPin,
+        accessPin: DEFAULT_INITIAL_PIN,
         memberName: memberName.trim() || 'Você',
+        label: houseLabelInput.trim() || undefined,
         mode: 'create',
       });
       setPendingCreateCode(null);
-      setCreatePinInput('');
+      setHouseLabelInput('');
       setShowSwitchForm(false);
     } catch (err) {
       setErrorMsg(
@@ -185,10 +218,12 @@ export function HouseholdSyncModal({
         inviteCode: normalized,
         accessPin: cleanPin,
         memberName: memberName.trim() || 'Você',
+        label: houseLabelInput.trim() || undefined,
         mode: 'join',
       });
       setInviteInput('');
       setJoinPinInput('');
+      setHouseLabelInput('');
       setShowSwitchForm(false);
     } catch (err) {
       setErrorMsg(
@@ -368,6 +403,167 @@ export function HouseholdSyncModal({
           )}
         </div>
 
+        {/* Linked Households Manager on this Device */}
+        {linkedHouseholds.length > 0 && (
+          <section className="p-4 rounded-2xl bg-white border border-slate-200 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Home className="w-4 h-4 text-[#059669]" />
+                <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                  Minhas Casas neste Aparelho ({linkedHouseholds.length})
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingCreateCode(null);
+                    setErrorMsg(null);
+                    setShowSwitchForm(true);
+                  }}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-slate-200"
+                >
+                  <Plus className="w-3.5 h-3.5 text-[#059669]" />
+                  <span>+ Entrar em Outra Casa</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStartCreateFlow}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-emerald-50 text-[#059669] border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-emerald-100"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>+ Criar Nova Casa</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {linkedHouseholds.map((house) => {
+                const isActive =
+                  syncState.householdId === house.id ||
+                  syncState.inviteCode === house.invite_code;
+                const isEditingLabel = editingLabelId === house.id;
+
+                return (
+                  <div
+                    key={house.id}
+                    className={`p-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                      isActive
+                        ? 'bg-emerald-50/70 border-emerald-300'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      {isEditingLabel ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={editingLabelValue}
+                            onChange={(e) =>
+                              setEditingLabelValue(e.target.value)
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                onRenameLinkedHousehold(
+                                  house.id,
+                                  editingLabelValue
+                                );
+                                setEditingLabelId(null);
+                              }
+                            }}
+                            placeholder="Ex.: Casa Cidade"
+                            autoFocus
+                            className="min-w-0 flex-1 min-h-[34px] px-2.5 rounded-lg border border-[#10B981] bg-white text-xs font-semibold text-slate-900 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRenameLinkedHousehold(
+                                house.id,
+                                editingLabelValue
+                              );
+                              setEditingLabelId(null);
+                            }}
+                            className="min-h-[34px] px-2.5 rounded-lg bg-[#059669] text-white text-xs font-semibold"
+                          >
+                            Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingLabelId(null)}
+                            aria-label="Cancelar"
+                            className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-300 bg-white text-slate-500 flex items-center justify-center"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                            {house.label}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            {house.invite_code}
+                          </span>
+                          {isActive && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                              Ativa
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {!isEditingLabel && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!isActive && (
+                          <button
+                            type="button"
+                            disabled={isSyncing}
+                            onClick={async () => {
+                              await onSwitchLinkedHousehold(house);
+                              onClose();
+                            }}
+                            className="min-h-[34px] px-2.5 rounded-lg bg-[#059669] text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            Alternar
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingLabelId(house.id);
+                            setEditingLabelValue(
+                              house.label === house.invite_code
+                                ? ''
+                                : house.label
+                            );
+                          }}
+                          title="Editar apelido da casa"
+                          aria-label={`Renomear ${house.label}`}
+                          className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 flex items-center justify-center"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUnlinkLinkedHousehold(house.id)}
+                          title="Remover casa deste aparelho"
+                          aria-label={`Remover ${house.label}`}
+                          className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-[#DC2626] hover:border-red-200 hover:bg-red-50 flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Connected Household PIN Management & Invite Card */}
         {isConnected && (
           <section className="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
@@ -398,9 +594,11 @@ export function HouseholdSyncModal({
               </button>
             </div>
 
-            {!currentPin && (
+            {(!currentPin || isDefaultInitialPin(currentPin)) && (
               <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 leading-relaxed">
-                Esta casa ainda não tem um PIN de segurança cadastrado. Defina um PIN de 4 a 6 dígitos abaixo para impedir acessos não autorizados.
+                {isDefaultInitialPin(currentPin)
+                  ? 'Esta casa ainda está com o PIN inicial padrão (0000). Defina um PIN pessoal de 4 dígitos para proteger os dados.'
+                  : 'Esta casa ainda não tem um PIN de segurança cadastrado. Defina um PIN de 4 a 6 dígitos abaixo para impedir acessos não autorizados.'}
               </p>
             )}
 
@@ -535,11 +733,42 @@ export function HouseholdSyncModal({
               )}
               <button
                 type="button"
-                onClick={() => setShowSwitchForm((prev) => !prev)}
+                onClick={() => {
+                  if (showSwitchForm && !pendingCreateCode) {
+                    setShowSwitchForm(false);
+                  } else {
+                    setPendingCreateCode(null);
+                    setErrorMsg(null);
+                    setShowSwitchForm(true);
+                  }
+                }}
                 className="flex-1 min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50"
               >
                 <Users className="w-3.5 h-3.5 text-[#059669]" />
-                <span>{showSwitchForm ? 'Fechar troca' : 'Trocar / Nova casa'}</span>
+                <span>
+                  {showSwitchForm && !pendingCreateCode
+                    ? 'Fechar formulário'
+                    : '+ Entrar em Outra Casa (Código + PIN)'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (showSwitchForm && pendingCreateCode) {
+                    setPendingCreateCode(null);
+                    setShowSwitchForm(false);
+                  } else {
+                    handleStartCreateFlow();
+                  }
+                }}
+                className="flex-1 min-h-[42px] px-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-[#059669] text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-100"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>
+                  {showSwitchForm && pendingCreateCode
+                    ? 'Cancelar criação'
+                    : '+ Criar Nova Casa'}
+                </span>
               </button>
             </div>
           </section>
@@ -548,21 +777,39 @@ export function HouseholdSyncModal({
         {/* Join Existing House or Create New House with Code + PIN */}
         {(!isConnected || showSwitchForm) && (
           <div className="space-y-4 pt-1">
-            <div>
-              <label
-                htmlFor="sync-member-name"
-                className="block text-xs font-semibold text-slate-700 mb-1"
-              >
-                Seu nome (aparece no histórico da casa)
-              </label>
-              <input
-                id="sync-member-name"
-                type="text"
-                value={memberName}
-                onChange={(e) => setMemberName(e.target.value)}
-                placeholder="Ex.: Ana, César..."
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="sync-member-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Seu nome (histórico da casa)
+                </label>
+                <input
+                  id="sync-member-name"
+                  type="text"
+                  value={memberName}
+                  onChange={(e) => setMemberName(e.target.value)}
+                  placeholder="Ex.: Ana, César..."
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="sync-house-label"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Apelido da casa (opcional)
+                </label>
+                <input
+                  id="sync-house-label"
+                  type="text"
+                  value={houseLabelInput}
+                  onChange={(e) => setHouseLabelInput(e.target.value)}
+                  placeholder="Ex.: Casa Cidade, Casa Praia"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                />
+              </div>
             </div>
 
             {pendingCreateCode ? (
@@ -574,7 +821,7 @@ export function HouseholdSyncModal({
                   <div className="flex items-center gap-2">
                     <Lock className="w-4 h-4 text-[#059669]" />
                     <h3 className="text-sm font-bold text-slate-900">
-                      Nova Casa Protegida por PIN
+                      + Criar Nova Casa
                     </h3>
                   </div>
                   <button
@@ -594,44 +841,12 @@ export function HouseholdSyncModal({
                   </span>
                 </div>
 
-                <div>
-                  <label
-                    htmlFor="create-house-pin"
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
-                    Defina um PIN para a casa (4 a 6 dígitos)
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="create-house-pin"
-                      type={showCreatePin ? 'text' : 'password'}
-                      inputMode="numeric"
-                      pattern="[0-9]{4,6}"
-                      maxLength={6}
-                      required
-                      value={createPinInput}
-                      onChange={(e) =>
-                        setCreatePinInput(sanitizePinInput(e.target.value))
-                      }
-                      placeholder="Ex.: 4829"
-                      autoFocus
-                      className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-300 bg-white font-mono text-sm tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowCreatePin((prev) => !prev)}
-                      aria-label={showCreatePin ? 'Ocultar PIN' : 'Mostrar PIN'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
-                    >
-                      {showCreatePin ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Quem for entrar com este código precisará informar esse PIN.
+                <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-slate-700 leading-relaxed space-y-1">
+                  <p className="font-semibold text-slate-900">
+                    PIN inicial padrão: <span className="font-mono">{DEFAULT_INITIAL_PIN}</span>
+                  </p>
+                  <p>
+                    Logo após criar a casa, você definirá o seu PIN pessoal de 4 dígitos para proteger os dados contra acessos externos.
                   </p>
                 </div>
 
@@ -646,7 +861,6 @@ export function HouseholdSyncModal({
                     type="button"
                     onClick={() => {
                       setPendingCreateCode(null);
-                      setCreatePinInput('');
                       setErrorMsg(null);
                     }}
                     className="flex-1 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs sm:text-sm font-semibold hover:bg-slate-50"
@@ -655,10 +869,10 @@ export function HouseholdSyncModal({
                   </button>
                   <button
                     type="submit"
-                    disabled={isSyncing || !isValidPin(createPinInput)}
+                    disabled={isSyncing}
                     className="flex-[1.6] min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    {isSyncing ? 'Criando...' : 'Criar Casa com PIN'}
+                    {isSyncing ? 'Criando...' : '+ Criar Nova Casa'}
                   </button>
                 </div>
               </form>
@@ -691,7 +905,7 @@ export function HouseholdSyncModal({
                         htmlFor="sync-join-pin"
                         className="block text-xs font-semibold text-slate-700 mb-1"
                       >
-                        PIN da Casa *
+                        PIN da Casa (4 dígitos) *
                       </label>
                       <div className="relative">
                         <input
@@ -705,7 +919,7 @@ export function HouseholdSyncModal({
                           onChange={(e) =>
                             setJoinPinInput(sanitizePinInput(e.target.value))
                           }
-                          placeholder="4 a 6 dígitos"
+                          placeholder="••••"
                           className="w-full min-h-[44px] pl-3 pr-10 rounded-xl border border-slate-300 font-mono text-sm tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
                         />
                         <button
@@ -732,10 +946,16 @@ export function HouseholdSyncModal({
 
                   <button
                     type="submit"
-                    disabled={isSyncing}
+                    disabled={
+                      isSyncing ||
+                      !normalizeInviteCode(inviteInput) ||
+                      !isValidPin(joinPinInput)
+                    }
                     className="w-full min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 active:scale-[0.98] transition-all disabled:opacity-60"
                   >
-                    {isSyncing ? 'Verificando código e PIN...' : 'Entrar'}
+                    {isSyncing
+                      ? 'Verificando código e PIN...'
+                      : 'Entrar na Casa (Código + PIN)'}
                   </button>
                 </form>
 
@@ -746,7 +966,7 @@ export function HouseholdSyncModal({
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 active:scale-[0.98] transition-all"
                 >
                   <Users className="w-4 h-4 text-[#059669]" />
-                  <span>Gerar novo código de casa</span>
+                  <span>+ Criar Nova Casa</span>
                 </button>
               </>
             )}
@@ -764,7 +984,7 @@ export function HouseholdSyncModal({
             }}
             className="w-full min-h-[40px] rounded-xl text-xs font-semibold text-slate-500 hover:text-[#EF4444] hover:bg-red-50 transition-colors"
           >
-            Desvincular código desta casa
+            Sair desta sessão (trocar ou entrar em outra casa)
           </button>
         )}
 

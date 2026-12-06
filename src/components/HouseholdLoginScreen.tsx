@@ -5,10 +5,12 @@ import {
   EyeOff,
   Lock,
   RefreshCw,
+  Shield,
   ShieldCheck,
   Users,
 } from 'lucide-react';
 import {
+  DEFAULT_INITIAL_PIN,
   generateInviteCode,
   isValidPin,
   normalizeInviteCode,
@@ -24,9 +26,11 @@ interface HouseholdLoginScreenProps {
     inviteCode: string;
     accessPin: string;
     memberName: string;
+    label?: string;
     mode: 'join' | 'create';
   }) => Promise<void>;
   onContinueLocal: () => void;
+  onOpenAdmin?: () => void;
 }
 
 export function HouseholdLoginScreen({
@@ -36,8 +40,10 @@ export function HouseholdLoginScreen({
   isSubmitting,
   onConnectHousehold,
   onContinueLocal,
+  onOpenAdmin,
 }: HouseholdLoginScreenProps) {
   const [memberName, setMemberName] = useState(initialMemberName || 'Você');
+  const [houseLabelInput, setHouseLabelInput] = useState('');
   const [inviteInput, setInviteInput] = useState(initialInviteCode || '');
   const [pinInput, setPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
@@ -45,8 +51,6 @@ export function HouseholdLoginScreen({
   const [pendingCreateCode, setPendingCreateCode] = useState<string | null>(
     null
   );
-  const [createPinInput, setCreatePinInput] = useState('');
-  const [showCreatePin, setShowCreatePin] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -71,6 +75,7 @@ export function HouseholdLoginScreen({
         inviteCode: code,
         accessPin: pin,
         memberName: memberName.trim() || 'Você',
+        label: houseLabelInput.trim() || undefined,
         mode: 'join',
       });
     } catch (err) {
@@ -87,17 +92,12 @@ export function HouseholdLoginScreen({
     if (!pendingCreateCode) return;
     setErrorMsg(null);
 
-    const pin = sanitizePinInput(createPinInput);
-    if (!isValidPin(pin)) {
-      setErrorMsg('Defina um PIN numérico de 4 a 6 dígitos.');
-      return;
-    }
-
     try {
       await onConnectHousehold({
         inviteCode: pendingCreateCode,
-        accessPin: pin,
+        accessPin: DEFAULT_INITIAL_PIN,
         memberName: memberName.trim() || 'Você',
+        label: houseLabelInput.trim() || undefined,
         mode: 'create',
       });
     } catch (err) {
@@ -137,21 +137,39 @@ export function HouseholdLoginScreen({
             </div>
           )}
 
-          <div>
-            <label
-              htmlFor="login-member-name"
-              className="block text-xs font-semibold text-slate-700 mb-1"
-            >
-              Seu nome
-            </label>
-            <input
-              id="login-member-name"
-              type="text"
-              value={memberName}
-              onChange={(e) => setMemberName(e.target.value)}
-              placeholder="Ex.: Ana, César..."
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="login-member-name"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Seu nome
+              </label>
+              <input
+                id="login-member-name"
+                type="text"
+                value={memberName}
+                onChange={(e) => setMemberName(e.target.value)}
+                placeholder="Ex.: Ana, César..."
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="login-house-label"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Apelido da casa (opcional)
+              </label>
+              <input
+                id="login-house-label"
+                type="text"
+                value={houseLabelInput}
+                onChange={(e) => setHouseLabelInput(e.target.value)}
+                placeholder="Ex.: Casa Cidade, Praia..."
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+              />
+            </div>
           </div>
 
           {pendingCreateCode ? (
@@ -160,7 +178,7 @@ export function HouseholdLoginScreen({
                 <div className="flex items-center gap-2">
                   <Lock className="w-4 h-4 text-[#059669]" />
                   <h2 className="text-sm font-bold text-slate-900">
-                    Criar Nova Casa com PIN
+                    Criar Nova Casa
                   </h2>
                 </div>
                 <button
@@ -180,44 +198,13 @@ export function HouseholdLoginScreen({
                 </span>
               </div>
 
-              <div>
-                <label
-                  htmlFor="login-create-pin"
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  Defina o PIN da Casa (4 a 6 números)
-                </label>
-                <div className="relative">
-                  <input
-                    id="login-create-pin"
-                    type={showCreatePin ? 'text' : 'password'}
-                    inputMode="numeric"
-                    pattern="[0-9]{4,6}"
-                    maxLength={6}
-                    required
-                    autoFocus
-                    value={createPinInput}
-                    onChange={(e) =>
-                      setCreatePinInput(sanitizePinInput(e.target.value))
-                    }
-                    placeholder="Ex.: 4829"
-                    className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-300 font-mono text-sm tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCreatePin((prev) => !prev)}
-                    aria-label={
-                      showCreatePin ? 'Ocultar PIN' : 'Mostrar PIN'
-                    }
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
-                  >
-                    {showCreatePin ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-slate-700 leading-relaxed space-y-1">
+                <p className="font-semibold text-slate-900">
+                  PIN inicial padrão: <span className="font-mono">{DEFAULT_INITIAL_PIN}</span>
+                </p>
+                <p>
+                  Ao entrar na nova casa, você definirá imediatamente o seu PIN pessoal de 4 dígitos para proteger sua privacidade.
+                </p>
               </div>
 
               {errorMsg && (
@@ -229,7 +216,6 @@ export function HouseholdLoginScreen({
                   type="button"
                   onClick={() => {
                     setPendingCreateCode(null);
-                    setCreatePinInput('');
                     setErrorMsg(null);
                   }}
                   className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
@@ -238,10 +224,10 @@ export function HouseholdLoginScreen({
                 </button>
                 <button
                   type="submit"
-                  disabled={isSubmitting || !isValidPin(createPinInput)}
+                  disabled={isSubmitting}
                   className="flex-[1.5] min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  {isSubmitting ? 'Criando...' : 'Criar Casa'}
+                  {isSubmitting ? 'Criando...' : '+ Criar Nova Casa'}
                 </button>
               </div>
             </form>
@@ -273,7 +259,7 @@ export function HouseholdLoginScreen({
                     htmlFor="login-house-pin"
                     className="block text-xs font-semibold text-slate-700 mb-1"
                   >
-                    PIN da Casa (4 a 6 números) *
+                    PIN da Casa (4 dígitos) *
                   </label>
                   <div className="relative">
                     <input
@@ -303,6 +289,13 @@ export function HouseholdLoginScreen({
                       )}
                     </button>
                   </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Para casas recém-criadas, use o PIN inicial padrão{' '}
+                    <span className="font-mono font-semibold text-slate-700">
+                      {DEFAULT_INITIAL_PIN}
+                    </span>
+                    .
+                  </p>
                 </div>
 
                 {errorMsg && (
@@ -327,13 +320,11 @@ export function HouseholdLoginScreen({
                   onClick={() => {
                     setErrorMsg(null);
                     setPendingCreateCode(generateInviteCode());
-                    setCreatePinInput('');
-                    setShowCreatePin(true);
                   }}
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50"
                 >
                   <Users className="w-4 h-4 text-[#059669]" />
-                  <span>Gerar novo código de casa</span>
+                  <span>+ Criar Nova Casa</span>
                 </button>
 
                 <button
@@ -347,6 +338,19 @@ export function HouseholdLoginScreen({
             </>
           )}
         </div>
+
+        {onOpenAdmin && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-slate-700 inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>Admin</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

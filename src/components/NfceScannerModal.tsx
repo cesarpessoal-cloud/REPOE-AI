@@ -37,7 +37,6 @@ import {
   Unit,
   Vehicle,
 } from '../types';
-import { createDefaultVehicles } from '../data/seedData';
 import {
   canonicalizeCategory,
   inferCategoryFromName,
@@ -87,8 +86,7 @@ export function NfceScannerModal({
   onViewExistingReceipt,
   onConfirmReceipt,
 }: NfceScannerModalProps) {
-  const householdVehicles =
-    vehicles.length > 0 ? vehicles : createDefaultVehicles();
+  const householdVehicles = vehicles;
 
   const [step, setStep] = useState<'capture' | 'review'>('capture');
   const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
@@ -106,7 +104,7 @@ export function NfceScannerModal({
     Record<string, boolean>
   >({});
   const [selectedVehicleId, setSelectedVehicleId] = useState<string>(
-    () => householdVehicles[0]?.id || 'veh-clio'
+    () => householdVehicles[0]?.id || ''
   );
   const [fuelOdometerInput, setFuelOdometerInput] = useState('');
   const [createMaintenanceEntry, setCreateMaintenanceEntry] = useState(false);
@@ -1321,39 +1319,45 @@ export function NfceScannerModal({
                   </p>
                 )}
 
-                <div
-                  className="flex flex-wrap gap-2"
-                  role="group"
-                  aria-label="Selecionar veículo da casa"
-                >
-                  {householdVehicles.map((vehicle) => {
-                    const isSelected = vehicle.id === selectedVehicle?.id;
-                    return (
-                      <button
-                        key={vehicle.id}
-                        type="button"
-                        onClick={() => setSelectedVehicleId(vehicle.id)}
-                        className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold border transition-all inline-flex items-center gap-1.5 ${
-                          isSelected
-                            ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        <Car className="w-3.5 h-3.5 shrink-0" />
-                        <span>{vehicle.name}</span>
-                        {vehicle.plate && (
-                          <span
-                            className={`text-[10px] font-mono ${
-                              isSelected ? 'text-slate-300' : 'text-slate-400'
-                            }`}
-                          >
-                            ({vehicle.plate})
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
+                {householdVehicles.length === 0 ? (
+                  <p className="text-xs text-slate-600 bg-white/80 border border-emerald-200 rounded-xl px-3 py-2">
+                    Nenhum veículo cadastrado nesta casa ainda. Cadastre um carro na aba Veículos para vincular esta nota ao histórico automotivo.
+                  </p>
+                ) : (
+                  <div
+                    className="flex flex-wrap gap-2"
+                    role="group"
+                    aria-label="Selecionar veículo da casa"
+                  >
+                    {householdVehicles.map((vehicle) => {
+                      const isSelected = vehicle.id === selectedVehicle?.id;
+                      return (
+                        <button
+                          key={vehicle.id}
+                          type="button"
+                          onClick={() => setSelectedVehicleId(vehicle.id)}
+                          className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold border transition-all inline-flex items-center gap-1.5 ${
+                            isSelected
+                              ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          <Car className="w-3.5 h-3.5 shrink-0" />
+                          <span>{vehicle.name}</span>
+                          {vehicle.plate && (
+                            <span
+                              className={`text-[10px] font-mono ${
+                                isSelected ? 'text-slate-300' : 'text-slate-400'
+                              }`}
+                            >
+                              ({vehicle.plate})
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div>
                   <label
