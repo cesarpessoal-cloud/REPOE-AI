@@ -99,7 +99,11 @@ import { HouseholdLoginScreen } from './components/HouseholdLoginScreen';
 import { HouseholdSyncModal } from './components/HouseholdSyncModal';
 import { NfceScannerModal } from './components/NfceScannerModal';
 import { AdminMutationEvent, SuperAdminModal } from './components/SuperAdminModal';
-import { OfflineBanner, PWAInstallBanner } from './components/PWAInstallPrompt';
+import {
+  OfflineBanner,
+  PWAInstallBanner,
+  PWAInstallHeaderButton,
+} from './components/PWAInstallPrompt';
 import {
   getNotificationStatus,
   NotificationStatus,
@@ -2559,7 +2563,12 @@ export default function App() {
 
       for (const line of validLines) {
         const qty = Math.max(0.01, Number(line.quantity) || 1);
-        const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+        const rawUnitPrice = Number(line.unitPrice);
+        const parsedUnitPrice = Number.isFinite(rawUnitPrice) ? rawUnitPrice : 0;
+        const unitPrice =
+          line.triageAction === 'casual'
+            ? parsedUnitPrice
+            : Math.max(0, parsedUnitPrice);
         const resolvedCat = canonicalizeCategory(
           line.category ||
             inferCategoryFromName(line.rawName, marketName, batchCategories),
@@ -2758,7 +2767,14 @@ export default function App() {
           validLines.reduce((acc, line) => {
             if (line.triageAction === 'ignore') return acc;
             const qty = Math.max(0.01, Number(line.quantity) || 1);
-            const unitPrice = Math.max(0, Number(line.unitPrice) || 0);
+            const rawUnitPrice = Number(line.unitPrice);
+            const parsedUnitPrice = Number.isFinite(rawUnitPrice)
+              ? rawUnitPrice
+              : 0;
+            const unitPrice =
+              line.triageAction === 'casual'
+                ? parsedUnitPrice
+                : Math.max(0, parsedUnitPrice);
             return acc + qty * unitPrice;
           }, 0) * 100
         ) / 100;
@@ -3970,14 +3986,19 @@ export default function App() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => openSyncWithMode(null)}
-              className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Users className="w-3.5 h-3.5" />
-              <span>Casa Compartilhada / Sincronizar</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <PWAInstallHeaderButton
+                onInstalledToast={(msg) => showToast(msg)}
+              />
+              <button
+                type="button"
+                onClick={() => openSyncWithMode(null)}
+                className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Casa Compartilhada / Sincronizar</span>
+              </button>
+            </div>
           </div>
 
           {linkedHouseholds.length > 0 && (

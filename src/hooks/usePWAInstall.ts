@@ -5,63 +5,111 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+export type InstallOutcome = 'accepted' | 'dismissed' | 'unavailable';
+
+interface SharedPWAState {
+  deferredPrompt: BeforeInstallPromptEvent | null;
+  isInstalled: boolean;
+}
+
+const listeners = new Set<() => void>();
+
+function detectStandalone(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true
+  );
+}
+
+const sharedState: SharedPWAState = {
+  deferredPrompt: null,
+  isInstalled: detectStandalone(),
+};
+
+function notifyListeners() {
+  listeners.forEach((listener) => listener());
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    sharedState.deferredPrompt = e as BeforeInstallPromptEvent;
+    notifyListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    sharedState.isInstalled = true;
+    sharedState.deferredPrompt = null;
+    notifyListeners();
+  });
+
+  const mediaQuery = window.matchMedia('(display-mode: standalone)');
+  const handleDisplayModeChange = (e: MediaQueryListEvent) => {
+    sharedState.isInstalled = e.matches || detectStandalone();
+    if (sharedState.isInstalled) {
+      sharedState.deferredPrompt = null;
+    }
+    notifyListeners();
+  };
+  if (typeof mediaQuery.addEventListener === 'function') {
+    mediaQuery.addEventListener('change', handleDisplayModeChange);
+  }
+}
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [, setTick] = useState(0);
   const [isIOS, setIsIOS] = useState(false);
+  const [isAndroid, setIsAndroid] = useState(false);
 
   useEffect(() => {
-    const checkStandalone = () =>
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone ===
-        true;
+    const sync = () => setTick((t) => t + 1);
+    listeners.add(sync);
 
-    setIsInstalled(checkStandalone());
+    sharedState.isInstalled = detectStandalone();
 
     const ua = window.navigator.userAgent.toLowerCase();
     const isTouchMac =
       /macintosh/.test(ua) && (navigator.maxTouchPoints ?? 0) > 1;
     setIsIOS(/iphone|ipad|ipod/.test(ua) || isTouchMac);
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-
-    const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
+    setIsAndroid(/android/.test(ua));
 
     return () => {
-      window.removeEventListener(
-        'beforeinstallprompt',
-        handleBeforeInstallPrompt
-      );
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      listeners.delete(sync);
     };
   }, []);
 
-  const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
+  const install = useCallback(async (): Promise<InstallOutcome> => {
+    const promptEvent = sharedState.deferredPrompt;
+    if (!promptEvent) {
+      return 'unavailable';
     }
-    return false;
-  }, [deferredPrompt]);
+
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      sharedState.deferredPrompt = null;
+
+      if (outcome === 'accepted') {
+        sharedState.isInstalled = true;
+        notifyListeners();
+        return 'accepted';
+      }
+
+      notifyListeners();
+      return 'dismissed';
+    } catch {
+      sharedState.deferredPrompt = null;
+      notifyListeners();
+      return 'unavailable';
+    }
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
-    isInstalled,
+    isInstallable: Boolean(sharedState.deferredPrompt),
+    isInstalled: sharedState.isInstalled,
     isIOS,
+    isAndroid,
     install,
   };
 }

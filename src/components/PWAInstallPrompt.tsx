@@ -2,6 +2,8 @@ import { useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  MonitorSmartphone,
+  MoreVertical,
   PlusSquare,
   Share,
   Smartphone,
@@ -18,20 +20,19 @@ interface PWAInstallControlsProps {
 export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [dismissed, setDismissed] = useState(false);
-  const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled || dismissed) return null;
-  if (!isInstallable && !isIOS) return null;
 
   const handleInstallClick = async () => {
     if (isInstallable) {
-      const accepted = await install();
-      if (accepted && onInstalledToast) {
-        onInstalledToast('Repõe Aí instalado na tela inicial!');
+      const outcome = await install();
+      if (outcome === 'accepted') {
+        onInstalledToast?.('Repõe Aí instalado na tela inicial!');
+        return;
       }
-    } else if (isIOS) {
-      setShowIOSGuide(true);
     }
+    setShowGuide(true);
   };
 
   return (
@@ -45,12 +46,12 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
             <span className="block font-bold text-slate-900 truncate">
               {isIOS
                 ? 'Adicione o Repõe Aí à Tela de Início'
-                : 'Use como aplicativo em tela cheia'}
+                : 'Use o Repõe Aí como aplicativo'}
             </span>
             <span className="block text-[11px] text-emerald-800 truncate">
               {isIOS
                 ? 'No Safari, toque em Compartilhar e depois em Adicionar à Tela de Início.'
-                : 'Acesso rápido direto da tela inicial do celular.'}
+                : 'Acesso rápido em tela cheia direto da tela inicial do celular ou PC.'}
             </span>
           </div>
         </div>
@@ -61,12 +62,12 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
             onClick={handleInstallClick}
             className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap"
           >
-            {isIOS ? (
+            {isIOS && !isInstallable ? (
               <Share className="w-3.5 h-3.5" />
             ) : (
               <Download className="w-3.5 h-3.5" />
             )}
-            <span>{isIOS ? 'Como Instalar' : 'Instalar App no Celular'}</span>
+            <span>Instalar App</span>
           </button>
 
           <button
@@ -80,9 +81,49 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
         </div>
       </div>
 
-      <IOSInstallGuideSheet
-        open={showIOSGuide}
-        onClose={() => setShowIOSGuide(false)}
+      <PWAInstallGuideSheet
+        open={showGuide}
+        onClose={() => setShowGuide(false)}
+        isIOS={isIOS}
+        isInstalled={isInstalled}
+      />
+    </>
+  );
+}
+
+export function PWAInstallHeaderButton({
+  onInstalledToast,
+}: PWAInstallControlsProps) {
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [showGuide, setShowGuide] = useState(false);
+
+  const handleClick = async () => {
+    if (isInstallable) {
+      const outcome = await install();
+      if (outcome === 'accepted') {
+        onInstalledToast?.('Repõe Aí instalado na tela inicial!');
+        return;
+      }
+    }
+    setShowGuide(true);
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={handleClick}
+        className="text-xs font-semibold text-slate-700 hover:text-[#059669] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+      >
+        <Download className="w-3.5 h-3.5 text-[#059669]" />
+        <span>Instalar App</span>
+      </button>
+
+      <PWAInstallGuideSheet
+        open={showGuide}
+        onClose={() => setShowGuide(false)}
+        isIOS={isIOS}
+        isInstalled={isInstalled}
       />
     </>
   );
@@ -92,19 +133,18 @@ export function PWAInstallModalCard({
   onInstalledToast,
 }: PWAInstallControlsProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
 
-  if (isInstalled) {
-    return (
-      <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 flex items-center gap-2.5 text-xs text-emerald-900">
-        <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
-        <span>
-          <strong>App instalado:</strong> o Repõe Aí já está rodando em modo
-          aplicativo (tela cheia).
-        </span>
-      </div>
-    );
-  }
+  const handleAction = async () => {
+    if (isInstallable) {
+      const outcome = await install();
+      if (outcome === 'accepted') {
+        onInstalledToast?.('Repõe Aí instalado na tela inicial!');
+        return;
+      }
+    }
+    setShowGuide(true);
+  };
 
   return (
     <>
@@ -113,123 +153,174 @@ export function PWAInstallModalCard({
           <div className="flex items-center gap-2 min-w-0">
             <Smartphone className="w-4 h-4 text-[#059669] shrink-0" />
             <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-              Instalar App no Celular
+              Instalar App no Celular ou PC
             </span>
           </div>
+          {isInstalled && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#059669] shrink-0">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Modo App ativo</span>
+            </span>
+          )}
         </div>
 
-        {isInstallable ? (
-          <>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Instale o <strong>Repõe Aí</strong> na tela inicial do celular
-              para abrir em tela cheia e receber alertas da despensa.
-            </p>
-            <button
-              type="button"
-              onClick={async () => {
-                const ok = await install();
-                if (ok && onInstalledToast) {
-                  onInstalledToast('Repõe Aí instalado na tela inicial!');
-                }
-              }}
-              className="w-full min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all"
-            >
-              <Download className="w-4 h-4" />
-              <span>Instalar App no Celular</span>
-            </button>
-          </>
-        ) : isIOS ? (
-          <>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              No iPhone/iPad (Safari), toque em{' '}
-              <strong>Compartilhar</strong>{' '}
-              <Share className="w-3.5 h-3.5 inline text-slate-700 -mt-0.5" /> e
-              depois em <strong>&ldquo;Adicionar à Tela de Início&rdquo;</strong>{' '}
-              <PlusSquare className="w-3.5 h-3.5 inline text-slate-700 -mt-0.5" />
-              .
-            </p>
-            <button
-              type="button"
-              onClick={() => setShowIOSGuide(true)}
-              className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-100"
-            >
-              <Share className="w-3.5 h-3.5 text-[#059669]" />
-              <span>Ver passo a passo para iPhone / Safari</span>
-            </button>
-          </>
-        ) : (
-          <p className="text-xs text-slate-600 leading-relaxed">
-            Para instalar no celular, abra este link no Chrome (Android) e toque
-            no menu do navegador em <strong>Instalar aplicativo</strong>, ou no
-            Safari (iPhone) em <strong>Adicionar à Tela de Início</strong>.
-          </p>
-        )}
+        <p className="text-xs text-slate-600 leading-relaxed">
+          {isInstalled
+            ? 'O Repõe Aí já está rodando em modo aplicativo. Se precisar instalar em outro navegador ou dispositivo, veja o passo a passo abaixo.'
+            : isInstallable
+            ? 'Instale o Repõe Aí na tela inicial para abrir em tela cheia, com ícone próprio e acesso rápido.'
+            : isIOS
+            ? 'No iPhone ou iPad (Safari), adicione à Tela de Início para usar como aplicativo em tela cheia.'
+            : 'Instale direto pelo navegador ("Instalar aplicativo" / "Adicionar à tela inicial") ou continue usando aqui na web.'}
+        </p>
+
+        <button
+          type="button"
+          onClick={handleAction}
+          className="w-full min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all"
+        >
+          {isIOS && !isInstallable ? (
+            <Share className="w-4 h-4" />
+          ) : (
+            <Download className="w-4 h-4" />
+          )}
+          <span>
+            {isInstalled
+              ? 'Ver Passo a Passo de Instalação'
+              : 'Instalar App no Celular'}
+          </span>
+        </button>
       </div>
 
-      <IOSInstallGuideSheet
-        open={showIOSGuide}
-        onClose={() => setShowIOSGuide(false)}
+      <PWAInstallGuideSheet
+        open={showGuide}
+        onClose={() => setShowGuide(false)}
+        isIOS={isIOS}
+        isInstalled={isInstalled}
       />
     </>
   );
 }
 
-function IOSInstallGuideSheet({
+function PWAInstallGuideSheet({
   open,
   onClose,
+  isIOS,
+  isInstalled,
 }: {
   open: boolean;
   onClose: () => void;
+  isIOS: boolean;
+  isInstalled: boolean;
 }) {
   return (
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="Instalar no iPhone / iPad"
-      subtitle="Use o Repõe Aí em tela cheia direto da Tela de Início"
+      title="Como instalar o Repõe Aí"
+      subtitle="Adicione o aplicativo à tela inicial ou continue usando direto no navegador"
       footer={
         <button
           type="button"
           onClick={onClose}
           className="w-full min-h-[46px] rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700"
         >
-          Entendi
+          Continuar no App Web
         </button>
       }
     >
-      <ol className="space-y-3 text-sm text-slate-700">
-        <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
-          <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
-            1
-          </span>
-          <div>
-            <p className="font-semibold text-slate-900">
-              Abra no Safari e toque em Compartilhar
-            </p>
-            <p className="text-xs text-slate-600 mt-0.5">
-              É o ícone quadrado com uma seta para cima{' '}
-              <Share className="w-3.5 h-3.5 inline text-[#059669]" /> na barra
-              inferior ou superior do Safari.
-            </p>
+      <div className="space-y-3.5 text-sm text-slate-700">
+        {isInstalled ? (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start gap-2.5 text-xs text-emerald-900">
+            <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
+            <span>
+              Este navegador já está executando o <strong>Repõe Aí</strong> em
+              modo aplicativo. Caso esteja usando outra janela do navegador,
+              você pode abrir pelo ícone na tela inicial ou seguir os passos
+              abaixo.
+            </span>
           </div>
-        </li>
-        <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
-          <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
-            2
-          </span>
-          <div>
-            <p className="font-semibold text-slate-900">
-              Toque em &ldquo;Adicionar à Tela de Início&rdquo;
-            </p>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Role as opções até encontrar{' '}
-              <PlusSquare className="w-3.5 h-3.5 inline text-[#059669]" />{' '}
-              <strong>Adicionar à Tela de Início</strong> e confirme em{' '}
-              <strong>Adicionar</strong>.
-            </p>
+        ) : (
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+            O botão de instalação rápida não foi exibido automaticamente por este
+            navegador (por exemplo, em Safari/iOS, app já instalado ou aviso
+            dispensado). Você pode instalar manualmente em segundos pelo menu do
+            navegador:
           </div>
-        </li>
-      </ol>
+        )}
+
+        {isIOS ? (
+          <ol className="space-y-2.5">
+            <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
+              <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                1
+              </span>
+              <div>
+                <p className="font-semibold text-slate-900">
+                  Abra no Safari e toque em Compartilhar
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Toque no ícone de compartilhamento{' '}
+                  <Share className="w-3.5 h-3.5 inline text-[#059669]" /> na
+                  barra do Safari.
+                </p>
+              </div>
+            </li>
+            <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
+              <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                2
+              </span>
+              <div>
+                <p className="font-semibold text-slate-900">
+                  Toque em &ldquo;Adicionar à Tela de Início&rdquo;
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Role as opções até encontrar{' '}
+                  <PlusSquare className="w-3.5 h-3.5 inline text-[#059669]" />{' '}
+                  <strong>Adicionar à Tela de Início</strong> e toque em{' '}
+                  <strong>Adicionar</strong>.
+                </p>
+              </div>
+            </li>
+          </ol>
+        ) : (
+          <ol className="space-y-2.5">
+            <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
+              <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                1
+              </span>
+              <div>
+                <p className="font-semibold text-slate-900">
+                  Abra o menu do navegador
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  No Chrome ou Edge, toque no ícone de menu{' '}
+                  <MoreVertical className="w-3.5 h-3.5 inline text-[#059669]" />{' '}
+                  no canto superior direito (ou no ícone de instalação{' '}
+                  <MonitorSmartphone className="w-3.5 h-3.5 inline text-[#059669]" />{' '}
+                  na barra de endereços do computador).
+                </p>
+              </div>
+            </li>
+            <li className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-3">
+              <span className="w-6 h-6 rounded-full bg-[#059669] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                2
+              </span>
+              <div>
+                <p className="font-semibold text-slate-900">
+                  Selecione &ldquo;Instalar aplicativo&rdquo; ou &ldquo;Adicionar à
+                  tela inicial&rdquo;
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Confirme em <strong>Instalar</strong> para criar o atalho na
+                  tela inicial. No iPhone/iPad (Safari), use{' '}
+                  <strong>Compartilhar → Adicionar à Tela de Início</strong>.
+                </p>
+              </div>
+            </li>
+          </ol>
+        )}
+      </div>
     </BottomSheet>
   );
 }

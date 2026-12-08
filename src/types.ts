@@ -275,6 +275,7 @@ export interface NfceDraftItem {
   quantity: number;
   unit: Unit;
   unitPrice: number;
+  lineKind?: 'product' | 'fee' | 'discount' | 'adjustment';
 }
 
 export interface NfceReceiptDraft {
@@ -282,7 +283,13 @@ export interface NfceReceiptDraft {
   date: string;
   accessKey?: string | null;
   sourceUrl?: string | null;
+  subtotalAmount?: number | null;
+  deliveryFee?: number | null;
+  serviceFee?: number | null;
+  otherFees?: number | null;
+  discountAmount?: number | null;
   totalAmount?: number | null;
+  reconciliationNote?: string | null;
   sourceNote?: string;
   technicalError?: string | null;
   vehicleId?: string;

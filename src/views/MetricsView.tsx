@@ -804,7 +804,7 @@ export function MetricsView({
           normCat.includes('veiculo') || normCat.includes('manutencao');
         const qty = ce.quantity > 0 ? ce.quantity : 1;
         const total =
-          ce.totalPrice > 0
+          ce.totalPrice !== 0
             ? ce.totalPrice
             : Math.round(qty * ce.unitPrice * 100) / 100;
         lines.push({
@@ -2152,7 +2152,7 @@ export function MetricsView({
                 <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
                   <div
                     className={`h-full rounded-full ${cat.barColor} transition-all duration-300`}
-                    style={{ width: `${Math.min(100, cat.percent)}%` }}
+                    style={{ width: `${Math.max(0, Math.min(100, cat.percent))}%` }}
                   />
                 </div>
               </div>

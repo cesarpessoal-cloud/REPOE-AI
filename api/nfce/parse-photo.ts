@@ -74,18 +74,23 @@ function parseBodyObject(body: unknown): Record<string, unknown> {
 }
 
 const EXTRACTION_INSTRUCTIONS =
-  'Analise este documento fiscal ou recibo brasileiro (NFC-e de supermercado/farmácia/posto, DANFE NF-e modelo 55, NFS-e de serviços/oficina mecânica ou recibo simples). ' +
+  'Analise este documento fiscal, pedido de delivery (iFood, Rappi, Mercado Livre, etc.) ou recibo brasileiro (NFC-e de supermercado/farmácia/posto, DANFE NF-e modelo 55, NFS-e de serviços/oficina mecânica ou recibo simples). ' +
   'Extraia com precisão:\n' +
-  '- marketName: nome fantasia ou razão social do estabelecimento, prestador de serviço, oficina ou posto.\n' +
-  '- date: data da emissão no formato YYYY-MM-DD (ou string vazia se ilegível).\n' +
+  '- marketName: nome fantasia ou razão social do estabelecimento, prestador de serviço, oficina, posto ou loja.\n' +
+  '- date: data da emissão/pedido no formato YYYY-MM-DD (ou string vazia se ilegível).\n' +
   '- accessKey: se houver chave de acesso NF-e/NFC-e de 44 dígitos visível no documento/texto/código de barras, retorne apenas os 44 dígitos numéricos; caso contrário string vazia.\n' +
-  '- totalAmount: valor total da nota/serviço em reais.\n' +
+  '- subtotalAmount: soma/subtotal dos produtos ou serviços antes de frete, taxas e descontos em reais (ou 0 se não especificado).\n' +
+  '- deliveryFee: valor do frete / taxa de entrega / delivery em reais (0 se gratuito ou inexistente).\n' +
+  '- serviceFee: valor da taxa de conveniência, taxa de serviço, taxa operacional, taxa de embalagem ou gorjeta em reais (0 se não houver).\n' +
+  '- otherFees: soma de quaisquer outras taxas extras, sacola ou acréscimos cobrados no recibo em reais (0 se não houver).\n' +
+  '- discountAmount: valor total dos descontos, cupons promocionais ou abatimentos concedidos no recibo (retorne sempre número positivo em reais; 0 se não houver).\n' +
+  '- totalAmount: valor total FINAL efetivamente pago na nota/recibo/pedido em reais (após somar frete/taxas e descontar cupons/descontos).\n' +
   '- isFuelReceipt: true se for abastecimento de combustível em posto.\n' +
   '- isVehicleService: true se for nota/NFS-e/recibo de oficina mecânica, troca de óleo, revisão automotiva, autopeças, funilaria, alinhamento, pneus ou manutenção de veículo.\n' +
   '- vehiclePlate: se constar placa de veículo na discriminação, observações ou dados adicionais (ex: ABC1D23 ou ABC-1234), extraia a placa; caso contrário string vazia.\n' +
   '- vehicleModel: se constar marca/modelo de veículo (ex: Renault Clio, Fiat Fastback, Clio, Fastback, etc.), extraia o modelo; caso contrário string vazia.\n' +
   '- odometerKm: se constar quilometragem / KM / odômetro do veículo na observação ou texto da nota, extraia apenas o número inteiro (ex: 84200); caso contrário 0.\n' +
-  '- items: lista de todos os produtos, peças, combustíveis ou serviços discriminados. Caso seja uma NFS-e de serviço com apenas uma descrição geral e um valor total, crie 1 item com o nome do serviço, quantidade 1, unidade "un", unitPrice e totalPrice iguais ao valor total. Para cada item, informe também suggestedCategory escolhendo a categoria mais adequada entre: "Mercearia", "Hortifruti", "Açougue e Frios", "Padaria", "Bebidas", "Limpeza", "Higiene", "Saúde/Farmácia", "Combustível", "Veículos / Manutenção" ou "Outros".';
+  '- items: lista de todos os produtos, peças, combustíveis ou serviços discriminados. IMPORTANTE: NÃO inclua frete, taxa de entrega, taxa de conveniência, taxa de serviço ou descontos duplicados dentro de `items`; informe esses encargos/descontos nos campos dedicados (`deliveryFee`, `serviceFee`, `otherFees`, `discountAmount`) além do `totalAmount` final pago. Caso seja uma NFS-e de serviço com apenas uma descrição geral e um valor total, crie 1 item com o nome do serviço, quantidade 1, unidade "un", unitPrice e totalPrice iguais ao valor do serviço. Para cada item, informe também suggestedCategory escolhendo a categoria mais adequada entre: "Mercearia", "Hortifruti", "Açougue e Frios", "Padaria", "Bebidas", "Limpeza", "Higiene", "Saúde/Farmácia", "Combustível", "Veículos / Manutenção" ou "Outros".';
 
 const RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -104,9 +109,32 @@ const RESPONSE_SCHEMA = {
       description:
         'Chave de acesso NF-e/NFC-e com 44 dígitos numéricos, ou vazio.',
     },
+    subtotalAmount: {
+      type: Type.NUMBER,
+      description:
+        'Subtotal dos itens antes de frete, taxas e descontos em reais, ou 0.',
+    },
+    deliveryFee: {
+      type: Type.NUMBER,
+      description: 'Valor de frete / taxa de entrega em reais, ou 0.',
+    },
+    serviceFee: {
+      type: Type.NUMBER,
+      description:
+        'Valor de taxa de conveniência / taxa de serviço / taxa operacional em reais, ou 0.',
+    },
+    otherFees: {
+      type: Type.NUMBER,
+      description: 'Outras taxas extras ou acréscimos em reais, ou 0.',
+    },
+    discountAmount: {
+      type: Type.NUMBER,
+      description:
+        'Valor positivo dos descontos ou cupons aplicados no recibo em reais, ou 0.',
+    },
     totalAmount: {
       type: Type.NUMBER,
-      description: 'Valor total da nota ou recibo em reais.',
+      description: 'Valor total final efetivamente pago na nota ou recibo em reais.',
     },
     isFuelReceipt: {
       type: Type.BOOLEAN,
@@ -440,6 +468,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       marketName?: string;
       date?: string;
       accessKey?: string;
+      subtotalAmount?: number;
+      deliveryFee?: number;
+      serviceFee?: number;
+      otherFees?: number;
+      discountAmount?: number;
       totalAmount?: number;
       isFuelReceipt?: boolean;
       isVehicleService?: boolean;
@@ -455,6 +488,23 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         suggestedCategory?: string;
       }>;
     };
+
+    const roundMoneyPositive = (val: unknown): number | null =>
+      typeof val === 'number' && Number.isFinite(val) && val > 0
+        ? Math.round(val * 100) / 100
+        : null;
+
+    const cleanSubtotal = roundMoneyPositive(parsed.subtotalAmount);
+    const cleanDeliveryFee = roundMoneyPositive(parsed.deliveryFee);
+    const cleanServiceFee = roundMoneyPositive(parsed.serviceFee);
+    const cleanOtherFees = roundMoneyPositive(parsed.otherFees);
+    const cleanDiscount =
+      typeof parsed.discountAmount === 'number' &&
+      Number.isFinite(parsed.discountAmount) &&
+      parsed.discountAmount !== 0
+        ? Math.round(Math.abs(parsed.discountAmount) * 100) / 100
+        : null;
+    const cleanTotal = roundMoneyPositive(parsed.totalAmount);
 
     const extractedKeyDigits =
       typeof parsed.accessKey === 'string'
@@ -525,7 +575,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
               ? parsed.date
               : null,
           accessKey: validAccessKey,
-          totalAmount: parsed.totalAmount ?? null,
+          subtotalAmount: cleanSubtotal,
+          deliveryFee: cleanDeliveryFee,
+          serviceFee: cleanServiceFee,
+          otherFees: cleanOtherFees,
+          discountAmount: cleanDiscount,
+          totalAmount: cleanTotal,
         },
         message: isPdf
           ? 'O PDF foi lido, mas nenhum item ou serviço ficou legível. Tente outro arquivo ou adicione manualmente.'
@@ -544,10 +599,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           ? parsed.date
           : null,
       accessKey: validAccessKey,
-      totalAmount:
-        typeof parsed.totalAmount === 'number' && parsed.totalAmount > 0
-          ? Math.round(parsed.totalAmount * 100) / 100
-          : null,
+      subtotalAmount: cleanSubtotal,
+      deliveryFee: cleanDeliveryFee,
+      serviceFee: cleanServiceFee,
+      otherFees: cleanOtherFees,
+      discountAmount: cleanDiscount,
+      totalAmount: cleanTotal,
       isFuelReceipt: Boolean(parsed.isFuelReceipt),
       isVehicleService: Boolean(parsed.isVehicleService),
       vehiclePlate: cleanPlate,

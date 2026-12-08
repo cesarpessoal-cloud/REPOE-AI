@@ -183,6 +183,269 @@ function classifyReceiptLine(
     quantity,
     unit,
     unitPrice,
+    lineKind: 'product',
+  };
+}
+
+function roundMoney(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
+function formatMoneySimpleBR(val: number): string {
+  return val.toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  });
+}
+
+export function reconcileReceiptWithFeesAndTotal(params: {
+  items: NfceDraftItem[];
+  existingCategories?: string[];
+  subtotalAmount?: number | null;
+  deliveryFee?: number | null;
+  serviceFee?: number | null;
+  otherFees?: number | null;
+  discountAmount?: number | null;
+  totalAmount?: number | null;
+}): {
+  items: NfceDraftItem[];
+  reconciliationNote: string | null;
+} {
+  const {
+    items,
+    existingCategories = [],
+    deliveryFee,
+    serviceFee,
+    otherFees,
+    discountAmount,
+    totalAmount,
+  } = params;
+
+  const feeCat = canonicalizeCategory('Taxas e Frete', existingCategories);
+  const discountCat = canonicalizeCategory('Descontos', existingCategories);
+  const ts = Date.now();
+
+  const normalizedItems: NfceDraftItem[] = items.map((item) => {
+    const norm = normalizeProductName(item.rawName);
+    if (
+      /\b(frete|taxa de entrega|taxa entrega|delivery|taxa de conveniencia|taxa conveniencia|taxa de servico|taxa operacional|taxa administrativa|embalagem|gorjeta)\b/.test(
+        norm
+      )
+    ) {
+      return {
+        ...item,
+        matchedItemId: null,
+        autoIgnored: false,
+        triageAction: item.triageAction === 'ignore' ? 'ignore' : 'casual',
+        category:
+          item.category && item.category !== 'Outros' ? item.category : feeCat,
+        lineKind: item.lineKind ?? 'fee',
+      };
+    }
+    if (/\b(desconto|cupom|abatimento)\b/.test(norm)) {
+      return {
+        ...item,
+        matchedItemId: null,
+        autoIgnored: false,
+        triageAction: item.triageAction === 'ignore' ? 'ignore' : 'casual',
+        category:
+          item.category && item.category !== 'Outros'
+            ? item.category
+            : discountCat,
+        unitPrice:
+          item.unitPrice > 0 ? -Math.abs(item.unitPrice) : item.unitPrice,
+        lineKind: item.lineKind ?? 'discount',
+      };
+    }
+    return {
+      ...item,
+      lineKind: item.lineKind ?? 'product',
+    };
+  });
+
+  const hasMatchingLine = (regex: RegExp) =>
+    normalizedItems.some(
+      (it) =>
+        it.triageAction !== 'ignore' && regex.test(normalizeProductName(it.rawName))
+    );
+
+  let extraFeeCount = 0;
+
+  if (
+    deliveryFee != null &&
+    deliveryFee > 0 &&
+    !hasMatchingLine(/\b(frete|entrega|delivery)\b/)
+  ) {
+    extraFeeCount++;
+    normalizedItems.push({
+      id: `fee-delivery-${ts}`,
+      rawName: 'Frete / Taxa de entrega',
+      matchedItemId: null,
+      autoIgnored: false,
+      triageAction: 'casual',
+      category: feeCat,
+      quantity: 1,
+      unit: 'un',
+      unitPrice: roundMoney(deliveryFee),
+      lineKind: 'fee',
+    });
+  }
+
+  if (
+    serviceFee != null &&
+    serviceFee > 0 &&
+    !hasMatchingLine(
+      /\b(conveniencia|taxa de servico|taxa operacional|embalagem|gorjeta)\b/
+    )
+  ) {
+    extraFeeCount++;
+    normalizedItems.push({
+      id: `fee-service-${ts}`,
+      rawName: 'Taxa de conveniência / serviço',
+      matchedItemId: null,
+      autoIgnored: false,
+      triageAction: 'casual',
+      category: feeCat,
+      quantity: 1,
+      unit: 'un',
+      unitPrice: roundMoney(serviceFee),
+      lineKind: 'fee',
+    });
+  }
+
+  if (
+    otherFees != null &&
+    otherFees > 0 &&
+    !hasMatchingLine(/\b(outras taxas|acrescimo|taxa administrativa|sacola)\b/)
+  ) {
+    extraFeeCount++;
+    normalizedItems.push({
+      id: `fee-other-${ts}`,
+      rawName: 'Outras taxas do recibo',
+      matchedItemId: null,
+      autoIgnored: false,
+      triageAction: 'casual',
+      category: feeCat,
+      quantity: 1,
+      unit: 'un',
+      unitPrice: roundMoney(otherFees),
+      lineKind: 'fee',
+    });
+  }
+
+  if (
+    discountAmount != null &&
+    discountAmount > 0 &&
+    !hasMatchingLine(/\b(desconto|cupom|abatimento)\b/)
+  ) {
+    extraFeeCount++;
+    normalizedItems.push({
+      id: `fee-discount-${ts}`,
+      rawName: 'Desconto aplicado no recibo',
+      matchedItemId: null,
+      autoIgnored: false,
+      triageAction: 'casual',
+      category: discountCat,
+      quantity: 1,
+      unit: 'un',
+      unitPrice: -Math.abs(roundMoney(discountAmount)),
+      lineKind: 'discount',
+    });
+  }
+
+  let reconciliationNote: string | null = null;
+  const activeSum = roundMoney(
+    normalizedItems
+      .filter((it) => it.triageAction !== 'ignore')
+      .reduce((acc, it) => acc + it.quantity * it.unitPrice, 0)
+  );
+
+  if (totalAmount != null && totalAmount > 0) {
+    const diff = roundMoney(totalAmount - activeSum);
+    if (diff >= 0.05) {
+      normalizedItems.push({
+        id: `fee-diff-${ts}`,
+        rawName: 'Taxas / Frete adicional do recibo',
+        matchedItemId: null,
+        autoIgnored: false,
+        triageAction: 'casual',
+        category: feeCat,
+        quantity: 1,
+        unit: 'un',
+        unitPrice: diff,
+        lineKind: 'adjustment',
+      });
+      reconciliationNote = `Diferença de +${formatMoneySimpleBR(
+        diff
+      )} em relação ao total pago (${formatMoneySimpleBR(
+        totalAmount
+      )}) adicionada automaticamente como taxa/frete adicional.`;
+    } else if (diff <= -0.05) {
+      normalizedItems.push({
+        id: `discount-diff-${ts}`,
+        rawName: 'Desconto / Ajuste do recibo',
+        matchedItemId: null,
+        autoIgnored: false,
+        triageAction: 'casual',
+        category: discountCat,
+        quantity: 1,
+        unit: 'un',
+        unitPrice: diff,
+        lineKind: 'discount',
+      });
+      reconciliationNote = `Desconto/ajuste de ${formatMoneySimpleBR(
+        diff
+      )} aplicado automaticamente para fechar com o total pago no recibo (${formatMoneySimpleBR(
+        totalAmount
+      )}).`;
+    } else if (extraFeeCount > 0) {
+      reconciliationNote = `Frete, taxas extras e/ou descontos do recibo incluídos automaticamente para fechar com o total pago (${formatMoneySimpleBR(
+        totalAmount
+      )}).`;
+    }
+  } else if (extraFeeCount > 0) {
+    reconciliationNote =
+      'Frete, taxas extras e/ou descontos do recibo foram incluídos automaticamente como linhas da despesa.';
+  }
+
+  return {
+    items: normalizedItems,
+    reconciliationNote,
+  };
+}
+
+export function getReceiptTotalsComparison(draft: NfceReceiptDraft | null): {
+  itemsAndFeesTotal: number;
+  receiptTotal: number | null;
+  difference: number;
+  hasSignificantDifference: boolean;
+} {
+  if (!draft) {
+    return {
+      itemsAndFeesTotal: 0,
+      receiptTotal: null,
+      difference: 0,
+      hasSignificantDifference: false,
+    };
+  }
+  const itemsAndFeesTotal = roundMoney(
+    draft.items
+      .filter((i) => i.triageAction !== 'ignore')
+      .reduce((acc, i) => acc + i.quantity * i.unitPrice, 0)
+  );
+  const receiptTotal =
+    draft.totalAmount != null && draft.totalAmount > 0
+      ? roundMoney(draft.totalAmount)
+      : null;
+  const difference =
+    receiptTotal != null ? roundMoney(receiptTotal - itemsAndFeesTotal) : 0;
+
+  return {
+    itemsAndFeesTotal,
+    receiptTotal,
+    difference,
+    hasSignificantDifference:
+      receiptTotal != null && Math.abs(difference) >= 0.05,
   };
 }
 
@@ -191,6 +454,11 @@ interface RawParsedNfceResponse {
   marketName?: string;
   date?: string;
   accessKey?: string | null;
+  subtotalAmount?: number | null;
+  deliveryFee?: number | null;
+  serviceFee?: number | null;
+  otherFees?: number | null;
+  discountAmount?: number | null;
   totalAmount?: number | null;
   isFuelReceipt?: boolean;
   isVehicleService?: boolean;
@@ -206,6 +474,11 @@ interface RawParsedNfceResponse {
     marketName?: string | null;
     date?: string | null;
     accessKey?: string | null;
+    subtotalAmount?: number | null;
+    deliveryFee?: number | null;
+    serviceFee?: number | null;
+    otherFees?: number | null;
+    discountAmount?: number | null;
     totalAmount?: number | null;
   };
   items?: Array<{
@@ -395,16 +668,33 @@ export async function parseNfceUrlWithFallback(
         )
       );
 
+      const reconciled = reconcileReceiptWithFeesAndTotal({
+        items: mappedItems,
+        existingCategories,
+        subtotalAmount: data.subtotalAmount ?? null,
+        deliveryFee: data.deliveryFee ?? null,
+        serviceFee: data.serviceFee ?? null,
+        otherFees: data.otherFees ?? null,
+        discountAmount: data.discountAmount ?? null,
+        totalAmount: data.totalAmount ?? null,
+      });
+
       return {
         marketName: marketLabel,
         date: data.date || todayISO,
         accessKey: data.accessKey || inputAccessKey || null,
         sourceUrl: normalizedUrl,
+        subtotalAmount: data.subtotalAmount ?? null,
+        deliveryFee: data.deliveryFee ?? null,
+        serviceFee: data.serviceFee ?? null,
+        otherFees: data.otherFees ?? null,
+        discountAmount: data.discountAmount ?? null,
         totalAmount: data.totalAmount ?? null,
+        reconciliationNote: reconciled.reconciliationNote,
         sourceNote:
           'Itens extraídos diretamente do portal da SEFAZ. Confira antes de confirmar.',
         technicalError: null,
-        items: mappedItems,
+        items: reconciled.items,
       };
     }
 
@@ -419,6 +709,11 @@ export async function parseNfceUrlWithFallback(
       date: data.partial?.date || todayISO,
       accessKey: data.partial?.accessKey || inputAccessKey || null,
       sourceUrl: normalizedUrl,
+      subtotalAmount: data.partial?.subtotalAmount ?? null,
+      deliveryFee: data.partial?.deliveryFee ?? null,
+      serviceFee: data.partial?.serviceFee ?? null,
+      otherFees: data.partial?.otherFees ?? null,
+      discountAmount: data.partial?.discountAmount ?? null,
       totalAmount: data.partial?.totalAmount ?? null,
       sourceNote:
         data.message ||
@@ -1099,13 +1394,29 @@ export async function parseNfcePhotoWithGemini(
         });
 
         const validKey = extractNfceAccessKey(data.accessKey);
+        const reconciled = reconcileReceiptWithFeesAndTotal({
+          items: mappedItems,
+          existingCategories,
+          subtotalAmount: data.subtotalAmount ?? null,
+          deliveryFee: data.deliveryFee ?? null,
+          serviceFee: data.serviceFee ?? null,
+          otherFees: data.otherFees ?? null,
+          discountAmount: data.discountAmount ?? null,
+          totalAmount: data.totalAmount ?? null,
+        });
 
         return {
           draft: {
             marketName: marketLabel,
             date: data.date || todayISO,
             accessKey: validKey,
+            subtotalAmount: data.subtotalAmount ?? null,
+            deliveryFee: data.deliveryFee ?? null,
+            serviceFee: data.serviceFee ?? null,
+            otherFees: data.otherFees ?? null,
+            discountAmount: data.discountAmount ?? null,
             totalAmount: data.totalAmount ?? null,
+            reconciliationNote: reconciled.reconciliationNote,
             isVehicleService: Boolean(data.isVehicleService),
             detectedVehiclePlate: data.vehiclePlate || null,
             detectedVehicleModel: data.vehicleModel || null,
@@ -1119,11 +1430,11 @@ export async function parseNfcePhotoWithGemini(
                 : null,
             sourceNote: prepared.isPdf
               ? prepared.mode === 'text'
-                ? 'Texto do PDF extraído localmente e estruturado com IA. Confira itens, categoria e valores.'
-                : 'Página do PDF digitalizada, comprimida e lida com IA. Confira itens, categoria e valores.'
-              : 'Nota extraída automaticamente da imagem comprimida com IA. Confira quantidades e valores antes de confirmar.',
+                ? 'Texto do PDF extraído localmente e estruturado com IA. Confira itens, taxas e valores.'
+                : 'Página do PDF digitalizada, comprimida e lida com IA. Confira itens, taxas e valores.'
+              : 'Nota extraída automaticamente da imagem comprimida com IA. Confira quantidades, taxas e valores antes de confirmar.',
             technicalError: null,
-            items: mappedItems,
+            items: reconciled.items,
           },
         };
       }
@@ -1140,6 +1451,11 @@ export async function parseNfcePhotoWithGemini(
           marketName: data.partial?.marketName || 'Estabelecimento',
           date: data.partial?.date || todayISO,
           accessKey: extractNfceAccessKey(data.partial?.accessKey),
+          subtotalAmount: data.partial?.subtotalAmount ?? null,
+          deliveryFee: data.partial?.deliveryFee ?? null,
+          serviceFee: data.partial?.serviceFee ?? null,
+          otherFees: data.partial?.otherFees ?? null,
+          discountAmount: data.partial?.discountAmount ?? null,
           totalAmount: data.partial?.totalAmount ?? null,
           sourceNote: fallbackMsg,
           technicalError: null,

@@ -271,6 +271,10 @@ function extractSefazErrorSnippet(html: string): string | null {
 export function parseSefazHtml(html: string): {
   marketName: string | null;
   date: string | null;
+  subtotalAmount: number | null;
+  deliveryFee: number | null;
+  otherFees: number | null;
+  discountAmount: number | null;
   totalAmount: number | null;
   hasCaptcha: boolean;
   sefazMessage: string | null;
@@ -306,18 +310,40 @@ export function parseSefazHtml(html: string): {
     ? `${emissionDateMatch[3]}-${emissionDateMatch[2]}-${emissionDateMatch[1]}`
     : null;
 
-  // Total amount
-  const totalMatch =
+  // Totals breakdown: prefer final "Valor a pagar" / .txtMax for totalAmount, plus discounts & extra fees
+  const extractLabeledAmount = (labelPattern: RegExp): number => {
+    const m = html.match(labelPattern);
+    return m?.[1] ? parseBrazilianNumber(stripTags(m[1])) : 0;
+  };
+
+  const paidTotalMatch =
     html.match(
-      /Valor\s+(?:total|a\s+pagar)[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
+      /Valor\s+a\s+pagar[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
     ) ||
     html.match(
       /class=["'][^"']*totalNumb[^"']*txtMax[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
     ) ||
     html.match(/class=["'][^"']*txtMax[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
-  const parsedTotal = totalMatch?.[1]
-    ? parseBrazilianNumber(stripTags(totalMatch[1]))
+
+  const grossTotalVal = extractLabeledAmount(
+    /Valor\s+total\s+R?\$?[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
+  );
+  const discountVal = Math.abs(
+    extractLabeledAmount(
+      /(?:Descontos?|Valor\s+dos\s+Descontos?)[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
+    )
+  );
+  const freightVal = extractLabeledAmount(
+    /(?:Frete|Taxa\s+de\s+Entrega)[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
+  );
+  const otherFeesVal = extractLabeledAmount(
+    /(?:Outras\s+Despesas|Acr[eé]scimos?)[^<]*<\/[^>]+>\s*<[^>]*>([\s\S]*?)<\/[^>]+>/i
+  );
+
+  const parsedPaidTotal = paidTotalMatch?.[1]
+    ? parseBrazilianNumber(stripTags(paidTotalMatch[1]))
     : 0;
+  const parsedTotal = parsedPaidTotal > 0 ? parsedPaidTotal : grossTotalVal;
 
   const items: ParsedNfceItem[] = [];
 
@@ -521,6 +547,12 @@ export function parseSefazHtml(html: string): {
   return {
     marketName,
     date,
+    subtotalAmount:
+      grossTotalVal > 0 ? Math.round(grossTotalVal * 100) / 100 : null,
+    deliveryFee: freightVal > 0 ? Math.round(freightVal * 100) / 100 : null,
+    otherFees: otherFeesVal > 0 ? Math.round(otherFeesVal * 100) / 100 : null,
+    discountAmount:
+      discountVal > 0 ? Math.round(discountVal * 100) / 100 : null,
     totalAmount:
       parsedTotal > 0 ? parsedTotal : computedSum > 0 ? computedSum : null,
     hasCaptcha,
@@ -798,6 +830,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
                 parsed = {
                   marketName: iframeParsed.marketName || parsed.marketName,
                   date: iframeParsed.date || parsed.date,
+                  subtotalAmount:
+                    iframeParsed.subtotalAmount ?? parsed.subtotalAmount,
+                  deliveryFee: iframeParsed.deliveryFee ?? parsed.deliveryFee,
+                  otherFees: iframeParsed.otherFees ?? parsed.otherFees,
+                  discountAmount:
+                    iframeParsed.discountAmount ?? parsed.discountAmount,
                   totalAmount: iframeParsed.totalAmount ?? parsed.totalAmount,
                   hasCaptcha: iframeParsed.hasCaptcha || parsed.hasCaptcha,
                   sefazMessage: iframeParsed.sefazMessage || parsed.sefazMessage,
@@ -826,6 +864,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           marketName: parsed.marketName,
           date: parsed.date || resolvedDate,
           accessKey: urlAccessKey,
+          subtotalAmount: parsed.subtotalAmount,
+          deliveryFee: parsed.deliveryFee,
+          otherFees: parsed.otherFees,
+          discountAmount: parsed.discountAmount,
           totalAmount: parsed.totalAmount,
         },
         technicalError: techReason,
@@ -842,6 +884,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       marketName: parsed.marketName || 'Estabelecimento (NFC-e)',
       date: parsed.date || resolvedDate,
       accessKey: urlAccessKey,
+      subtotalAmount: parsed.subtotalAmount,
+      deliveryFee: parsed.deliveryFee,
+      otherFees: parsed.otherFees,
+      discountAmount: parsed.discountAmount,
       totalAmount: parsed.totalAmount,
       items: parsed.items,
     });
