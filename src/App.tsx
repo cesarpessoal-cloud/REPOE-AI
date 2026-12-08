@@ -482,7 +482,7 @@ export default function App() {
         supabaseEnabled: isSupabaseConfigured(),
         localModeOptIn: isLocalModeOptedIn(),
         activeHouseholdId: state.sync.householdId,
-        activePin: state.sync.accessPin,
+        activePin: state.sync.accessPin ?? null,
       })
   );
   const latestStateRef = useRef<StoredState>(state);

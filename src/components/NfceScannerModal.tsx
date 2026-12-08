@@ -13,19 +13,19 @@ import {
   Eye,
   FileText,
   Fuel,
-  ImagePlus,
   Link2,
   Loader2,
+  PenLine,
   Plus,
   QrCode,
   ReceiptText,
+  RefreshCw,
   ShoppingBag,
   Sparkles,
   Trash2,
   Wrench,
 } from 'lucide-react';
 import {
-  Category,
   IgnoredItem,
   ImportedReceiptEntry,
   NfceDraftItem,
@@ -50,9 +50,12 @@ import {
   findDuplicateReceipt,
   isFuelProductLine,
   isFuelReceiptDraft,
+  isFuelStationName,
   isVehicleServiceReceiptDraft,
+  normalizeNfceUrl,
   parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
+  sanitizeAiErrorMessage,
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
 import { matchVehicleFromHints } from '../utils/vehicles';
@@ -93,7 +96,27 @@ export function NfceScannerModal({
   const [urlInput, setUrlInput] = useState('');
   const [isLoadingUrl, setIsLoadingUrl] = useState(false);
   const [isLoadingPhoto, setIsLoadingPhoto] = useState(false);
+  const [photoRetryMessage, setPhotoRetryMessage] = useState<string | null>(
+    null
+  );
   const [photoError, setPhotoError] = useState<string | null>(null);
+  const [lastPhotoFile, setLastPhotoFile] = useState<File | null>(null);
+  const [lastAiPartial, setLastAiPartial] = useState<{
+    marketName?: string | null;
+    date?: string | null;
+    accessKey?: string | null;
+    totalAmount?: number | null;
+  } | null>(null);
+  const [manualEntryOpen, setManualEntryOpen] = useState(false);
+  const [manualEntryType, setManualEntryType] = useState<
+    'market' | 'fuel' | 'maintenance'
+  >('market');
+  const [manualMarket, setManualMarket] = useState('');
+  const [manualAmount, setManualAmount] = useState('');
+  const [manualDate, setManualDate] = useState(() => getTodayISO());
+  const [manualDescription, setManualDescription] = useState('');
+  const [manualKeyOrUrl, setManualKeyOrUrl] = useState('');
+  const [manualFormError, setManualFormError] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
@@ -114,6 +137,8 @@ export function NfceScannerModal({
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const photoAbortRef = useRef<AbortController | null>(null);
+  const photoRequestEpochRef = useRef(0);
   const scannerContainerId = 'repoe-ai-qr-reader';
 
   const mergedCategories = mergeAvailableCategories(
@@ -122,30 +147,44 @@ export function NfceScannerModal({
     draft?.items.map((i) => i.category) ?? []
   );
 
+  const cancelPhotoRetryAndRequest = () => {
+    photoRequestEpochRef.current += 1;
+    if (photoAbortRef.current) {
+      photoAbortRef.current.abort();
+      photoAbortRef.current = null;
+    }
+    setIsLoadingPhoto(false);
+    setPhotoRetryMessage(null);
+  };
+
   const stopCamera = async () => {
-    if (scannerRef.current) {
+    const activeScanner = scannerRef.current;
+    scannerRef.current = null;
+    if (activeScanner) {
       try {
-        if (scannerRef.current.isScanning) {
-          await scannerRef.current.stop();
+        if (activeScanner.isScanning) {
+          await activeScanner.stop();
         }
-        scannerRef.current.clear();
+        activeScanner.clear();
       } catch {
         // Ignore cleanup error if scanner wasn't running
-      } finally {
-        scannerRef.current = null;
       }
     }
   };
 
   useEffect(() => {
     if (!open) {
-      stopCamera();
+      cancelPhotoRetryAndRequest();
+      void stopCamera();
       setStep('capture');
       setDraft(null);
       setCameraError(null);
       setPhotoError(null);
+      setLastPhotoFile(null);
+      setLastAiPartial(null);
+      setManualEntryOpen(false);
+      setManualFormError(null);
       setIsLoadingUrl(false);
-      setIsLoadingPhoto(false);
       setShowAutoIgnored(false);
       setSessionCategories([]);
       setCustomCatLineId(null);
@@ -154,13 +193,29 @@ export function NfceScannerModal({
       setFuelOdometerInput('');
       setCreateMaintenanceEntry(false);
       setMaintenanceCheckboxTouched(false);
-    } else if (
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (
+      open &&
       householdVehicles.length > 0 &&
       !householdVehicles.some((v) => v.id === selectedVehicleId)
     ) {
       setSelectedVehicleId(householdVehicles[0].id);
     }
   }, [open, householdVehicles, selectedVehicleId]);
+
+  useEffect(() => {
+    return () => {
+      photoRequestEpochRef.current += 1;
+      if (photoAbortRef.current) {
+        photoAbortRef.current.abort();
+        photoAbortRef.current = null;
+      }
+      void stopCamera();
+    };
+  }, []);
 
   const applyVehicleInferenceForDraft = (parsedDraft: NfceReceiptDraft) => {
     const combinedItemsText = parsedDraft.items
@@ -192,9 +247,24 @@ export function NfceScannerModal({
     setCreateMaintenanceEntry(shouldSuggestMaintenance);
   };
 
+  const latestCameraDepsRef = useRef({
+    pantryItems,
+    ignoredItems,
+    availableCategories,
+    importedReceiptKeys,
+    applyVehicleInferenceForDraft,
+  });
+  latestCameraDepsRef.current = {
+    pantryItems,
+    ignoredItems,
+    availableCategories,
+    importedReceiptKeys,
+    applyVehicleInferenceForDraft,
+  };
+
   useEffect(() => {
     if (!open || step !== 'capture' || captureMode !== 'camera') {
-      stopCamera();
+      void stopCamera();
       return;
     }
 
@@ -204,6 +274,9 @@ export function NfceScannerModal({
     const startCamera = async () => {
       try {
         await new Promise((resolve) => setTimeout(resolve, 120));
+        if (cancelled) return;
+
+        await stopCamera();
         if (cancelled) return;
 
         const scanner = new Html5Qrcode(scannerContainerId, {
@@ -232,9 +305,10 @@ export function NfceScannerModal({
             if (cancelled) return;
             await stopCamera();
             setUrlInput(decodedText);
+            const deps = latestCameraDepsRef.current;
             const quickDuplicate = findDuplicateReceipt(
               { rawInput: decodedText },
-              importedReceiptKeys
+              deps.importedReceiptKeys
             );
             if (quickDuplicate) {
               setDraft({
@@ -251,12 +325,12 @@ export function NfceScannerModal({
             setIsLoadingUrl(true);
             const parsed = await parseNfceUrlWithFallback(
               decodedText,
-              pantryItems,
-              ignoredItems,
-              availableCategories
+              deps.pantryItems,
+              deps.ignoredItems,
+              deps.availableCategories
             );
             setDraft(parsed);
-            applyVehicleInferenceForDraft(parsed);
+            deps.applyVehicleInferenceForDraft(parsed);
             setIsLoadingUrl(false);
             setStep('review');
           },
@@ -264,6 +338,20 @@ export function NfceScannerModal({
             // Frame scan miss ignored
           }
         );
+
+        if (cancelled) {
+          try {
+            if (scanner.isScanning) {
+              await scanner.stop();
+            }
+            scanner.clear();
+          } catch {
+            // Ignore cleanup error on late cancellation
+          }
+          if (scannerRef.current === scanner) {
+            scannerRef.current = null;
+          }
+        }
       } catch {
         if (!cancelled) {
           setCameraError(
@@ -273,27 +361,24 @@ export function NfceScannerModal({
       }
     };
 
-    startCamera();
+    void startCamera();
 
     return () => {
       cancelled = true;
-      stopCamera();
+      void stopCamera();
     };
-  }, [
-    open,
-    step,
-    captureMode,
-    pantryItems,
-    ignoredItems,
-    availableCategories,
-    importedReceiptKeys,
-  ]);
+  }, [open, step, captureMode]);
+
+  const handleSelectCaptureMode = (nextMode: CaptureMode) => {
+    if (nextMode === captureMode) return;
+    cancelPhotoRetryAndRequest();
+    setCaptureMode(nextMode);
+  };
 
   const handleConsultUrl = async (rawUrl: string) => {
     const trimmed = rawUrl.trim();
     if (!trimmed) return;
     await stopCamera();
-    setPhotoError(null);
 
     const quickDuplicate = findDuplicateReceipt(
       { rawInput: trimmed },
@@ -330,49 +415,132 @@ export function NfceScannerModal({
     await handleConsultUrl(urlInput);
   };
 
-  const handlePhotoSelected = async (
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const openManualEntryForm = (seed?: {
+    marketName?: string | null;
+    date?: string | null;
+    totalAmount?: number | null;
+    accessKey?: string | null;
+    sourceUrl?: string | null;
+  }) => {
+    const rawMarket = (seed?.marketName ?? draft?.marketName ?? '').trim();
+    const cleanedMarket =
+      rawMarket && rawMarket !== 'Estabelecimento' ? rawMarket : '';
+    const seededDate = seed?.date || draft?.date || getTodayISO();
+    const seededAmount =
+      seed?.totalAmount != null && seed.totalAmount > 0
+        ? String(seed.totalAmount)
+        : draft?.totalAmount != null && draft.totalAmount > 0
+        ? String(draft.totalAmount)
+        : '';
+    const seededKeyOrUrl =
+      seed?.accessKey ||
+      seed?.sourceUrl ||
+      draft?.accessKey ||
+      draft?.sourceUrl ||
+      urlInput.trim() ||
+      '';
 
+    setManualMarket(cleanedMarket);
+    setManualDate(seededDate);
+    setManualAmount(seededAmount);
+    setManualKeyOrUrl(seededKeyOrUrl);
+    setManualDescription('');
+    setManualFormError(null);
+
+    if (cleanedMarket && isFuelStationName(cleanedMarket)) {
+      setManualEntryType('fuel');
+    } else if (
+      cleanedMarket &&
+      /oficina|mecanica|mecânica|auto\s*center|autocenter|autopecas|autopeças/i.test(
+        cleanedMarket
+      )
+    ) {
+      setManualEntryType('maintenance');
+    } else {
+      setManualEntryType('market');
+    }
+
+    setManualEntryOpen(true);
+  };
+
+  const runPhotoAnalysis = async (file: File) => {
     await stopCamera();
+    cancelPhotoRetryAndRequest();
+
+    const epoch = photoRequestEpochRef.current + 1;
+    photoRequestEpochRef.current = epoch;
+    const controller = new AbortController();
+    photoAbortRef.current = controller;
+
+    setLastPhotoFile(file);
     setPhotoError(null);
+    setPhotoRetryMessage(null);
     setIsLoadingPhoto(true);
-    const { draft: photoDraft, error } = await parseNfcePhotoWithGemini(
+
+    const {
+      draft: photoDraft,
+      error,
+      aborted,
+      partial,
+    } = await parseNfcePhotoWithGemini(
       file,
       pantryItems,
       ignoredItems,
-      availableCategories
+      availableCategories,
+      {
+        signal: controller.signal,
+        onRetryStatus: (status) => {
+          if (photoRequestEpochRef.current === epoch) {
+            setPhotoRetryMessage(status.message);
+          }
+        },
+      }
     );
+
+    if (photoRequestEpochRef.current !== epoch || aborted) {
+      return;
+    }
+
+    photoAbortRef.current = null;
     setIsLoadingPhoto(false);
+    setPhotoRetryMessage(null);
+
     const preservedAccessKey =
       photoDraft.accessKey ||
+      partial?.accessKey ||
       draft?.accessKey ||
       extractNfceAccessKey(urlInput) ||
       null;
 
     if (photoDraft.items.length === 0) {
-      const displayErr =
-        error ||
-        photoDraft.sourceNote ||
-        'Não foi possível extrair os itens da nota.';
+      const displayErr = sanitizeAiErrorMessage(
+        error || photoDraft.sourceNote || null
+      );
       setPhotoError(displayErr);
+      setLastAiPartial({
+        marketName: partial?.marketName || photoDraft.marketName,
+        date: partial?.date || photoDraft.date,
+        accessKey: preservedAccessKey,
+        totalAmount: partial?.totalAmount ?? photoDraft.totalAmount ?? null,
+      });
+
       if (step === 'capture' && captureMode === 'photo') {
         if (preservedAccessKey && !draft?.accessKey) {
           setDraft({
             ...photoDraft,
             accessKey: preservedAccessKey,
             sourceUrl: draft?.sourceUrl || null,
+            technicalError: null,
           });
         }
         return;
       }
+
       setDraft({
         ...photoDraft,
         accessKey: preservedAccessKey,
         sourceUrl: draft?.sourceUrl || null,
+        technicalError: null,
       });
       setStep('review');
       return;
@@ -382,11 +550,132 @@ export function NfceScannerModal({
       ...photoDraft,
       accessKey: preservedAccessKey,
       sourceUrl: draft?.sourceUrl || null,
+      technicalError: null,
     };
 
+    setLastAiPartial(null);
+    setManualEntryOpen(false);
     applyVehicleInferenceForDraft(mergedDraft);
     setDraft(mergedDraft);
     setStep('review');
+  };
+
+  const handlePhotoSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await runPhotoAnalysis(file);
+  };
+
+  const handleRetryLastPhoto = async () => {
+    if (!lastPhotoFile || isLoadingPhoto) return;
+    await runPhotoAnalysis(lastPhotoFile);
+  };
+
+  const handleSaveManualReceipt = (e: React.FormEvent) => {
+    e.preventDefault();
+    setManualFormError(null);
+
+    const parsedAmount = Number(manualAmount.replace(',', '.'));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setManualFormError('Informe um valor total maior que zero.');
+      return;
+    }
+
+    const resolvedMarket =
+      manualMarket.trim() ||
+      (manualEntryType === 'fuel'
+        ? 'Posto de Combustível'
+        : manualEntryType === 'maintenance'
+        ? 'Oficina / Serviço Veicular'
+        : 'Estabelecimento');
+
+    const rawKeyInput = manualKeyOrUrl.trim();
+    const extractedKey = extractNfceAccessKey(rawKeyInput);
+    const normalizedManualUrl = normalizeNfceUrl(rawKeyInput);
+
+    if (rawKeyInput) {
+      const dup = findDuplicateReceipt(
+        {
+          rawInput: rawKeyInput,
+          accessKey: extractedKey,
+          sourceUrl: normalizedManualUrl,
+        },
+        importedReceiptKeys
+      );
+      if (dup) {
+        setManualFormError(
+          `Esta nota (${dup.marketName}) já foi lançada anteriormente nesta casa.`
+        );
+        return;
+      }
+    }
+
+    const resolvedVehicle =
+      householdVehicles.find((v) => v.id === selectedVehicleId) ??
+      householdVehicles[0];
+
+    const parsedOdo = Number(fuelOdometerInput.replace(',', '.'));
+    const validOdo =
+      Number.isFinite(parsedOdo) && parsedOdo > 0 ? Math.round(parsedOdo) : null;
+
+    let itemName = manualDescription.trim();
+    let category = 'Outros';
+    let unit: Unit = 'un';
+
+    if (manualEntryType === 'fuel') {
+      itemName = itemName || 'Abastecimento';
+      category = canonicalizeCategory('Combustível', mergedCategories);
+      unit = 'L';
+    } else if (manualEntryType === 'maintenance') {
+      itemName = itemName || 'Serviço / Manutenção Veicular';
+      category = canonicalizeCategory(
+        'Veículos / Manutenção',
+        mergedCategories
+      );
+    } else {
+      itemName = itemName || `Compra em ${resolvedMarket}`;
+      category = inferCategoryFromName(
+        `${itemName} ${resolvedMarket}`,
+        resolvedMarket,
+        mergedCategories
+      );
+    }
+
+    const manualLine: NfceDraftItem = {
+      id: `manual-entry-${Date.now()}`,
+      rawName: itemName,
+      matchedItemId: null,
+      autoIgnored: false,
+      triageAction: 'casual',
+      category,
+      quantity: 1,
+      unit,
+      unitPrice: Math.round(parsedAmount * 100) / 100,
+    };
+
+    const manualDraft: NfceReceiptDraft = {
+      marketName: resolvedMarket,
+      date: manualDate || getTodayISO(),
+      accessKey: extractedKey,
+      sourceUrl: normalizedManualUrl,
+      totalAmount: Math.round(parsedAmount * 100) / 100,
+      sourceNote: 'Nota lançada manualmente.',
+      technicalError: null,
+      vehicleId:
+        manualEntryType !== 'market' ? resolvedVehicle?.id : undefined,
+      vehicleName:
+        manualEntryType !== 'market' ? resolvedVehicle?.name : undefined,
+      odometerKm: manualEntryType !== 'market' ? validOdo : null,
+      isVehicleService: manualEntryType === 'maintenance',
+      createVehicleMaintenanceRecord: manualEntryType === 'maintenance',
+      items: [manualLine],
+    };
+
+    onConfirmReceipt(manualDraft);
+    onClose();
   };
 
   const handleSimulateReceipt = () => {
@@ -847,7 +1136,10 @@ export function NfceScannerModal({
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setStep('capture')}
+                  onClick={() => {
+                    cancelPhotoRetryAndRequest();
+                    setStep('capture');
+                  }}
                   className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
                 >
                   Voltar
@@ -889,7 +1181,7 @@ export function NfceScannerModal({
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100">
             <button
               type="button"
-              onClick={() => setCaptureMode('camera')}
+              onClick={() => handleSelectCaptureMode('camera')}
               className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'camera'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -901,7 +1193,7 @@ export function NfceScannerModal({
             </button>
             <button
               type="button"
-              onClick={() => setCaptureMode('url')}
+              onClick={() => handleSelectCaptureMode('url')}
               className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -913,7 +1205,7 @@ export function NfceScannerModal({
             </button>
             <button
               type="button"
-              onClick={() => setCaptureMode('photo')}
+              onClick={() => handleSelectCaptureMode('photo')}
               className={`min-h-[42px] px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 transition-all ${
                 captureMode === 'photo'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -1043,6 +1335,17 @@ export function NfceScannerModal({
                   </p>
                 </div>
 
+                {isLoadingPhoto && photoRetryMessage && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium inline-flex items-center justify-center gap-2 mx-auto"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
+                    <span>{photoRetryMessage}</span>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                   <button
                     type="button"
@@ -1063,17 +1366,260 @@ export function NfceScannerModal({
                     <span>Escolher PDF ou Imagem</span>
                   </button>
                 </div>
+
+                {!isLoadingPhoto && !manualEntryOpen && !photoError && (
+                  <button
+                    type="button"
+                    onClick={() => openManualEntryForm()}
+                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 underline underline-offset-2 inline-flex items-center gap-1 pt-0.5"
+                  >
+                    <PenLine className="w-3.5 h-3.5" />
+                    <span>Ou preencher dados manualmente</span>
+                  </button>
+                )}
               </div>
-              {photoError && (
+
+              {photoError && !isLoadingPhoto && (
                 <div
                   role="alert"
-                  className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2 text-xs text-red-900"
+                  className="p-3.5 rounded-xl bg-red-50 border border-red-200 space-y-2.5 text-xs text-red-900"
                 >
-                  <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
-                  <span className="leading-relaxed font-medium break-words">
-                    {photoError}
-                  </span>
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
+                    <span className="leading-relaxed font-medium break-words">
+                      {photoError}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {lastPhotoFile && (
+                      <button
+                        type="button"
+                        onClick={handleRetryLastPhoto}
+                        className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Tentar novamente</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openManualEntryForm(lastAiPartial || undefined)}
+                      className="min-h-[38px] px-3 rounded-lg bg-white border border-red-200 text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-50"
+                    >
+                      <PenLine className="w-3.5 h-3.5 text-[#059669]" />
+                      <span>
+                        {manualEntryOpen
+                          ? 'Editando manualmente abaixo'
+                          : 'Preencher e guardar manualmente'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
+              )}
+
+              {manualEntryOpen && (
+                <form
+                  onSubmit={handleSaveManualReceipt}
+                  className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <PenLine className="w-4 h-4 text-[#059669]" />
+                      <h3 className="text-xs font-bold text-slate-900">
+                        Lançamento Manual da Nota
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setManualEntryOpen(false)}
+                      className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+                    >
+                      Fechar
+                    </button>
+                  </div>
+
+                  <div
+                    className="grid grid-cols-3 gap-1.5"
+                    role="group"
+                    aria-label="Tipo de lançamento manual"
+                  >
+                    {(
+                      [
+                        { id: 'market', label: 'Mercado / Compra' },
+                        { id: 'fuel', label: 'Combustível' },
+                        { id: 'maintenance', label: 'Manutenção' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setManualEntryType(opt.id)}
+                        className={`min-h-[36px] px-2 rounded-lg text-[11px] font-semibold border transition-all ${
+                          manualEntryType === opt.id
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="manual-nfce-market"
+                        className="block text-[11px] font-semibold text-slate-700 mb-1"
+                      >
+                        {manualEntryType === 'fuel'
+                          ? 'Posto / Estabelecimento'
+                          : manualEntryType === 'maintenance'
+                          ? 'Oficina / Prestador'
+                          : 'Estabelecimento'}
+                      </label>
+                      <input
+                        id="manual-nfce-market"
+                        type="text"
+                        value={manualMarket}
+                        onChange={(e) => setManualMarket(e.target.value)}
+                        placeholder={
+                          manualEntryType === 'fuel'
+                            ? 'Ex.: Posto Ipiranga'
+                            : manualEntryType === 'maintenance'
+                            ? 'Ex.: Auto Center Silva'
+                            : 'Ex.: Supermercado Central'
+                        }
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label
+                          htmlFor="manual-nfce-amount"
+                          className="block text-[11px] font-semibold text-slate-700 mb-1"
+                        >
+                          Valor total (R$)
+                        </label>
+                        <input
+                          id="manual-nfce-amount"
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          required
+                          value={manualAmount}
+                          onChange={(e) => setManualAmount(e.target.value)}
+                          placeholder="0,00"
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 text-xs sm:text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="manual-nfce-date"
+                          className="block text-[11px] font-semibold text-slate-700 mb-1"
+                        >
+                          Data
+                        </label>
+                        <input
+                          id="manual-nfce-date"
+                          type="date"
+                          max={getTodayISO()}
+                          value={manualDate}
+                          onChange={(e) => setManualDate(e.target.value)}
+                          className="w-full min-h-[40px] px-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {manualEntryType !== 'market' &&
+                    householdVehicles.length > 0 && (
+                      <div>
+                        <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Veículo vinculado
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {householdVehicles.map((vehicle) => {
+                            const isSelected =
+                              vehicle.id ===
+                              (selectedVehicle?.id || householdVehicles[0]?.id);
+                            return (
+                              <button
+                                key={vehicle.id}
+                                type="button"
+                                onClick={() => setSelectedVehicleId(vehicle.id)}
+                                className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center gap-1.5 transition-all ${
+                                  isSelected
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300'
+                                }`}
+                              >
+                                <Car className="w-3.5 h-3.5 shrink-0" />
+                                <span>{vehicle.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="manual-nfce-desc"
+                        className="block text-[11px] font-semibold text-slate-700 mb-1"
+                      >
+                        Descrição resumida (opcional)
+                      </label>
+                      <input
+                        id="manual-nfce-desc"
+                        type="text"
+                        value={manualDescription}
+                        onChange={(e) => setManualDescription(e.target.value)}
+                        placeholder={
+                          manualEntryType === 'fuel'
+                            ? 'Ex.: Gasolina Aditivada'
+                            : manualEntryType === 'maintenance'
+                            ? 'Ex.: Troca de óleo e filtro'
+                            : 'Ex.: Compras da semana'
+                        }
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="manual-nfce-key"
+                        className="block text-[11px] font-semibold text-slate-700 mb-1"
+                      >
+                        Chave (44 dígitos) ou URL (opcional)
+                      </label>
+                      <input
+                        id="manual-nfce-key"
+                        type="text"
+                        value={manualKeyOrUrl}
+                        onChange={(e) => setManualKeyOrUrl(e.target.value)}
+                        placeholder="https://... ou 44 dígitos"
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-300 text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      />
+                    </div>
+                  </div>
+
+                  {manualFormError && (
+                    <p className="text-xs font-medium text-[#DC2626]">
+                      {manualFormError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="w-full min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 transition-all"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>Guardar Nota Manualmente</span>
+                  </button>
+                </form>
               )}
             </div>
           )}
@@ -1180,13 +1726,35 @@ export function NfceScannerModal({
                 {draft.sourceNote && (
                   <p className="text-xs leading-relaxed">{draft.sourceNote}</p>
                 )}
-                {draft.technicalError && (
-                  <p className="text-[11px] font-mono bg-white/80 border border-amber-300/80 rounded-lg px-2.5 py-1.5 text-red-700 break-words">
-                    Detalhe técnico: {draft.technicalError}
+                {draft.technicalError &&
+                  !/^\s*[\[{]/.test(draft.technicalError) && (
+                    <p className="text-[11px] font-mono bg-white/80 border border-amber-300/80 rounded-lg px-2.5 py-1.5 text-red-700 break-words">
+                      Detalhe técnico: {draft.technicalError}
+                    </p>
+                  )}
+                {isLoadingPhoto && photoRetryMessage && (
+                  <p className="text-xs font-medium text-amber-900 inline-flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>{photoRetryMessage}</span>
                   </p>
                 )}
                 {draft.items.length === 0 && (
                   <div className="flex flex-wrap gap-2">
+                    {lastPhotoFile && (
+                      <button
+                        type="button"
+                        disabled={isLoadingPhoto}
+                        onClick={handleRetryLastPhoto}
+                        className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {isLoadingPhoto ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Tentar novamente</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={isLoadingPhoto}
@@ -1212,6 +1780,15 @@ export function NfceScannerModal({
                     >
                       <FileText className="w-3.5 h-3.5" />
                       <span>Importar PDF / Imagem (IA)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoadingPhoto}
+                      onClick={handleAddEmptyLine}
+                      className="min-h-[38px] px-3 rounded-lg bg-white border border-amber-300 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/60 disabled:opacity-50"
+                    >
+                      <PenLine className="w-3.5 h-3.5" />
+                      <span>Preencher item manualmente</span>
                     </button>
                   </div>
                 )}

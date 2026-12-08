@@ -168,14 +168,45 @@ const RESPONSE_SCHEMA = {
   },
 };
 
+interface ClassifiedGeminiError {
+  status: number;
+  message: string;
+  code: string;
+  retryable: boolean;
+}
+
+function extractReadableErrorText(err: unknown): string {
+  const raw =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Avoid passing raw JSON strings to end users; inspect nested fields if present
+  if (trimmed.startsWith('{') || trimmed.includes('"error"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: string; status?: string; code?: number };
+        message?: string;
+        status?: string;
+      };
+      const nestedMsg = parsed?.error?.message || parsed?.message || '';
+      const nestedStatus = parsed?.error?.status || parsed?.status || '';
+      const nestedCode = parsed?.error?.code ? String(parsed.error.code) : '';
+      return `${nestedCode} ${nestedStatus} ${nestedMsg}`.trim();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 function classifyGeminiError(
   err: unknown,
   isTextMode: boolean,
   isPdf: boolean
-): { status: number; message: string } {
-  const rawMessage =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-  const lower = rawMessage.toLowerCase();
+): ClassifiedGeminiError {
+  const readable = extractReadableErrorText(err);
+  const lower = readable.toLowerCase();
   const statusProp =
     typeof err === 'object' && err !== null && 'status' in err
       ? Number((err as { status?: unknown }).status)
@@ -186,11 +217,15 @@ function classifyGeminiError(
     lower.includes('tempo esgotado') ||
     lower.includes('deadline_exceeded') ||
     lower.includes('etimedout') ||
-    statusProp === 504
+    statusProp === 504 ||
+    statusProp === 408
   ) {
     return {
       status: 504,
-      message: 'Tempo esgotado ao aguardar resposta da IA (504). Tente novamente.',
+      code: 'AI_TIMEOUT',
+      retryable: true,
+      message:
+        'A leitura com IA demorou mais do que o esperado. Tente novamente ou preencha os dados manualmente.',
     };
   }
 
@@ -203,8 +238,30 @@ function classifyGeminiError(
   ) {
     return {
       status: 403,
+      code: 'INVALID_API_KEY',
+      retryable: false,
       message:
-        'Chave GEMINI_API_KEY inválida ou sem permissão no servidor (Vercel / Secrets).',
+        'A chave da IA no servidor está inválida ou sem permissão. Use URL/Chave ou preencha os dados manualmente.',
+    };
+  }
+
+  if (
+    statusProp === 503 ||
+    statusProp === 502 ||
+    lower.includes('high demand') ||
+    lower.includes('alta procura') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('try again later') ||
+    lower.includes('capacity')
+  ) {
+    return {
+      status: 503,
+      code: 'AI_HIGH_DEMAND',
+      retryable: true,
+      message:
+        'A IA está com alta procura neste momento e não conseguiu concluir a leitura. Tente novamente em instantes ou preencha manualmente.',
     };
   }
 
@@ -212,19 +269,25 @@ function classifyGeminiError(
     statusProp === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('quota') ||
-    lower.includes('rate limit')
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
   ) {
     return {
       status: 429,
+      code: 'AI_RATE_LIMIT',
+      retryable: true,
       message:
-        'Limite de requisições da IA atingido (429). Aguarde alguns segundos e tente novamente.',
+        'Limite temporário de requisições da IA atingido. Aguarde alguns segundos e tente novamente, ou preencha manualmente.',
     };
   }
 
   if (statusProp === 404 || lower.includes('not_found')) {
     return {
       status: 502,
-      message: 'Modelo de IA indisponível no momento (404).',
+      code: 'AI_MODEL_UNAVAILABLE',
+      retryable: true,
+      message:
+        'O serviço de leitura por IA está temporariamente indisponível. Tente novamente ou preencha manualmente.',
     };
   }
 
@@ -236,9 +299,9 @@ function classifyGeminiError(
 
   return {
     status: 502,
-    message: `Falha ao processar ${label} com a IA.${
-      rawMessage ? ` Detalhe: ${rawMessage.slice(0, 140)}` : ''
-    }`,
+    code: 'AI_TEMP_ERROR',
+    retryable: true,
+    message: `Não foi possível processar ${label} com a IA no momento. Tente novamente ou preencha os dados manualmente.`,
   };
 }
 
@@ -257,6 +320,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (req.method !== 'POST') {
     res.status(405).json({
       success: false,
+      code: 'METHOD_NOT_ALLOWED',
+      retryable: false,
       message: 'Método não permitido. Use POST.',
     });
     return;
@@ -266,8 +331,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (!ai) {
     res.status(503).json({
       success: false,
+      code: 'MISSING_API_KEY',
+      retryable: false,
       message:
-        'Chave GEMINI_API_KEY ausente na Vercel ou não configurada no servidor (Settings > Secrets).',
+        'Leitura por IA indisponível: chave GEMINI_API_KEY não configurada no servidor.',
     });
     return;
   }
@@ -336,6 +403,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           },
         ];
 
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const response = await Promise.race([
       ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -345,21 +413,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           responseSchema: RESPONSE_SCHEMA,
         },
       }),
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(
           () => reject(new Error('TIMEOUT: Tempo esgotado ao aguardar a IA.')),
           GEMINI_TIMEOUT_MS
-        )
-      ),
-    ]);
+        );
+      }),
+    ]).finally(() => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    });
 
     const rawText = (response.text ?? '').trim();
     if (!rawText) {
       res.status(502).json({
         success: false,
+        code: 'AI_EMPTY_RESPONSE',
+        retryable: true,
         message: isPdf
-          ? 'A IA não retornou dados legíveis para este PDF.'
-          : 'A IA não retornou dados legíveis para esta foto.',
+          ? 'A IA não retornou dados legíveis para este PDF. Tente novamente ou preencha manualmente.'
+          : 'A IA não retornou dados legíveis para esta foto. Tente novamente ou preencha manualmente.',
       });
       return;
     }
@@ -488,6 +560,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const mapped = classifyGeminiError(err, isTextMode, isPdf);
     res.status(mapped.status).json({
       success: false,
+      code: mapped.code,
+      retryable: mapped.retryable,
       message: mapped.message,
     });
   }

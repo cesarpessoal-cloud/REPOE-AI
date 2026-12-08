@@ -198,6 +198,8 @@ interface RawParsedNfceResponse {
   vehicleModel?: string | null;
   odometerKm?: number | null;
   message?: string;
+  code?: string;
+  retryable?: boolean;
   technicalError?: string;
   httpStatus?: number;
   partial?: {
@@ -698,242 +700,523 @@ async function prepareReceiptFileForGemini(
   return compressImageFileToJpeg(file);
 }
 
+const AI_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
+
+export interface AiRetryStatus {
+  attempt: number;
+  maxRetries: number;
+  delayMs: number;
+  message: string;
+}
+
+export interface ParseNfcePhotoOptions {
+  signal?: AbortSignal;
+  onRetryStatus?: (status: AiRetryStatus) => void;
+}
+
+function looksLikeRawJson(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[') ||
+    /"error"\s*:/i.test(trimmed) ||
+    /"code"\s*:\s*\d+/i.test(trimmed) ||
+    /"status"\s*:\s*"[A-Z_]+"/.test(trimmed)
+  );
+}
+
+export function sanitizeAiErrorMessage(
+  raw: string | null | undefined,
+  status?: number | null,
+  code?: string | null
+): string {
+  const msg = (raw || '').trim();
+  const lower = msg.toLowerCase();
+
+  if (
+    code === 'MISSING_API_KEY' ||
+    lower.includes('gemini_api_key') ||
+    lower.includes('settings > secrets') ||
+    lower.includes('não configurada no servidor')
+  ) {
+    return 'O leitor por IA não está disponível nesta configuração no momento. Use a aba URL / Chave ou preencha os dados manualmente.';
+  }
+
+  if (
+    code === 'INVALID_API_KEY' ||
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    return 'O serviço de leitura por IA está sem permissão no momento. Use a aba URL / Chave ou preencha os dados manualmente.';
+  }
+
+  if (
+    code === 'AI_HIGH_DEMAND' ||
+    status === 503 ||
+    lower.includes('high demand') ||
+    lower.includes('alta procura') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('try again later')
+  ) {
+    return 'A IA está com alta procura neste momento e não conseguiu concluir a leitura. Tente novamente em instantes ou preencha os dados manualmente.';
+  }
+
+  if (
+    code === 'AI_RATE_LIMIT' ||
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota') ||
+    lower.includes('too many requests')
+  ) {
+    return 'O serviço de IA atingiu o limite temporário de solicitações. Aguarde alguns segundos e tente novamente, ou preencha manualmente.';
+  }
+
+  if (
+    code === 'AI_TIMEOUT' ||
+    status === 504 ||
+    status === 408 ||
+    lower.includes('timeout') ||
+    lower.includes('tempo esgotado') ||
+    lower.includes('deadline_exceeded')
+  ) {
+    return 'A leitura com IA demorou mais do que o esperado. Tente novamente ou preencha os dados manualmente.';
+  }
+
+  if (status === 404) {
+    return 'O leitor por IA está temporariamente indisponível. Use URL / Chave ou preencha os dados manualmente.';
+  }
+
+  if (status === 413) {
+    return 'O arquivo enviado é muito grande para leitura automática. Tente uma foto mais próxima ou preencha manualmente.';
+  }
+
+  if (status === 502) {
+    return 'O serviço de IA ficou temporariamente indisponível. Tente novamente ou preencha os dados manualmente.';
+  }
+
+  if (!msg || looksLikeRawJson(msg)) {
+    return 'Não foi possível concluir a leitura automática com a IA no momento. Tente novamente ou preencha os dados manualmente.';
+  }
+
+  return msg;
+}
+
 function formatAiHttpDiagnostic(
   status: number,
   serverMessage?: string | null,
-  rawBody?: string
+  rawBody?: string,
+  serverCode?: string | null
 ): string {
-  const msg = (serverMessage || '').trim();
-  const lower = `${msg} ${rawBody || ''}`.toLowerCase();
+  const combined = `${serverMessage || ''} ${rawBody || ''}`.trim();
+  const lower = combined.toLowerCase();
+
+  if (
+    serverCode === 'MISSING_API_KEY' ||
+    lower.includes('gemini_api_key') ||
+    lower.includes('settings > secrets')
+  ) {
+    return sanitizeAiErrorMessage(combined, status, 'MISSING_API_KEY');
+  }
 
   if (
     status === 503 ||
-    lower.includes('gemini_api_key') ||
-    lower.includes('api key not valid') ||
-    lower.includes('settings > secrets')
+    lower.includes('high demand') ||
+    lower.includes('alta procura') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded')
   ) {
-    return (
-      msg ||
-      `Chave GEMINI_API_KEY ausente na Vercel ou não configurada no servidor (HTTP ${status}).`
-    );
+    return sanitizeAiErrorMessage(combined, 503, 'AI_HIGH_DEMAND');
   }
-  if (status === 401 || status === 403) {
-    return (
-      msg ||
-      `Chave GEMINI_API_KEY inválida ou sem permissão no servidor (HTTP ${status}).`
-    );
+
+  return sanitizeAiErrorMessage(serverMessage || combined, status, serverCode);
+}
+
+function isRetryableAiFailure(params: {
+  status?: number | null;
+  code?: string | null;
+  retryable?: boolean;
+  message?: string | null;
+  rawBody?: string;
+}): boolean {
+  const { status, code, retryable, message, rawBody } = params;
+
+  if (
+    code === 'MISSING_API_KEY' ||
+    code === 'INVALID_API_KEY' ||
+    code === 'METHOD_NOT_ALLOWED' ||
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    status === 413
+  ) {
+    return false;
   }
-  if (status === 404) {
-    return `Rota da IA (/api/nfce/parse-photo) não encontrada no servidor (HTTP 404). Verifique o deploy na Vercel.`;
+
+  if (retryable === true) return true;
+  if (status === 503 || status === 502 || status === 429 || status === 504 || status === 408) {
+    return true;
   }
-  if (status === 413) {
-    return (
-      msg ||
-      'Arquivo enviado excedeu o limite permitido pelo servidor (HTTP 413).'
-    );
+
+  const lower = `${message || ''} ${rawBody || ''}`.toLowerCase();
+  return (
+    lower.includes('high demand') ||
+    lower.includes('alta procura') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota') ||
+    lower.includes('temporarily') ||
+    lower.includes('try again later') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network')
+  );
+}
+
+function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timerId);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    const timerId = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function buildRetryStatusMessage(
+  attempt: number,
+  maxRetries: number,
+  status?: number | null,
+  rawText?: string
+): string {
+  const lower = (rawText || '').toLowerCase();
+  if (
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit')
+  ) {
+    return `IA ocupada no momento, a tentar novamente... (${attempt}/${maxRetries})`;
   }
-  if (status === 429) {
-    return (
-      msg ||
-      'Limite de requisições da IA atingido (HTTP 429). Aguarde instantes e tente novamente.'
-    );
-  }
-  if (status === 504 || status === 408) {
-    return (
-      msg ||
-      `Tempo esgotado ao processar a nota com a IA (HTTP ${status}). Tente novamente.`
-    );
-  }
-  if (msg) {
-    return `${msg} (HTTP ${status})`;
-  }
-  return `Erro no servidor ao ler nota com IA (HTTP ${status}).`;
+  return `IA com alta procura, a tentar novamente... (${attempt}/${maxRetries})`;
 }
 
 export async function parseNfcePhotoWithGemini(
   file: File,
   pantryItems: PantryItem[],
   ignoredItems: IgnoredItem[],
-  existingCategories: string[] = []
-): Promise<{ draft: NfceReceiptDraft; error?: string }> {
+  existingCategories: string[] = [],
+  options?: ParseNfcePhotoOptions
+): Promise<{
+  draft: NfceReceiptDraft;
+  error?: string;
+  aborted?: boolean;
+  partial?: RawParsedNfceResponse['partial'];
+}> {
   const todayISO = getTodayISO();
   const isPdfFile =
     file.type.toLowerCase() === 'application/pdf' ||
     file.name.toLowerCase().endsWith('.pdf');
+  const outerSignal = options?.signal;
 
+  const makeEmptyDraft = (note?: string): NfceReceiptDraft => ({
+    marketName: 'Estabelecimento',
+    date: todayISO,
+    accessKey: null,
+    totalAmount: null,
+    sourceNote: note,
+    technicalError: null,
+    items: [],
+  });
+
+  if (outerSignal?.aborted) {
+    return { draft: makeEmptyDraft(), aborted: true };
+  }
+
+  let prepared: PreparedReceiptPayload;
   try {
-    const prepared = await prepareReceiptFileForGemini(file);
+    prepared = await prepareReceiptFileForGemini(file);
+  } catch (prepErr) {
+    const prepMsg = sanitizeAiErrorMessage(
+      prepErr instanceof Error ? prepErr.message : String(prepErr)
+    );
+    return {
+      draft: makeEmptyDraft(prepMsg),
+      error: prepMsg,
+    };
+  }
 
-    const requestBody =
-      prepared.mode === 'text'
-        ? {
-            extractedText: prepared.extractedText,
-            sourceType: 'pdf_text',
-          }
-        : {
-            imageBase64: prepared.imageBase64,
-            mimeType: prepared.mimeType,
-            sourceType: prepared.sourceType,
-          };
+  if (outerSignal?.aborted) {
+    return { draft: makeEmptyDraft(), aborted: true };
+  }
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 45_000);
+  const requestBody =
+    prepared.mode === 'text'
+      ? {
+          extractedText: prepared.extractedText,
+          sourceType: 'pdf_text',
+        }
+      : {
+          imageBase64: prepared.imageBase64,
+          mimeType: prepared.mimeType,
+          sourceType: prepared.sourceType,
+        };
 
-    let resp: Response;
+  const maxRetries = AI_RETRY_DELAYS_MS.length;
+
+  for (let retryIndex = 0; retryIndex <= maxRetries; retryIndex++) {
+    if (outerSignal?.aborted) {
+      return { draft: makeEmptyDraft(), aborted: true };
+    }
+
+    const attemptController = new AbortController();
+    let timedOut = false;
+    const onOuterAbort = () => attemptController.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      attemptController.abort();
+    }, 35_000);
+
     try {
-      resp = await fetch('/api/nfce/parse-photo', {
+      const resp = await fetch('/api/nfce/parse-photo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
-        signal: controller.signal,
+        signal: attemptController.signal,
       });
-    } finally {
+
       window.clearTimeout(timeoutId);
-    }
+      outerSignal?.removeEventListener('abort', onOuterAbort);
 
-    const rawText = await resp.text();
-    let data: RawParsedNfceResponse | null = null;
-    try {
-      data = JSON.parse(rawText) as RawParsedNfceResponse;
-    } catch {
-      data = null;
-    }
+      if (outerSignal?.aborted) {
+        return { draft: makeEmptyDraft(), aborted: true };
+      }
 
-    if (!resp.ok || !data) {
-      const diagnostic = formatAiHttpDiagnostic(
-        resp.status,
-        data?.message,
-        rawText
+      const rawText = await resp.text();
+      let data: RawParsedNfceResponse | null = null;
+      try {
+        data = JSON.parse(rawText) as RawParsedNfceResponse;
+      } catch {
+        data = null;
+      }
+
+      if (!resp.ok || !data) {
+        const shouldRetry =
+          retryIndex < maxRetries &&
+          isRetryableAiFailure({
+            status: resp.status,
+            code: data?.code,
+            retryable: data?.retryable,
+            message: data?.message,
+            rawBody: rawText,
+          });
+
+        if (shouldRetry) {
+          const delayMs = AI_RETRY_DELAYS_MS[retryIndex];
+          options?.onRetryStatus?.({
+            attempt: retryIndex + 1,
+            maxRetries,
+            delayMs,
+            message: buildRetryStatusMessage(
+              retryIndex + 1,
+              maxRetries,
+              resp.status,
+              `${data?.message || ''} ${rawText}`
+            ),
+          });
+          const completedWait = await waitWithAbort(delayMs, outerSignal);
+          if (!completedWait) {
+            return { draft: makeEmptyDraft(), aborted: true };
+          }
+          continue;
+        }
+
+        const diagnostic = formatAiHttpDiagnostic(
+          resp.status,
+          data?.message,
+          rawText,
+          data?.code
+        );
+        return {
+          draft: makeEmptyDraft(diagnostic),
+          error: diagnostic,
+        };
+      }
+
+      if (data.success && Array.isArray(data.items) && data.items.length > 0) {
+        const marketLabel =
+          data.marketName ||
+          (prepared.isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)');
+
+        const mappedItems: NfceDraftItem[] = data.items.map((it, idx) => {
+          const heuristicCategory = inferCategoryFromName(
+            it.name,
+            marketLabel,
+            existingCategories
+          );
+          const aiCategory = it.suggestedCategory
+            ? canonicalizeCategory(it.suggestedCategory, existingCategories)
+            : '';
+          const resolvedFallback =
+            heuristicCategory !== 'Outros'
+              ? heuristicCategory
+              : aiCategory ||
+                (data.isVehicleService
+                  ? canonicalizeCategory(
+                      'Veículos / Manutenção',
+                      existingCategories
+                    )
+                  : 'Outros');
+
+          return classifyReceiptLine(
+            it.name,
+            resolvedFallback,
+            it.quantity || 1,
+            it.unit || 'un',
+            it.unitPrice || 0,
+            pantryItems,
+            ignoredItems,
+            `photo-nfce-${idx}-${Date.now()}`
+          );
+        });
+
+        const validKey = extractNfceAccessKey(data.accessKey);
+
+        return {
+          draft: {
+            marketName: marketLabel,
+            date: data.date || todayISO,
+            accessKey: validKey,
+            totalAmount: data.totalAmount ?? null,
+            isVehicleService: Boolean(data.isVehicleService),
+            detectedVehiclePlate: data.vehiclePlate || null,
+            detectedVehicleModel: data.vehicleModel || null,
+            detectedOdometerKm:
+              data.odometerKm != null && data.odometerKm > 0
+                ? Math.round(data.odometerKm)
+                : null,
+            odometerKm:
+              data.odometerKm != null && data.odometerKm > 0
+                ? Math.round(data.odometerKm)
+                : null,
+            sourceNote: prepared.isPdf
+              ? prepared.mode === 'text'
+                ? 'Texto do PDF extraído localmente e estruturado com IA. Confira itens, categoria e valores.'
+                : 'Página do PDF digitalizada, comprimida e lida com IA. Confira itens, categoria e valores.'
+              : 'Nota extraída automaticamente da imagem comprimida com IA. Confira quantidades e valores antes de confirmar.',
+            technicalError: null,
+            items: mappedItems,
+          },
+        };
+      }
+
+      const fallbackMsg = sanitizeAiErrorMessage(
+        data.message ||
+          (prepared.isPdf
+            ? 'Não foi possível extrair os itens deste PDF. Tente outro arquivo ou preencha manualmente.'
+            : 'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.')
       );
+
       return {
         draft: {
-          marketName: 'Estabelecimento',
-          date: todayISO,
-          accessKey: null,
-          totalAmount: null,
-          sourceNote: diagnostic,
-          technicalError: `HTTP ${resp.status}${
-            rawText && !data ? ` · ${rawText.slice(0, 140)}` : ''
-          }`,
+          marketName: data.partial?.marketName || 'Estabelecimento',
+          date: data.partial?.date || todayISO,
+          accessKey: extractNfceAccessKey(data.partial?.accessKey),
+          totalAmount: data.partial?.totalAmount ?? null,
+          sourceNote: fallbackMsg,
+          technicalError: null,
           items: [],
         },
-        error: diagnostic,
+        partial: data.partial,
+        error: fallbackMsg,
       };
-    }
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
 
-    if (data.success && Array.isArray(data.items) && data.items.length > 0) {
-      const marketLabel =
-        data.marketName ||
-        (prepared.isPdf ? 'Estabelecimento (PDF)' : 'Estabelecimento (Foto)');
+      if (outerSignal?.aborted) {
+        return { draft: makeEmptyDraft(), aborted: true };
+      }
 
-      const mappedItems: NfceDraftItem[] = data.items.map((it, idx) => {
-        const heuristicCategory = inferCategoryFromName(
-          it.name,
-          marketLabel,
-          existingCategories
+      const rawErrMsg = err instanceof Error ? err.message : String(err);
+      const isTimeoutAbort =
+        timedOut ||
+        (err instanceof DOMException && err.name === 'AbortError');
+      const isNetworkErr =
+        err instanceof TypeError && /fetch|network|failed/i.test(rawErrMsg);
+
+      const shouldRetry =
+        retryIndex < maxRetries &&
+        (isTimeoutAbort ||
+          isNetworkErr ||
+          isRetryableAiFailure({ message: rawErrMsg }));
+
+      if (shouldRetry) {
+        const delayMs = AI_RETRY_DELAYS_MS[retryIndex];
+        options?.onRetryStatus?.({
+          attempt: retryIndex + 1,
+          maxRetries,
+          delayMs,
+          message: isTimeoutAbort
+            ? `IA demorou para responder, a tentar novamente... (${retryIndex + 1}/${maxRetries})`
+            : isNetworkErr
+            ? `Oscilação na ligação, a tentar novamente... (${retryIndex + 1}/${maxRetries})`
+            : buildRetryStatusMessage(retryIndex + 1, maxRetries, null, rawErrMsg),
+        });
+        const completedWait = await waitWithAbort(delayMs, outerSignal);
+        if (!completedWait) {
+          return { draft: makeEmptyDraft(), aborted: true };
+        }
+        continue;
+      }
+
+      let errMsg: string;
+      if (isTimeoutAbort) {
+        errMsg =
+          'A leitura com IA demorou mais do que o esperado. Verifique a conexão e tente novamente, ou preencha os dados manualmente.';
+      } else if (isNetworkErr) {
+        errMsg =
+          'Não foi possível ligar ao serviço de leitura por IA. Verifique a sua internet e tente novamente, ou preencha manualmente.';
+      } else {
+        errMsg = sanitizeAiErrorMessage(
+          rawErrMsg ||
+            (isPdfFile
+              ? 'Não foi possível ler este PDF com a IA no momento.'
+              : 'Não foi possível ler esta imagem com a IA no momento.')
         );
-        const aiCategory = it.suggestedCategory
-          ? canonicalizeCategory(it.suggestedCategory, existingCategories)
-          : '';
-        const resolvedFallback =
-          heuristicCategory !== 'Outros'
-            ? heuristicCategory
-            : aiCategory ||
-              (data.isVehicleService
-                ? canonicalizeCategory('Veículos / Manutenção', existingCategories)
-                : 'Outros');
-
-        return classifyReceiptLine(
-          it.name,
-          resolvedFallback,
-          it.quantity || 1,
-          it.unit || 'un',
-          it.unitPrice || 0,
-          pantryItems,
-          ignoredItems,
-          `photo-nfce-${idx}-${Date.now()}`
-        );
-      });
-
-      const validKey = extractNfceAccessKey(data.accessKey);
+      }
 
       return {
-        draft: {
-          marketName: marketLabel,
-          date: data.date || todayISO,
-          accessKey: validKey,
-          totalAmount: data.totalAmount ?? null,
-          isVehicleService: Boolean(data.isVehicleService),
-          detectedVehiclePlate: data.vehiclePlate || null,
-          detectedVehicleModel: data.vehicleModel || null,
-          detectedOdometerKm:
-            data.odometerKm != null && data.odometerKm > 0
-              ? Math.round(data.odometerKm)
-              : null,
-          odometerKm:
-            data.odometerKm != null && data.odometerKm > 0
-              ? Math.round(data.odometerKm)
-              : null,
-          sourceNote: prepared.isPdf
-            ? prepared.mode === 'text'
-              ? 'Texto do PDF extraído localmente e estruturado com IA. Confira itens, categoria e valores.'
-              : 'Página do PDF digitalizada, comprimida e lida com IA. Confira itens, categoria e valores.'
-            : 'Nota extraída automaticamente da imagem comprimida com IA. Confira quantidades e valores antes de confirmar.',
-          items: mappedItems,
-        },
+        draft: makeEmptyDraft(errMsg),
+        error: errMsg,
       };
     }
-
-    const fallbackMsg =
-      data.message ||
-      (prepared.isPdf
-        ? 'Não foi possível extrair os itens deste PDF. Tente outro arquivo ou preencha manualmente.'
-        : 'Não foi possível extrair os itens da foto. Tente uma imagem mais nítida ou preencha manualmente.');
-
-    return {
-      draft: {
-        marketName: data.partial?.marketName || 'Estabelecimento',
-        date: data.partial?.date || todayISO,
-        accessKey: extractNfceAccessKey(data.partial?.accessKey),
-        totalAmount: data.partial?.totalAmount ?? null,
-        sourceNote: fallbackMsg,
-        items: [],
-      },
-      error: fallbackMsg,
-    };
-  } catch (err) {
-    let errMsg: string;
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      errMsg =
-        'Tempo esgotado (timeout após 45s) ao aguardar a resposta da IA. Verifique sua conexão e tente novamente.';
-    } else if (
-      err instanceof TypeError &&
-      /fetch|network|failed/i.test(err.message)
-    ) {
-      errMsg =
-        'Erro de rede ao conectar com o servidor (/api/nfce/parse-photo). Verifique sua internet ou se o endpoint está publicado.';
-    } else if (err instanceof Error && err.message.trim()) {
-      errMsg = err.message;
-    } else {
-      errMsg = isPdfFile
-        ? 'Falha inesperada ao processar o PDF da nota.'
-        : 'Falha inesperada ao processar a imagem da nota.';
-    }
-
-    return {
-      draft: {
-        marketName: 'Estabelecimento',
-        date: todayISO,
-        accessKey: null,
-        totalAmount: null,
-        sourceNote: errMsg,
-        technicalError:
-          err instanceof Error ? `${err.name}: ${err.message}` : String(err),
-        items: [],
-      },
-      error: errMsg,
-    };
   }
+
+  const finalFallback =
+    'A IA está com alta procura neste momento. Tente novamente ou preencha os dados manualmente.';
+  return {
+    draft: makeEmptyDraft(finalFallback),
+    error: finalFallback,
+  };
 }
 
 export function inferFuelTypeFromName(
