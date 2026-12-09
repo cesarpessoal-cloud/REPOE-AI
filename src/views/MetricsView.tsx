@@ -1656,16 +1656,16 @@ export function MetricsView({
     ) / 100;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0">
       {/* Header + Multi-Household Scope Selector + Filters */}
-      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4 min-w-0 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
               <Wallet className="w-5 h-5" />
             </div>
-            <div>
-              <h1 className="text-base sm:text-lg font-bold text-slate-900">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
                 {isConsolidatedView
                   ? 'Finanças · Consolidado'
                   : `Finanças · ${
@@ -1688,10 +1688,10 @@ export function MetricsView({
           <button
             type="button"
             onClick={openNewCasualModal}
-            className="min-h-[44px] px-3.5 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+            className="min-h-[44px] max-w-full min-w-0 px-3.5 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all shrink-0"
           >
-            <Plus className="w-4 h-4" />
-            <span>Novo Gasto Avulso</span>
+            <Plus className="w-4 h-4 shrink-0" />
+            <span className="truncate">Novo Gasto Avulso</span>
           </button>
         </div>
 
@@ -1983,7 +1983,7 @@ export function MetricsView({
           <div
             role="tablist"
             aria-label="Filtrar gastos por categoria"
-            className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
+            className="w-full max-w-full min-w-0 flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
           >
             <button
               type="button"
@@ -2067,8 +2067,8 @@ export function MetricsView({
         )}
 
         {/* Monthly Hero Summary + Category Breakdown */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
-          <div className="lg:col-span-5 p-4 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col justify-between gap-3">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1 min-w-0">
+          <div className="lg:col-span-5 p-4 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col justify-between gap-3 min-w-0">
             <div>
               <span className="block text-xs font-medium text-slate-500">
                 Total gasto · {formatMonthLabel(selectedMonth)}
@@ -2130,13 +2130,13 @@ export function MetricsView({
             )}
           </div>
 
-          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
             {categoryBreakdown.rows.map((cat) => (
               <div
                 key={cat.id}
-                className="p-3.5 rounded-xl bg-white border border-slate-200/80 flex flex-col justify-between gap-2"
+                className="p-3.5 rounded-xl bg-white border border-slate-200/80 flex flex-col justify-between gap-2 min-w-0"
               >
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline justify-between gap-2 min-w-0">
                   <span className="text-xs font-semibold text-slate-700 truncate">
                     {cat.label}
                   </span>
@@ -2211,13 +2211,13 @@ export function MetricsView({
       </section>
 
       {/* 1. Histórico de Compras e Avulsos (Visibilidade total + Editar/Excluir) */}
-      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-5 min-w-0 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-amber-50 text-[#F59E0B] flex items-center justify-center shrink-0">
               <ReceiptText className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <h2 className="text-base font-bold text-slate-900">
                 Histórico de Compras e Avulsos
               </h2>
@@ -2228,7 +2228,7 @@ export function MetricsView({
           </div>
 
           {/* Segmented filter */}
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100">
+          <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 max-w-full min-w-0">
             {[
               { id: 'all' as const, label: 'Tudo' },
               { id: 'receipts' as const, label: 'Compras e Notas' },
@@ -2238,7 +2238,7 @@ export function MetricsView({
                 key={tab.id}
                 type="button"
                 onClick={() => setHistoryFilter(tab.id)}
-                className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
+                className={`min-h-[36px] px-2.5 sm:px-3 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
                   historyFilter === tab.id
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -2795,13 +2795,13 @@ export function MetricsView({
       </section>
 
       {/* 3. Comparativo Simples de Preço (Último preço pago vs Menor preço registrado) */}
-      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4 min-w-0 overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#059669] flex items-center justify-center shrink-0">
               <PiggyBank className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <h2 className="text-base font-bold text-slate-900">
                 Comparativo de Preços por Produto e Mercado
               </h2>
@@ -2980,14 +2980,14 @@ export function MetricsView({
       </section>
 
       {/* Previsão 7 dias + Maior giro (preservado da aba Métricas) */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start min-w-0">
+        <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4 min-w-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
               <div className="w-9 h-9 rounded-xl bg-amber-50 text-[#F59E0B] flex items-center justify-center shrink-0">
                 <CalendarClock className="w-5 h-5" />
               </div>
-              <div>
+              <div className="min-w-0 flex-1">
                 <h2 className="text-base font-bold text-slate-900">
                   Previsão para os próximos 7 dias
                 </h2>
@@ -2996,7 +2996,7 @@ export function MetricsView({
                 </p>
               </div>
             </div>
-            <span className="font-mono text-sm font-bold tabular-nums text-slate-900">
+            <span className="font-mono text-sm font-bold tabular-nums text-slate-900 shrink-0">
               {next7Days.length}
             </span>
           </div>
@@ -3008,7 +3008,7 @@ export function MetricsView({
           ) : (
             <ul className="divide-y divide-slate-100">
               {next7Days.map(({ item, householdId, householdLabel, forecast }) => (
-                <li key={`${householdId}-${item.id}`}>
+                <li key={`${householdId}-${item.id}`} className="min-w-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -3018,10 +3018,10 @@ export function MetricsView({
                         promptSwitchToHouseForEdit(householdId, householdLabel);
                       }
                     }}
-                    className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 rounded-lg px-1.5 -mx-1.5 transition-colors min-h-[52px]"
+                    className="w-full py-3 flex items-center justify-between gap-2 sm:gap-3 text-left hover:bg-slate-50/70 rounded-lg px-1 transition-colors min-h-[52px] min-w-0"
                   >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span className="text-sm font-semibold text-slate-900 truncate">
                           {item.name}
                         </span>
@@ -3031,7 +3031,7 @@ export function MetricsView({
                           </span>
                         )}
                       </div>
-                      <span className="block text-xs text-slate-500">
+                      <span className="block text-xs text-slate-500 truncate">
                         {item.category} · Previsão{' '}
                         <span className="font-mono tabular-nums">
                           {formatShortDateBR(forecast.estimatedEndDate)}
@@ -3057,12 +3057,12 @@ export function MetricsView({
           )}
         </section>
 
-        <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4">
-          <div className="flex items-center gap-2.5">
+        <section className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/80 space-y-4 min-w-0 overflow-hidden">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
               <History className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0 flex-1">
               <h2 className="text-base font-bold text-slate-900">
                 Itens com maior giro
               </h2>
@@ -3077,7 +3077,7 @@ export function MetricsView({
               Cadastre itens para visualizar a frequência de reposição.
             </p>
           ) : (
-            <div className="space-y-3.5">
+            <div className="space-y-3.5 min-w-0">
               {highTurnover.map(({ item, householdId, householdLabel, forecast }) => {
                 const cycleDays =
                   forecast.averageIntervalDays ?? forecast.expectedCycleDays;
@@ -3099,10 +3099,10 @@ export function MetricsView({
                         promptSwitchToHouseForEdit(householdId, householdLabel);
                       }
                     }}
-                    className="w-full text-left space-y-1.5 group"
+                    className="w-full text-left space-y-1.5 group min-w-0"
                   >
-                    <div className="flex items-baseline justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-900 group-hover:text-[#059669] truncate inline-flex items-center gap-1.5">
+                    <div className="flex items-baseline justify-between gap-2 text-xs min-w-0">
+                      <span className="font-semibold text-slate-900 group-hover:text-[#059669] truncate inline-flex items-center gap-1.5 min-w-0 flex-1">
                         <span className="truncate">{item.name}</span>
                         {showHouseOriginBadge && (
                           <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">

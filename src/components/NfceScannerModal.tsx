@@ -10,12 +10,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Crown,
   Eye,
   FileText,
   Fuel,
   Link2,
   Loader2,
   PenLine,
+  PlayCircle,
   Plus,
   QrCode,
   ReceiptText,
@@ -25,6 +27,11 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
+import {
+  PremiumBillingCycle,
+  PremiumTriggerReason,
+  useSubscription,
+} from '../hooks/useSubscription';
 import {
   IgnoredItem,
   ImportedReceiptEntry,
@@ -74,6 +81,10 @@ interface NfceScannerModalProps {
   importedReceiptKeys?: ImportedReceiptEntry[];
   onViewExistingReceipt?: (entry: ImportedReceiptEntry) => void;
   onConfirmReceipt: (draft: NfceReceiptDraft) => void;
+  onOpenPremium?: (
+    cycle?: PremiumBillingCycle,
+    reason?: PremiumTriggerReason
+  ) => void;
 }
 
 type CaptureMode = 'camera' | 'url' | 'photo';
@@ -89,8 +100,22 @@ export function NfceScannerModal({
   importedReceiptKeys = [],
   onViewExistingReceipt,
   onConfirmReceipt,
+  onOpenPremium,
 }: NfceScannerModalProps) {
   const householdVehicles = vehicles;
+  const {
+    plan_type,
+    isPremium,
+    freeMonthlyAiScanLimit,
+    aiScansRemaining,
+    aiBonusScansThisMonth,
+    canUseAiPhotoScan,
+    consumeAiPhotoScan,
+    grantRewardedAiScan,
+    prepareScannerInterstitial,
+    triggerPostScanInterstitial,
+    tryStartNativeRewardedAd,
+  } = useSubscription();
 
   const [step, setStep] = useState<'capture' | 'review'>('capture');
   const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
@@ -118,6 +143,11 @@ export function NfceScannerModal({
   const [manualDescription, setManualDescription] = useState('');
   const [manualKeyOrUrl, setManualKeyOrUrl] = useState('');
   const [manualFormError, setManualFormError] = useState<string | null>(null);
+  const [rewardedAdActive, setRewardedAdActive] = useState(false);
+  const [rewardedSecondsLeft, setRewardedSecondsLeft] = useState(5);
+  const [rewardedUnlockNotice, setRewardedUnlockNotice] = useState<
+    string | null
+  >(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
@@ -194,8 +224,29 @@ export function NfceScannerModal({
       setFuelOdometerInput('');
       setCreateMaintenanceEntry(false);
       setMaintenanceCheckboxTouched(false);
+      setRewardedAdActive(false);
+      setRewardedSecondsLeft(5);
+      setRewardedUnlockNotice(null);
+    } else if (plan_type === 'free') {
+      void prepareScannerInterstitial();
     }
-  }, [open]);
+  }, [open, plan_type, prepareScannerInterstitial]);
+
+  useEffect(() => {
+    if (!rewardedAdActive) return;
+    if (rewardedSecondsLeft <= 0) {
+      setRewardedAdActive(false);
+      grantRewardedAiScan();
+      setRewardedUnlockNotice(
+        'Anúncio concluído! +1 leitura por IA liberada para foto ou PDF.'
+      );
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRewardedSecondsLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [rewardedAdActive, rewardedSecondsLeft, grantRewardedAiScan]);
 
   useEffect(() => {
     if (
@@ -464,7 +515,31 @@ export function NfceScannerModal({
     setManualEntryOpen(true);
   };
 
+  const handleStartRewardedAd = async () => {
+    if (isPremium) return;
+    setRewardedUnlockNotice(null);
+    const result = await tryStartNativeRewardedAd();
+    if (result === 'rewarded') {
+      grantRewardedAiScan();
+      setRewardedUnlockNotice(
+        'Anúncio concluído! +1 leitura por IA liberada para foto ou PDF.'
+      );
+      return;
+    }
+    if (result === 'fallback_web') {
+      setRewardedSecondsLeft(5);
+      setRewardedAdActive(true);
+    }
+  };
+
   const runPhotoAnalysis = async (file: File) => {
+    if (!canUseAiPhotoScan) {
+      setPhotoError(
+        `Você atingiu o limite de ${freeMonthlyAiScanLimit} leituras por IA neste mês. Assista a um anúncio premiado (+1 leitura) ou assine o Premium.`
+      );
+      return;
+    }
+
     await stopCamera();
     cancelPhotoRetryAndRequest();
 
@@ -476,6 +551,7 @@ export function NfceScannerModal({
     setLastPhotoFile(file);
     setPhotoError(null);
     setPhotoRetryMessage(null);
+    setRewardedUnlockNotice(null);
     setIsLoadingPhoto(true);
 
     const {
@@ -554,6 +630,7 @@ export function NfceScannerModal({
       technicalError: null,
     };
 
+    consumeAiPhotoScan();
     setLastAiPartial(null);
     setManualEntryOpen(false);
     applyVehicleInferenceForDraft(mergedDraft);
@@ -676,6 +753,9 @@ export function NfceScannerModal({
     };
 
     onConfirmReceipt(manualDraft);
+    if (plan_type === 'free') {
+      void triggerPostScanInterstitial('manual_receipt_completed', 'manual');
+    }
     onClose();
   };
 
@@ -885,6 +965,15 @@ export function NfceScannerModal({
       });
     } else {
       onConfirmReceipt(draft);
+    }
+    if (plan_type === 'free') {
+      const source =
+        captureMode === 'photo'
+          ? 'photo'
+          : captureMode === 'url'
+          ? 'url'
+          : 'camera';
+      void triggerPostScanInterstitial('receipt_scan_completed', source);
     }
     onClose();
   };
@@ -1401,68 +1490,192 @@ export function NfceScannerModal({
             </form>
           ) : (
             <div className="space-y-3">
-              <div className="p-4 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-3">
-                <div className="w-11 h-11 rounded-2xl bg-emerald-50 text-[#059669] flex items-center justify-center mx-auto">
-                  {isLoadingPhoto ? (
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                  ) : (
-                    <FileText className="w-5 h-5" />
-                  )}
-                </div>
-                <div className="space-y-1">
-                  <p className="text-sm font-bold text-slate-900">
-                    {isLoadingPhoto
-                      ? 'Analisando documento com IA...'
-                      : 'Ler com IA: Foto ou PDF da Nota'}
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    Aceita imagens (JPG, PNG, WEBP) e PDF de DANFE (NF-e), NFS-e de oficina/serviços ou recibos sem QR Code. Identifica itens, categoria, placa e KM automaticamente.
-                  </p>
-                </div>
-
-                {isLoadingPhoto && photoRetryMessage && (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium inline-flex items-center justify-center gap-2 mx-auto"
-                  >
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
-                    <span>{photoRetryMessage}</span>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={isLoadingPhoto}
-                    onClick={() => photoInputRef.current?.click()}
-                    className="min-h-[44px] px-3 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    <Camera className="w-4 h-4" />
-                    <span>Tirar Foto</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isLoadingPhoto}
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    <FileText className="w-4 h-4 text-[#059669]" />
-                    <span>Escolher PDF ou Imagem</span>
-                  </button>
-                </div>
-
-                {!isLoadingPhoto && !manualEntryOpen && !photoError && (
-                  <button
-                    type="button"
-                    onClick={() => openManualEntryForm()}
-                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 underline underline-offset-2 inline-flex items-center gap-1 pt-0.5"
-                  >
-                    <PenLine className="w-3.5 h-3.5" />
-                    <span>Ou preencher dados manualmente</span>
-                  </button>
+              {/* Plan AI monthly quota summary */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-100/80 border border-slate-200 text-xs">
+                {isPremium ? (
+                  <span className="font-semibold text-[#059669] inline-flex items-center gap-1.5">
+                    <Crown className="w-3.5 h-3.5 shrink-0" />
+                    <span>Plano Premium · Leituras por IA ilimitadas</span>
+                  </span>
+                ) : (
+                  <>
+                    <span className="text-slate-700 font-medium tabular-nums">
+                      Plano Grátis ·{' '}
+                      <strong className="text-slate-900">
+                        {aiScansRemaining}
+                      </strong>{' '}
+                      de {freeMonthlyAiScanLimit} leituras por IA restantes este mês
+                      {aiBonusScansThisMonth > 0
+                        ? ` (+${aiBonusScansThisMonth} bônus)`
+                        : ''}
+                    </span>
+                    {onOpenPremium && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenPremium('annual', 'ai_scan_limit');
+                        }}
+                        className="font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Crown className="w-3.5 h-3.5" />
+                        <span>Liberar ilimitado</span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
+
+              {rewardedUnlockNotice && (
+                <div
+                  role="status"
+                  className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-[#059669] flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{rewardedUnlockNotice}</span>
+                </div>
+              )}
+
+              {!isPremium && !canUseAiPhotoScan ? (
+                <div className="p-4 rounded-2xl bg-slate-900 text-slate-100 border border-emerald-500/30 space-y-3.5">
+                  <div className="space-y-1">
+                    <p className="text-xs font-semibold text-[#10B981]">
+                      Limite mensal do plano Grátis atingido
+                    </p>
+                    <h3 className="text-sm sm:text-base font-extrabold text-white">
+                      Você usou suas {freeMonthlyAiScanLimit} leituras de Foto/PDF por IA deste mês
+                    </h3>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      O leitor de QR Code, URL/Chave de 44 dígitos e o lançamento manual seguem 100% livres. Para ler outra foto ou PDF por IA agora, assista a um anúncio premiado ou assine o Premium.
+                    </p>
+                  </div>
+
+                  {rewardedAdActive ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="p-3.5 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-white inline-flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#10B981]" />
+                          <span>Anúncio premiado em exibição...</span>
+                        </span>
+                        <span className="font-mono font-bold tabular-nums text-[#10B981]">
+                          {rewardedSecondsLeft}s
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-[#10B981] transition-all duration-700"
+                          style={{
+                            width: `${((5 - rewardedSecondsLeft) / 5) * 100}%`,
+                          }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        Aguarde o término para liberar +1 leitura por IA imediatamente.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleStartRewardedAd()}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-white text-slate-900 text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-slate-100 active:scale-[0.98] transition-all"
+                      >
+                        <PlayCircle className="w-4 h-4 text-[#059669] shrink-0" />
+                        <span>Assistir anúncio (+1 leitura)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenPremium?.('annual', 'ai_scan_limit');
+                        }}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-[#10B981] text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-400 active:scale-[0.98] transition-all"
+                      >
+                        <Crown className="w-4 h-4 shrink-0" />
+                        <span>Assinar Premium ilimitado</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {!manualEntryOpen && (
+                    <button
+                      type="button"
+                      onClick={() => openManualEntryForm()}
+                      className="w-full min-h-[38px] text-xs font-semibold text-slate-300 hover:text-white underline underline-offset-2 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <PenLine className="w-3.5 h-3.5" />
+                      <span>Ou preencher dados manualmente (grátis)</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-3">
+                  <div className="w-11 h-11 rounded-2xl bg-emerald-50 text-[#059669] flex items-center justify-center mx-auto">
+                    {isLoadingPhoto ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <FileText className="w-5 h-5" />
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-sm font-bold text-slate-900">
+                      {isLoadingPhoto
+                        ? 'Analisando documento com IA...'
+                        : 'Ler com IA: Foto ou PDF da Nota'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Aceita imagens (JPG, PNG, WEBP) e PDF de DANFE (NF-e), NFS-e de oficina/serviços ou recibos sem QR Code. Identifica itens, categoria, placa e KM automaticamente.
+                    </p>
+                  </div>
+
+                  {isLoadingPhoto && photoRetryMessage && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium inline-flex items-center justify-center gap-2 mx-auto"
+                    >
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
+                      <span>{photoRetryMessage}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isLoadingPhoto}
+                      onClick={() => photoInputRef.current?.click()}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <Camera className="w-4 h-4" />
+                      <span>Tirar Foto</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLoadingPhoto}
+                      onClick={() => galleryInputRef.current?.click()}
+                      className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <FileText className="w-4 h-4 text-[#059669]" />
+                      <span>Escolher PDF ou Imagem</span>
+                    </button>
+                  </div>
+
+                  {!isLoadingPhoto && !manualEntryOpen && !photoError && (
+                    <button
+                      type="button"
+                      onClick={() => openManualEntryForm()}
+                      className="text-xs font-semibold text-slate-600 hover:text-slate-900 underline underline-offset-2 inline-flex items-center gap-1 pt-0.5"
+                    >
+                      <PenLine className="w-3.5 h-3.5" />
+                      <span>Ou preencher dados manualmente</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {photoError && !isLoadingPhoto && (
                 <div

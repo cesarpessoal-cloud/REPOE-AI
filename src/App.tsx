@@ -102,7 +102,9 @@ import { NfceScannerModal } from './components/NfceScannerModal';
 import {
   PremiumBillingCycle,
   PremiumPlanModal,
+  PremiumTriggerReason,
 } from './components/PremiumPlanModal';
+import { useSubscription } from './hooks/useSubscription';
 import { AdminMutationEvent, SuperAdminModal } from './components/SuperAdminModal';
 import {
   OfflineBanner,
@@ -543,12 +545,22 @@ export default function App() {
   const desktopSwitcherRef = useRef<HTMLDivElement>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const {
+    isPremium,
+    freeHouseholdLimit,
+  } = useSubscription();
   const [premiumOpen, setPremiumOpen] = useState(false);
   const [premiumInitialCycle, setPremiumInitialCycle] =
     useState<PremiumBillingCycle>('annual');
+  const [premiumTriggerReason, setPremiumTriggerReason] =
+    useState<PremiumTriggerReason>('general');
   const openPremiumModal = useCallback(
-    (cycle: PremiumBillingCycle = 'annual') => {
+    (
+      cycle: PremiumBillingCycle = 'annual',
+      reason: PremiumTriggerReason = 'general'
+    ) => {
       setPremiumInitialCycle(cycle);
+      setPremiumTriggerReason(reason);
       setPremiumOpen(true);
     },
     []
@@ -1219,6 +1231,21 @@ export default function App() {
     }
     if (params.mode === 'join' && !isValidPin(pin)) {
       throw new Error('Informe um PIN numérico de 4 a 6 dígitos.');
+    }
+
+    const alreadyLinked = linkedHouseholds.some((h) => h.invite_code === code);
+    if (
+      !isPremium &&
+      ((params.mode === 'create' &&
+        linkedHouseholds.length >= freeHouseholdLimit) ||
+        (params.mode === 'join' &&
+          !alreadyLinked &&
+          linkedHouseholds.length >= freeHouseholdLimit))
+    ) {
+      openPremiumModal('annual', 'multi_house');
+      throw new Error(
+        `Plano Grátis limitado a ${freeHouseholdLimit} casa/residência. Assine o Premium para casas compartilhadas ilimitadas.`
+      );
     }
 
     if (!supabaseEnabled) {
@@ -3694,7 +3721,7 @@ export default function App() {
 
   if (sessionStatus === 'checking') {
     return (
-      <div className="min-h-dvh bg-[#F8FAFC] flex items-center justify-center px-4">
+      <div className="min-h-dvh w-full max-w-full overflow-x-hidden bg-[#F8FAFC] flex items-center justify-center px-4">
         <div className="p-6 rounded-2xl bg-white border border-slate-200/80 shadow-xs text-center space-y-2 max-w-xs w-full">
           <div className="w-8 h-8 border-2 border-[#059669] border-t-transparent rounded-full animate-spin mx-auto" />
           <p className="text-sm font-bold text-slate-900">
@@ -3720,6 +3747,16 @@ export default function App() {
 
   const openSyncWithMode = (mode: 'join' | 'create' | null) => {
     setHeaderSwitcherOpen(false);
+    if (!isPremium) {
+      if (mode === 'create') {
+        openPremiumModal('annual', 'multi_house');
+        return;
+      }
+      if (mode === 'join' && linkedHouseholds.length >= freeHouseholdLimit) {
+        openPremiumModal('annual', 'multi_house');
+        return;
+      }
+    }
     setSyncInitialAddMode(mode);
     setSyncOpen(true);
   };
@@ -3744,6 +3781,9 @@ export default function App() {
           initialInviteCode={loginPromptCode}
           reasonMessage={loginReasonMessage}
           isSubmitting={isSyncing}
+          isPremium={isPremium}
+          linkedHouseholdsCount={linkedHouseholds.length}
+          onOpenPremium={() => openPremiumModal('annual', 'multi_house')}
           onConnectHousehold={handleConnectHousehold}
           onContinueLocal={handleContinueLocalFromLogin}
           onOpenAdmin={() => setAdminOpen(true)}
@@ -3832,31 +3872,39 @@ export default function App() {
         </button>
         <button
           type="button"
-          onClick={() => openSyncWithMode(null)}
+          onClick={() => {
+            setHeaderSwitcherOpen(false);
+            setSyncInitialAddMode(null);
+            setSyncOpen(true);
+          }}
           className="w-full min-h-[36px] px-2.5 rounded-xl text-[11px] font-semibold text-slate-500 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2 transition-colors"
         >
           <KeyRound className="w-3.5 h-3.5 shrink-0" />
-          <span>Gerenciar casas e PIN de acesso</span>
+          <span>
+            {isPremium
+              ? 'Gerenciar casas e PIN de acesso'
+              : 'Gerenciar PIN e sessão desta casa'}
+          </span>
         </button>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-dvh flex flex-col bg-[#F8FAFC] text-slate-900">
+    <div className="min-h-dvh w-full max-w-full overflow-x-hidden flex flex-col bg-[#F8FAFC] text-slate-900">
       {/* Mobile Header */}
-      <header className="md:hidden sticky top-0 z-30 flex items-center justify-between px-4 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+      <header className="md:hidden sticky top-0 z-30 w-full max-w-full flex items-center justify-between gap-2 px-3 sm:px-4 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <span className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
           Repõe Aí
         </span>
-        <div className="flex items-center gap-1">
-          <div ref={mobileSwitcherRef} className="relative">
+        <div className="flex items-center justify-end gap-1 min-w-0 flex-1">
+          <div ref={mobileSwitcherRef} className="relative min-w-0">
             <button
               type="button"
               aria-expanded={headerSwitcherOpen}
               aria-haspopup="menu"
               onClick={() => setHeaderSwitcherOpen((prev) => !prev)}
-              className="min-h-[40px] px-2.5 rounded-xl text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/70 flex items-center gap-1.5 transition-colors whitespace-nowrap max-w-[200px]"
+              className="min-h-[40px] px-2.5 rounded-xl text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/70 flex items-center gap-1.5 transition-colors whitespace-nowrap min-w-0 max-w-[165px] sm:max-w-[210px]"
             >
               {isRealtimeConnected ? (
                 <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
@@ -3876,7 +3924,7 @@ export default function App() {
             type="button"
             onClick={() => setBackupOpen(true)}
             aria-label="Configurações e backup"
-            className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
           >
             <ArchiveRestore className="w-5 h-5" />
           </button>
@@ -3884,7 +3932,7 @@ export default function App() {
       </header>
 
       {/* Desktop Top Bar */}
-      <header className="hidden md:block sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
+      <header className="hidden md:block sticky top-0 z-30 w-full max-w-full bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-6">
           <div className="flex items-center gap-3.5 shrink-0">
             <button
@@ -3967,16 +4015,16 @@ export default function App() {
       </header>
 
       {/* Household Sync Status Strip + Quick Multi-House Switcher */}
-      <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 pt-3 space-y-2">
-        <div className="px-3.5 py-2 rounded-xl bg-white border border-slate-200/80 text-xs space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-slate-600 min-w-0">
+      <div className="w-full max-w-6xl min-w-0 mx-auto px-3 sm:px-6 pt-3 space-y-2">
+        <div className="w-full max-w-full px-3 sm:px-3.5 py-2.5 rounded-xl bg-white border border-slate-200/80 text-xs space-y-2 min-w-0 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 w-full">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-600 min-w-0 max-w-full">
               {isRealtimeConnected ? (
                 <Cloud className="w-3.5 h-3.5 text-[#059669] shrink-0" />
               ) : (
                 <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               )}
-              <span className="font-semibold text-slate-800 whitespace-nowrap">
+              <span className="font-semibold text-slate-800 truncate">
                 {isRealtimeConnected
                   ? 'Sincronizado em tempo real'
                   : 'Modo local'}
@@ -3984,7 +4032,7 @@ export default function App() {
               {state.sync.inviteCode && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono font-semibold text-slate-700">
+                  <span className="font-mono font-semibold text-slate-700 truncate">
                     {state.sync.inviteCode}
                   </span>
                 </>
@@ -4001,32 +4049,44 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 w-full sm:w-auto max-w-full">
               <button
                 type="button"
-                onClick={() => openPremiumModal('annual')}
-                className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                onClick={() => openPremiumModal('annual', 'general')}
+                className={`text-xs font-semibold inline-flex items-center gap-1 min-w-0 max-w-full px-2 py-1 rounded-lg transition-colors ${
+                  isPremium
+                    ? 'text-emerald-900 bg-emerald-100 hover:bg-emerald-200/80'
+                    : 'text-emerald-700 hover:text-emerald-900 bg-emerald-50/70 hover:bg-emerald-100/80'
+                }`}
               >
-                <Crown className="w-3.5 h-3.5 text-[#10B981]" />
-                <span>Plano Premium</span>
+                <Crown className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                <span className="truncate">
+                  {isPremium ? 'Premium Ativo' : 'Premium'}
+                </span>
               </button>
               <PWAInstallHeaderButton
                 onInstalledToast={(msg) => showToast(msg)}
               />
               <button
                 type="button"
-                onClick={() => openSyncWithMode(null)}
-                className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                onClick={() => {
+                  if (!isPremium) {
+                    openPremiumModal('annual', 'shared_sync');
+                    return;
+                  }
+                  openSyncWithMode(null);
+                }}
+                className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1 min-w-0 max-w-full px-2 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 transition-colors"
               >
-                <Users className="w-3.5 h-3.5" />
-                <span>Casa Compartilhada / Sincronizar</span>
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Casa Compartilhada / Sincronizar</span>
               </button>
             </div>
           </div>
 
           {linkedHouseholds.length > 0 && (
-            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 mr-1">
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 mr-1 shrink-0">
                 <Home className="w-3 h-3" />
                 <span>Minhas Casas:</span>
               </span>
@@ -4041,7 +4101,7 @@ export default function App() {
                     type="button"
                     disabled={isSyncing}
                     onClick={() => handleSwitchLinkedHousehold(house)}
-                    className={`min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 border ${
+                    className={`min-h-[30px] max-w-full min-w-0 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all inline-flex items-center gap-1.5 border ${
                       isActive
                         ? 'bg-emerald-50 border-emerald-300 text-[#059669]'
                         : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -4049,7 +4109,7 @@ export default function App() {
                   >
                     <span className="truncate max-w-[140px]">{house.label}</span>
                     {house.label !== house.invite_code && (
-                      <span className="hidden sm:inline font-mono text-[10px] opacity-70">
+                      <span className="hidden sm:inline font-mono text-[10px] opacity-70 shrink-0">
                         {house.invite_code}
                       </span>
                     )}
@@ -4059,18 +4119,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => openSyncWithMode('join')}
-                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-dashed border-slate-300 text-[11px] font-semibold text-slate-700 hover:text-[#059669] hover:border-emerald-300 hover:bg-emerald-50/40 inline-flex items-center gap-1 transition-colors"
+                className="min-h-[30px] max-w-full min-w-0 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 text-[11px] font-semibold text-slate-700 hover:text-[#059669] hover:border-emerald-300 hover:bg-emerald-50/40 inline-flex items-center gap-1 transition-colors"
               >
-                <LogIn className="w-3 h-3" />
-                <span>+ Entrar em Outra Casa</span>
+                <LogIn className="w-3 h-3 shrink-0" />
+                <span className="truncate">+ Entrar em Outra Casa</span>
               </button>
               <button
                 type="button"
                 onClick={() => openSyncWithMode('create')}
-                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-dashed border-emerald-300 text-[11px] font-semibold text-[#059669] hover:bg-emerald-50 inline-flex items-center gap-1 transition-colors"
+                className="min-h-[30px] max-w-full min-w-0 px-2.5 py-1 rounded-lg border border-dashed border-emerald-300 text-[11px] font-semibold text-[#059669] hover:bg-emerald-50 inline-flex items-center gap-1 transition-colors"
               >
-                <Plus className="w-3 h-3" />
-                <span>+ Criar Nova Casa</span>
+                <Plus className="w-3 h-3 shrink-0" />
+                <span className="truncate">+ Criar Nova Casa</span>
               </button>
             </div>
           )}
@@ -4081,7 +4141,7 @@ export default function App() {
       </div>
 
       {/* Main Content Canvas */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-24 md:pb-10">
+      <main className="flex-1 w-full max-w-6xl min-w-0 mx-auto px-3 sm:px-6 pt-4 pb-24 md:pb-10">
         {activeTab === 'painel' && (
           <DashboardView
             key={
@@ -4250,9 +4310,9 @@ export default function App() {
       {/* Mobile Fixed Bottom Navigation Bar */}
       <nav
         aria-label="Navegação inferior"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 w-full max-w-full z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe overflow-hidden"
       >
-        <div className="grid grid-cols-5 h-[60px] items-center">
+        <div className="grid grid-cols-5 h-[60px] items-center min-w-0">
           {navItems.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -4261,7 +4321,7 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`relative h-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                className={`relative h-full min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
                   isActive
                     ? 'text-[#059669]'
                     : 'text-slate-500 hover:text-slate-900'
@@ -4282,7 +4342,7 @@ export default function App() {
                   )}
                 </div>
                 <span
-                  className={`text-[10px] sm:text-[11px] tracking-tight ${
+                  className={`text-[10px] sm:text-[11px] tracking-tight truncate max-w-full ${
                     isActive ? 'font-bold' : 'font-medium'
                   }`}
                 >
@@ -4389,6 +4449,11 @@ export default function App() {
         syncState={state.sync}
         linkedHouseholds={linkedHouseholds}
         initialAddMode={syncInitialAddMode}
+        isPremium={isPremium}
+        onRequirePremium={(reason) => {
+          setSyncOpen(false);
+          openPremiumModal('annual', reason);
+        }}
         isSyncing={isSyncing}
         syncError={syncError}
         syncWarning={syncWarning}
@@ -4419,6 +4484,7 @@ export default function App() {
         importedReceiptKeys={state.importedReceiptKeys}
         onViewExistingReceipt={handleViewExistingReceipt}
         onConfirmReceipt={handleConfirmNfceReceipt}
+        onOpenPremium={openPremiumModal}
       />
 
       <SuperAdminModal
@@ -4431,6 +4497,7 @@ export default function App() {
       <PremiumPlanModal
         open={premiumOpen}
         initialCycle={premiumInitialCycle}
+        triggerReason={premiumTriggerReason}
         onClose={() => setPremiumOpen(false)}
         onPlanSelected={(msg) => showToast(msg)}
       />

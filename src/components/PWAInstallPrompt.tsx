@@ -36,8 +36,8 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
 
   return (
     <>
-      <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-900 border border-emerald-500/30 text-xs text-slate-100">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 px-3 sm:px-3.5 py-2.5 rounded-xl bg-slate-900 border border-emerald-500/30 text-xs text-slate-100 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <span className="w-10 h-10 rounded-xl bg-slate-950 border border-emerald-500/30 p-1 flex items-center justify-center shrink-0 overflow-hidden">
             <img
               src="/coruja-mascote.png"
@@ -46,7 +46,7 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
               className="w-full h-full object-contain"
             />
           </span>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <span className="block font-bold text-white truncate">
               {isIOS
                 ? 'Adicione o Repõe Aí à Tela de Início'
@@ -60,7 +60,7 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 min-w-0">
           <button
             type="button"
             onClick={handleInstallClick}
@@ -117,10 +117,10 @@ export function PWAInstallHeaderButton({
       <button
         type="button"
         onClick={handleClick}
-        className="text-xs font-semibold text-slate-700 hover:text-[#059669] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+        className="text-xs font-semibold text-slate-700 hover:text-[#059669] inline-flex items-center gap-1 min-w-0 max-w-full px-2 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 transition-colors"
       >
-        <Download className="w-3.5 h-3.5 text-[#059669]" />
-        <span>Instalar App</span>
+        <Download className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+        <span className="truncate">Instalar App</span>
       </button>
 
       <PWAInstallGuideSheet
@@ -152,9 +152,9 @@ export function PWAInstallModalCard({
 
   return (
     <>
-      <div className="p-3.5 rounded-2xl bg-slate-900 border border-emerald-500/30 text-slate-100 space-y-2.5">
-        <div className="flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="p-3.5 rounded-2xl bg-slate-900 border border-emerald-500/30 text-slate-100 space-y-2.5 min-w-0 overflow-hidden">
+        <div className="flex items-center justify-between gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="w-10 h-10 rounded-xl bg-slate-950 border border-emerald-500/30 p-1 flex items-center justify-center shrink-0">
               <img
                 src="/coruja-mascote.png"

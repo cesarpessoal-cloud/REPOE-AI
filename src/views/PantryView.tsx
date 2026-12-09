@@ -113,10 +113,10 @@ export function PantryView({
     .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
       {/* Search + New Item */}
-      <div className="flex items-center gap-2.5">
-        <div className="relative flex-1">
+      <div className="flex items-center gap-2 min-w-0">
+        <div className="relative flex-1 min-w-0">
           <Search
             className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
             aria-hidden="true"
@@ -144,16 +144,16 @@ export function PantryView({
         <button
           type="button"
           onClick={onOpenNewItem}
-          className="min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
+          className="min-h-[46px] px-3 sm:px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 shadow-xs"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4 shrink-0" />
           <span>Novo Item</span>
         </button>
       </div>
 
       {/* Dynamic category filter bar */}
       <div
-        className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1"
+        className="w-full max-w-full min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1"
         role="tablist"
         aria-label="Filtrar por categoria"
       >
@@ -206,7 +206,7 @@ export function PantryView({
       </div>
 
       {/* Catalog count */}
-      <div className="flex items-center justify-between text-xs text-slate-500 px-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-slate-500 px-0.5 min-w-0">
         <span>
           {filteredItems.length}{' '}
           {filteredItems.length === 1 ? 'item cadastrado' : 'itens cadastrados'}
@@ -243,7 +243,7 @@ export function PantryView({
           }
         />
       ) : (
-        <div className="bg-white rounded-2xl border border-slate-200/80 divide-y divide-slate-100 overflow-hidden md:grid md:grid-cols-2 md:divide-y-0 md:gap-px md:bg-slate-200/70">
+        <div className="bg-white rounded-2xl border border-slate-200/80 divide-y divide-slate-100 overflow-hidden md:grid md:grid-cols-2 md:divide-y-0 md:gap-px md:bg-slate-200/70 min-w-0">
           {filteredItems.map((item) => {
             const forecast = calculateForecast(item, todayISO);
             return (
@@ -251,11 +251,11 @@ export function PantryView({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectItem(item)}
-                className="w-full text-left bg-white hover:bg-slate-50/80 active:bg-slate-100/70 px-4 py-3.5 flex items-center justify-between gap-3 transition-colors min-h-[68px]"
+                className="w-full min-w-0 text-left bg-white hover:bg-slate-50/80 active:bg-slate-100/70 px-3.5 sm:px-4 py-3.5 flex items-center justify-between gap-2.5 sm:gap-3 transition-colors min-h-[68px]"
               >
                 <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="text-sm sm:text-base font-bold text-slate-900 truncate min-w-0 flex-1">
                       {item.name}
                     </span>
                     <StatusIndicator
@@ -330,23 +330,23 @@ export function PantryView({
                 {ignoredItems.map((ig) => (
                   <li
                     key={ig.id}
-                    className="px-4 py-3 flex items-center justify-between gap-3"
+                    className="px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 min-w-0"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <span className="block text-sm font-semibold text-slate-900 truncate">
                         {ig.name}
                       </span>
-                      <span className="block text-xs text-slate-500">
+                      <span className="block text-xs text-slate-500 truncate">
                         {ig.category} · Ignorado em {formatShortDateBR(ig.ignoredAt)}
                       </span>
                     </div>
                     <button
                       type="button"
                       onClick={() => onRestoreIgnoredItem(ig.id)}
-                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[#059669] text-xs font-semibold flex items-center gap-1.5 hover:bg-emerald-100 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+                      className="min-h-[40px] max-w-full min-w-0 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[#059669] text-xs font-semibold flex items-center gap-1.5 hover:bg-emerald-100 active:scale-[0.98] transition-all shrink-0"
                     >
-                      <Undo2 className="w-3.5 h-3.5" />
-                      <span>Restaurar para a Despensa</span>
+                      <Undo2 className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Restaurar para a Despensa</span>
                     </button>
                   </li>
                 ))}

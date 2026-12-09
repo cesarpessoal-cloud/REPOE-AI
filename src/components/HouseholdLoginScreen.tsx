@@ -22,6 +22,9 @@ interface HouseholdLoginScreenProps {
   initialInviteCode?: string | null;
   reasonMessage?: string | null;
   isSubmitting: boolean;
+  isPremium?: boolean;
+  linkedHouseholdsCount?: number;
+  onOpenPremium?: () => void;
   onConnectHousehold: (params: {
     inviteCode: string;
     accessPin: string;
@@ -38,6 +41,9 @@ export function HouseholdLoginScreen({
   initialInviteCode,
   reasonMessage,
   isSubmitting,
+  isPremium = false,
+  linkedHouseholdsCount = 0,
+  onOpenPremium,
   onConnectHousehold,
   onContinueLocal,
   onOpenAdmin,
@@ -331,6 +337,10 @@ export function HouseholdLoginScreen({
                   type="button"
                   disabled={isSubmitting}
                   onClick={() => {
+                    if (!isPremium && linkedHouseholdsCount >= 1 && onOpenPremium) {
+                      onOpenPremium();
+                      return;
+                    }
                     setErrorMsg(null);
                     setPendingCreateCode(generateInviteCode());
                   }}

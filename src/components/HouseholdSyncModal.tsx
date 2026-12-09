@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Cloud,
   Copy,
+  Crown,
   Database,
   Eye,
   EyeOff,
@@ -34,6 +35,7 @@ import {
 } from '../services/syncService';
 import { NotificationStatus } from '../utils/pantryNotifications';
 import { UrgentVehicleAlertItem } from '../utils/vehicles';
+import { PremiumTriggerReason } from '../hooks/useSubscription';
 import { BottomSheet } from './BottomSheet';
 import { PantryAlertsCard } from './PantryAlertsCard';
 import { PWAInstallModalCard } from './PWAInstallPrompt';
@@ -44,6 +46,8 @@ interface HouseholdSyncModalProps {
   syncState: HouseholdSyncState;
   linkedHouseholds: LinkedHousehold[];
   initialAddMode?: 'join' | 'create' | null;
+  isPremium?: boolean;
+  onRequirePremium?: (reason: PremiumTriggerReason) => void;
   isSyncing: boolean;
   syncError?: string | null;
   syncWarning?: string | null;
@@ -75,6 +79,8 @@ export function HouseholdSyncModal({
   syncState,
   linkedHouseholds,
   initialAddMode = null,
+  isPremium = false,
+  onRequirePremium,
   isSyncing,
   syncError,
   syncWarning,
@@ -165,10 +171,26 @@ export function HouseholdSyncModal({
     initialAddMode,
   ]);
 
+  const reachedFreeHouseLimit = !isPremium && linkedHouseholds.length >= 1;
+
   const handleStartCreateFlow = () => {
+    if (!isPremium && onRequirePremium) {
+      onRequirePremium('multi_house');
+      return;
+    }
     setErrorMsg(null);
     const code = generateInviteCode();
     setPendingCreateCode(code);
+    setShowSwitchForm(true);
+  };
+
+  const handleStartJoinFlow = () => {
+    if (reachedFreeHouseLimit && onRequirePremium) {
+      onRequirePremium('multi_house');
+      return;
+    }
+    setPendingCreateCode(null);
+    setErrorMsg(null);
     setShowSwitchForm(true);
   };
 
@@ -416,11 +438,7 @@ export function HouseholdSyncModal({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setPendingCreateCode(null);
-                    setErrorMsg(null);
-                    setShowSwitchForm(true);
-                  }}
+                  onClick={handleStartJoinFlow}
                   className="min-h-[32px] px-2.5 rounded-lg bg-slate-100 text-slate-800 border border-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-slate-200"
                 >
                   <Plus className="w-3.5 h-3.5 text-[#059669]" />
@@ -431,11 +449,33 @@ export function HouseholdSyncModal({
                   onClick={handleStartCreateFlow}
                   className="min-h-[32px] px-2.5 rounded-lg bg-emerald-50 text-[#059669] border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-emerald-100"
                 >
-                  <Plus className="w-3.5 h-3.5" />
+                  {!isPremium ? (
+                    <Crown className="w-3.5 h-3.5" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
                   <span>+ Criar Nova Casa</span>
                 </button>
               </div>
             </div>
+
+            {!isPremium && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                <span>
+                  Plano Grátis: limite de 1 casa/residência neste aparelho.
+                </span>
+                {onRequirePremium && (
+                  <button
+                    type="button"
+                    onClick={() => onRequirePremium('multi_house')}
+                    className="font-bold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1"
+                  >
+                    <Crown className="w-3 h-3" />
+                    <span>Liberar casas ilimitadas</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2">
               {linkedHouseholds.map((house) => {
@@ -740,9 +780,7 @@ export function HouseholdSyncModal({
                   if (showSwitchForm && !pendingCreateCode) {
                     setShowSwitchForm(false);
                   } else {
-                    setPendingCreateCode(null);
-                    setErrorMsg(null);
-                    setShowSwitchForm(true);
+                    handleStartJoinFlow();
                   }
                 }}
                 className="flex-1 min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50"
@@ -766,7 +804,11 @@ export function HouseholdSyncModal({
                 }}
                 className="flex-1 min-h-[42px] px-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-[#059669] text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-100"
               >
-                <Plus className="w-3.5 h-3.5" />
+                {!isPremium ? (
+                  <Crown className="w-3.5 h-3.5" />
+                ) : (
+                  <Plus className="w-3.5 h-3.5" />
+                )}
                 <span>
                   {showSwitchForm && pendingCreateCode
                     ? 'Cancelar criação'
