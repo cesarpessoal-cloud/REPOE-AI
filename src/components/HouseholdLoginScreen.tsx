@@ -110,25 +110,35 @@ export function HouseholdLoginScreen({
   };
 
   return (
-    <div className="min-h-dvh bg-[#F8FAFC] flex flex-col items-center justify-center px-4 py-8">
+    <div className="min-h-dvh bg-[#090D16] text-slate-100 bg-[radial-gradient(circle_at_top,rgba(16,185,129,0.16),transparent_58%)] flex flex-col items-center justify-center px-4 py-8">
       <div className="w-full max-w-md space-y-5">
-        <div className="text-center space-y-2">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-[#059669] flex items-center justify-center mx-auto">
-            <ShieldCheck className="w-6 h-6" />
+        <div className="text-center space-y-3">
+          <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-3xl bg-slate-900/90 border border-emerald-500/35 p-2.5 flex items-center justify-center mx-auto shadow-[0_14px_32px_rgba(16,185,129,0.18)]">
+            <img
+              src="/coruja-mascote.png"
+              alt="Coruja mascote do Repõe Aí"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-contain"
+            />
           </div>
-          <h1 className="font-display text-2xl font-extrabold tracking-tight text-slate-900">
-            Repõe Aí
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-600">
-            Acesso protegido por Código da Casa e PIN de Segurança
-          </p>
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-[#10B981] tracking-wide">
+              Bem-vindo ao Repõe Aí
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white text-balance">
+              Sua casa organizada sem esforço
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-300 max-w-sm mx-auto leading-relaxed">
+              Despensa, lista de compras e notas fiscais em um só lugar, com acesso protegido por código e PIN.
+            </p>
+          </div>
         </div>
 
-        <div className="p-5 sm:p-6 rounded-2xl bg-white border border-slate-200/80 shadow-xs space-y-4">
+        <div className="p-5 sm:p-6 rounded-2xl bg-slate-900/95 border border-emerald-500/25 shadow-2xl space-y-4">
           {reasonMessage && (
             <div
               role="alert"
-              className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-950"
+              className="p-3.5 rounded-xl bg-amber-950/60 border border-amber-500/40 flex items-start gap-2.5 text-xs text-amber-200"
             >
               <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
               <span className="leading-relaxed font-medium">
@@ -141,7 +151,7 @@ export function HouseholdLoginScreen({
             <div>
               <label
                 htmlFor="login-member-name"
-                className="block text-xs font-semibold text-slate-700 mb-1"
+                className="block text-xs font-semibold text-slate-200 mb-1"
               >
                 Seu nome
               </label>
@@ -151,13 +161,13 @@ export function HouseholdLoginScreen({
                 value={memberName}
                 onChange={(e) => setMemberName(e.target.value)}
                 placeholder="Ex.: Ana, César..."
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#10B981] focus:border-[#10B981]"
               />
             </div>
             <div>
               <label
                 htmlFor="login-house-label"
-                className="block text-xs font-semibold text-slate-700 mb-1"
+                className="block text-xs font-semibold text-slate-200 mb-1"
               >
                 Apelido da casa (opcional)
               </label>
@@ -167,7 +177,7 @@ export function HouseholdLoginScreen({
                 value={houseLabelInput}
                 onChange={(e) => setHouseLabelInput(e.target.value)}
                 placeholder="Ex.: Casa Cidade, Praia..."
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#10B981] focus:border-[#10B981]"
               />
             </div>
           </div>
@@ -176,39 +186,42 @@ export function HouseholdLoginScreen({
             <form onSubmit={handleCreateSubmit} className="space-y-3.5 pt-1">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <Lock className="w-4 h-4 text-[#059669]" />
-                  <h2 className="text-sm font-bold text-slate-900">
+                  <Lock className="w-4 h-4 text-[#10B981]" />
+                  <h2 className="text-sm font-bold text-white">
                     Criar Nova Casa
                   </h2>
                 </div>
                 <button
                   type="button"
                   onClick={() => setPendingCreateCode(generateInviteCode())}
-                  className="text-xs font-semibold text-[#059669] hover:text-emerald-800 inline-flex items-center gap-1"
+                  className="text-xs font-semibold text-[#10B981] hover:text-emerald-300 inline-flex items-center gap-1"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>Gerar outro</span>
                 </button>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
-                <span className="text-xs text-slate-500">Código da Casa</span>
-                <span className="font-mono text-base font-extrabold tracking-wider text-slate-900">
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-700 flex items-center justify-between">
+                <span className="text-xs text-slate-400">Código da Casa</span>
+                <span className="font-mono text-base font-extrabold tracking-wider text-[#10B981]">
                   {pendingCreateCode}
                 </span>
               </div>
 
-              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-slate-700 leading-relaxed space-y-1">
-                <p className="font-semibold text-slate-900">
-                  PIN inicial padrão: <span className="font-mono">{DEFAULT_INITIAL_PIN}</span>
+              <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-xs text-slate-200 leading-relaxed space-y-1">
+                <p className="font-semibold text-white">
+                  PIN inicial padrão:{' '}
+                  <span className="font-mono text-[#10B981]">
+                    {DEFAULT_INITIAL_PIN}
+                  </span>
                 </p>
-                <p>
+                <p className="text-slate-300">
                   Ao entrar na nova casa, você definirá imediatamente o seu PIN pessoal de 4 dígitos para proteger sua privacidade.
                 </p>
               </div>
 
               {errorMsg && (
-                <p className="text-xs font-medium text-[#DC2626]">{errorMsg}</p>
+                <p className="text-xs font-medium text-red-400">{errorMsg}</p>
               )}
 
               <div className="flex items-center gap-2 pt-1">
@@ -218,14 +231,14 @@ export function HouseholdLoginScreen({
                     setPendingCreateCode(null);
                     setErrorMsg(null);
                   }}
-                  className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
+                  className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-700 bg-slate-950 text-slate-200 text-sm font-semibold hover:bg-slate-800"
                 >
                   Voltar
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="flex-[1.5] min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                  className="flex-[1.5] min-h-[46px] px-4 rounded-xl bg-[#10B981] text-slate-950 text-sm font-bold hover:bg-emerald-400 disabled:opacity-50"
                 >
                   {isSubmitting ? 'Criando...' : '+ Criar Nova Casa'}
                 </button>
@@ -237,7 +250,7 @@ export function HouseholdLoginScreen({
                 <div>
                   <label
                     htmlFor="login-invite-code"
-                    className="block text-xs font-semibold text-slate-700 mb-1"
+                    className="block text-xs font-semibold text-slate-200 mb-1"
                   >
                     Código da Casa *
                   </label>
@@ -250,14 +263,14 @@ export function HouseholdLoginScreen({
                       setInviteInput(e.target.value.toUpperCase())
                     }
                     placeholder="Ex.: CASA-X9K4M2"
-                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 font-mono text-sm uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-950 border border-slate-700 font-mono text-sm uppercase text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#10B981] focus:border-[#10B981]"
                   />
                 </div>
 
                 <div>
                   <label
                     htmlFor="login-house-pin"
-                    className="block text-xs font-semibold text-slate-700 mb-1"
+                    className="block text-xs font-semibold text-slate-200 mb-1"
                   >
                     PIN da Casa (4 dígitos) *
                   </label>
@@ -274,13 +287,13 @@ export function HouseholdLoginScreen({
                         setPinInput(sanitizePinInput(e.target.value))
                       }
                       placeholder="••••"
-                      className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-300 font-mono text-sm tracking-widest text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#10B981]"
+                      className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl bg-slate-950 border border-slate-700 font-mono text-sm tracking-widest text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#10B981] focus:border-[#10B981]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPin((prev) => !prev)}
                       aria-label={showPin ? 'Ocultar PIN' : 'Mostrar PIN'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-white"
                     >
                       {showPin ? (
                         <EyeOff className="w-4 h-4" />
@@ -289,9 +302,9 @@ export function HouseholdLoginScreen({
                       )}
                     </button>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1">
+                  <p className="text-[11px] text-slate-400 mt-1">
                     Para casas recém-criadas, use o PIN inicial padrão{' '}
-                    <span className="font-mono font-semibold text-slate-700">
+                    <span className="font-mono font-semibold text-[#10B981]">
                       {DEFAULT_INITIAL_PIN}
                     </span>
                     .
@@ -299,7 +312,7 @@ export function HouseholdLoginScreen({
                 </div>
 
                 {errorMsg && (
-                  <p className="text-xs font-medium text-[#DC2626]">
+                  <p className="text-xs font-medium text-red-400">
                     {errorMsg}
                   </p>
                 )}
@@ -307,13 +320,13 @@ export function HouseholdLoginScreen({
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-emerald-700 active:scale-[0.98] transition-all disabled:opacity-60"
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#10B981] text-slate-950 text-sm font-bold hover:bg-emerald-400 active:scale-[0.98] transition-all disabled:opacity-60"
                 >
                   {isSubmitting ? 'Validando acesso...' : 'Entrar na Casa'}
                 </button>
               </form>
 
-              <div className="pt-2 border-t border-slate-100 space-y-2">
+              <div className="pt-2 border-t border-slate-800 space-y-2">
                 <button
                   type="button"
                   disabled={isSubmitting}
@@ -321,16 +334,16 @@ export function HouseholdLoginScreen({
                     setErrorMsg(null);
                     setPendingCreateCode(generateInviteCode());
                   }}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-700 bg-slate-950 text-slate-100 text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-800"
                 >
-                  <Users className="w-4 h-4 text-[#059669]" />
+                  <Users className="w-4 h-4 text-[#10B981]" />
                   <span>+ Criar Nova Casa</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={onContinueLocal}
-                  className="w-full min-h-[38px] text-xs font-medium text-slate-500 hover:text-slate-800 transition-colors"
+                  className="w-full min-h-[38px] text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors"
                 >
                   Usar sem sincronização (modo local vazio)
                 </button>
@@ -339,18 +352,25 @@ export function HouseholdLoginScreen({
           )}
         </div>
 
-        {onOpenAdmin && (
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="min-h-[36px] px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-slate-700 inline-flex items-center gap-1.5 transition-colors"
-            >
-              <Shield className="w-3.5 h-3.5" />
-              <span>Admin</span>
-            </button>
-          </div>
-        )}
+        <div className="flex items-center justify-center gap-4 text-xs text-slate-400">
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#10B981]" />
+            <span>Dados isolados por casa</span>
+          </span>
+          {onOpenAdmin && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-400 hover:text-white inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Admin</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -8,7 +8,6 @@ import {
   PiggyBank,
   Plus,
   QrCode,
-  ShoppingBag,
   ShoppingCart,
   Trash2,
   X,
@@ -34,6 +33,7 @@ import {
   ConfirmDeletePayload,
   ConfirmDeleteSheet,
 } from '../components/ConfirmDeleteSheet';
+import { MascotEmptyState } from '../components/MascotEmptyState';
 import { PriceComparisonTag } from '../components/PriceComparisonTag';
 
 interface ShoppingListViewProps {
@@ -461,17 +461,13 @@ export function ShoppingListView({
 
       {/* Grouped list */}
       {grouped.length === 0 ? (
-        <div className="p-8 rounded-2xl bg-white border border-slate-200/80 text-center space-y-2.5">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-[#059669] flex items-center justify-center mx-auto">
-            <ShoppingBag className="w-6 h-6" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900">
-            Lista de compras vazia
-          </h3>
-          <p className="text-xs text-slate-500 max-w-sm mx-auto">
-            Todos os itens da sua despensa estão em dia. Você também pode escanear uma nota fiscal para atualizar preços e estoque.
-          </p>
-        </div>
+        <MascotEmptyState
+          title="Lista de compras vazia"
+          description="Todos os itens previstos estão em dia. Leia uma nota fiscal via QR Code, foto ou PDF para atualizar preços e estoque, ou adicione um item avulso."
+          onOpenScanner={onOpenScanner}
+          secondaryActionLabel="Adicionar item avulso"
+          onSecondaryAction={() => setShowAddForm(true)}
+        />
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
           {grouped.map((group) => (

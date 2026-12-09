@@ -14,11 +14,12 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.webmanifest',
         includeAssets: [
-          'icon.svg',
+          'coruja-mascote.png',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'pwa-splash-1024x1024.png',
         ],
         manifest: {
           id: '/',
@@ -26,8 +27,8 @@ export default defineConfig(() => {
           short_name: 'Repõe Aí',
           description:
             'Lista de compras inteligente, leitor de NFC-e, combustível e previsão automática de reposição da despensa.',
-          theme_color: '#059669',
-          background_color: '#059669',
+          theme_color: '#10B981',
+          background_color: '#0F172A',
           display: 'standalone',
           orientation: 'portrait',
           lang: 'pt-BR',
@@ -51,12 +52,6 @@ export default defineConfig(() => {
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
-            },
-            {
-              src: '/icon.svg',
-              sizes: 'any',
-              type: 'image/svg+xml',
-              purpose: 'any',
             },
           ],
         },

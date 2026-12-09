@@ -13,7 +13,12 @@ import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates
 import { getForecastPhrase, sortItemsByPriority } from '../utils/forecast';
 import { NotificationStatus } from '../utils/pantryNotifications';
 import { UrgentVehicleAlertItem } from '../utils/vehicles';
+import { MascotEmptyState } from '../components/MascotEmptyState';
 import { PantryAlertsCard } from '../components/PantryAlertsCard';
+import {
+  PremiumBillingCycle,
+  PremiumOfferCard,
+} from '../components/PremiumPlanModal';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface DashboardViewProps {
@@ -24,6 +29,7 @@ interface DashboardViewProps {
   onEnablePantryAlerts: () => void | Promise<void>;
   onTestPantryAlerts: () => void | Promise<void>;
   onOpenVehicles?: () => void;
+  onOpenPremium?: (cycle?: PremiumBillingCycle) => void;
   onMarkFinished: (itemId: string) => void;
   onOpenRestock: (item: PantryItem) => void;
   onSelectItem: (item: PantryItem) => void;
@@ -39,6 +45,7 @@ export function DashboardView({
   onEnablePantryAlerts,
   onTestPantryAlerts,
   onOpenVehicles,
+  onOpenPremium,
   onMarkFinished,
   onOpenRestock,
   onSelectItem,
@@ -218,16 +225,27 @@ export function DashboardView({
 
       {/* Prioritized cards */}
       {visibleItems.length === 0 ? (
-        <div className="p-8 rounded-2xl bg-white border border-slate-200/80 text-center space-y-2">
-          <p className="text-sm font-semibold text-slate-900">
-            Nenhum item nesta faixa no momento
-          </p>
-          <p className="text-xs text-slate-500">
-            {items.length === 0
-              ? 'Adicione itens à sua despensa para começar a prever reposições.'
-              : 'Tudo certo por aqui. Você pode limpar o filtro para visualizar toda a casa.'}
-          </p>
-        </div>
+        <MascotEmptyState
+          title={
+            items.length === 0
+              ? 'Nenhum item na despensa ainda'
+              : 'Nenhum item nesta faixa no momento'
+          }
+          description={
+            items.length === 0
+              ? 'Comece lendo uma nota fiscal via QR Code, foto ou PDF para preencher a despensa e prever reposições automaticamente.'
+              : 'Tudo certo por aqui. Limpe o filtro para ver toda a casa ou leia uma nota fiscal para atualizar seus itens.'
+          }
+          onOpenScanner={onOpenScanner}
+          secondaryActionLabel={
+            items.length === 0 ? 'Cadastrar item manual' : 'Ver todos os itens'
+          }
+          onSecondaryAction={
+            items.length === 0
+              ? onOpenNewItem
+              : () => setStatusFilter('all')
+          }
+        />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {visibleItems.map(({ item, forecast }) => {
@@ -345,6 +363,10 @@ export function DashboardView({
             );
           })}
         </div>
+      )}
+
+      {onOpenPremium && (
+        <PremiumOfferCard compact onOpenModal={onOpenPremium} />
       )}
     </div>
   );

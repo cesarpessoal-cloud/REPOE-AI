@@ -8,8 +8,8 @@
   "display": "standalone",
   "orientation": "portrait",
   "lang": "pt-BR",
-  "theme_color": "#059669",
-  "background_color": "#059669",
+  "theme_color": "#10B981",
+  "background_color": "#0F172A",
   "icons": [
     {
       "src": "/pwa-192x192.png",
@@ -28,12 +28,6 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
-    },
-    {
-      "src": "/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
     }
   ]
 }

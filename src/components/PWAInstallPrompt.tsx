@@ -6,7 +6,6 @@ import {
   MoreVertical,
   PlusSquare,
   Share,
-  Smartphone,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -37,18 +36,23 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
 
   return (
     <>
-      <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200/90 text-xs">
+      <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-900 border border-emerald-500/30 text-xs text-slate-100">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-lg bg-[#059669] text-white flex items-center justify-center shrink-0">
-            <Smartphone className="w-4 h-4" />
+          <span className="w-10 h-10 rounded-xl bg-slate-950 border border-emerald-500/30 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+            <img
+              src="/coruja-mascote.png"
+              alt="Mascote Repõe Aí"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-contain"
+            />
           </span>
           <div className="min-w-0">
-            <span className="block font-bold text-slate-900 truncate">
+            <span className="block font-bold text-white truncate">
               {isIOS
                 ? 'Adicione o Repõe Aí à Tela de Início'
                 : 'Use o Repõe Aí como aplicativo'}
             </span>
-            <span className="block text-[11px] text-emerald-800 truncate">
+            <span className="block text-[11px] text-emerald-300 truncate">
               {isIOS
                 ? 'No Safari, toque em Compartilhar e depois em Adicionar à Tela de Início.'
                 : 'Acesso rápido em tela cheia direto da tela inicial do celular ou PC.'}
@@ -60,7 +64,7 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
           <button
             type="button"
             onClick={handleInstallClick}
-            className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all whitespace-nowrap"
+            className="min-h-[38px] px-3 rounded-lg bg-[#10B981] text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 hover:bg-emerald-400 active:scale-[0.98] transition-all whitespace-nowrap"
           >
             {isIOS && !isInstallable ? (
               <Share className="w-3.5 h-3.5" />
@@ -74,7 +78,7 @@ export function PWAInstallBanner({ onInstalledToast }: PWAInstallControlsProps) 
             type="button"
             onClick={() => setDismissed(true)}
             aria-label="Ocultar aviso de instalação"
-            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-100 transition-colors"
+            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -148,27 +152,36 @@ export function PWAInstallModalCard({
 
   return (
     <>
-      <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Smartphone className="w-4 h-4 text-[#059669] shrink-0" />
-            <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-              Instalar App no Celular ou PC
+      <div className="p-3.5 rounded-2xl bg-slate-900 border border-emerald-500/30 text-slate-100 space-y-2.5">
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-10 h-10 rounded-xl bg-slate-950 border border-emerald-500/30 p-1 flex items-center justify-center shrink-0">
+              <img
+                src="/coruja-mascote.png"
+                alt="Mascote Repõe Aí"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain"
+              />
             </span>
+            <div className="min-w-0">
+              <span className="block text-xs sm:text-sm font-bold text-white truncate">
+                Instalar App no Celular ou PC
+              </span>
+              {isInstalled && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#10B981]">
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>Modo App ativo</span>
+                </span>
+              )}
+            </div>
           </div>
-          {isInstalled && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#059669] shrink-0">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Modo App ativo</span>
-            </span>
-          )}
         </div>
 
-        <p className="text-xs text-slate-600 leading-relaxed">
+        <p className="text-xs text-slate-300 leading-relaxed">
           {isInstalled
             ? 'O Repõe Aí já está rodando em modo aplicativo. Se precisar instalar em outro navegador ou dispositivo, veja o passo a passo abaixo.'
             : isInstallable
-            ? 'Instale o Repõe Aí na tela inicial para abrir em tela cheia, com ícone próprio e acesso rápido.'
+            ? 'Instale o Repõe Aí na tela inicial para abrir em tela cheia, com o ícone da coruja e acesso rápido.'
             : isIOS
             ? 'No iPhone ou iPad (Safari), adicione à Tela de Início para usar como aplicativo em tela cheia.'
             : 'Instale direto pelo navegador ("Instalar aplicativo" / "Adicionar à tela inicial") ou continue usando aqui na web.'}
@@ -177,7 +190,7 @@ export function PWAInstallModalCard({
         <button
           type="button"
           onClick={handleAction}
-          className="w-full min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-700 active:scale-[0.98] transition-all"
+          className="w-full min-h-[44px] px-4 rounded-xl bg-[#10B981] text-slate-950 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 hover:bg-emerald-400 active:scale-[0.98] transition-all"
         >
           {isIOS && !isInstallable ? (
             <Share className="w-4 h-4" />

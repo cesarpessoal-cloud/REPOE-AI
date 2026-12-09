@@ -10,6 +10,10 @@ import {
 import { BackupPayload, IgnoredItem } from '../types';
 import { formatShortDateBR, getTodayISO } from '../utils/dates';
 import { BottomSheet } from './BottomSheet';
+import {
+  PremiumBillingCycle,
+  PremiumOfferCard,
+} from './PremiumPlanModal';
 
 interface BackupModalProps {
   open: boolean;
@@ -20,6 +24,7 @@ interface BackupModalProps {
   onImport: (payload: BackupPayload) => void;
   onResetDemo: () => void;
   onOpenAdmin?: () => void;
+  onOpenPremium?: (cycle?: PremiumBillingCycle) => void;
 }
 
 export function BackupModal({
@@ -31,6 +36,7 @@ export function BackupModal({
   onImport,
   onResetDemo,
   onOpenAdmin,
+  onOpenPremium,
 }: BackupModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -86,6 +92,16 @@ export function BackupModal({
       subtitle="Gerencie itens ignorados e exporte ou importe dados em JSON"
     >
       <div className="space-y-4">
+        {onOpenPremium && (
+          <PremiumOfferCard
+            compact
+            onOpenModal={(cycle) => {
+              onClose();
+              onOpenPremium(cycle);
+            }}
+          />
+        )}
+
         {/* Ignored Items Management */}
         <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3">
           <div className="flex items-center justify-between gap-2">

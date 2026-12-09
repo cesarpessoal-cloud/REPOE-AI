@@ -14,6 +14,7 @@ import { canonicalizeCategory, normalizeCategoryKey } from '../utils/categories'
 import { formatQuantityBR, formatShortDateBR, getTodayISO } from '../utils/dates';
 import { calculateForecast, getForecastPhrase } from '../utils/forecast';
 import { formatCurrencyBR } from '../utils/pricing';
+import { MascotEmptyState } from '../components/MascotEmptyState';
 import { StatusIndicator } from '../components/StatusIndicator';
 
 interface PantryViewProps {
@@ -21,6 +22,7 @@ interface PantryViewProps {
   ignoredItems: IgnoredItem[];
   onSelectItem: (item: PantryItem) => void;
   onOpenNewItem: () => void;
+  onOpenScanner: () => void;
   onRestoreIgnoredItem: (ignoredId: string) => void;
 }
 
@@ -29,6 +31,7 @@ export function PantryView({
   ignoredItems,
   onSelectItem,
   onOpenNewItem,
+  onOpenScanner,
   onRestoreIgnoredItem,
 }: PantryViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -213,14 +216,32 @@ export function PantryView({
 
       {/* Item list */}
       {filteredItems.length === 0 ? (
-        <div className="p-8 rounded-2xl bg-white border border-slate-200/80 text-center space-y-2">
-          <p className="text-sm font-semibold text-slate-900">
-            Nenhum item encontrado
-          </p>
-          <p className="text-xs text-slate-500">
-            Tente outro termo de busca ou cadastre um novo item no botão acima.
-          </p>
-        </div>
+        <MascotEmptyState
+          title={
+            items.length === 0
+              ? 'Sua despensa ainda está vazia'
+              : 'Nenhum item encontrado com este filtro'
+          }
+          description={
+            items.length === 0
+              ? 'Escaneie sua primeira nota fiscal via QR Code, foto ou PDF para preencher a despensa e acompanhar a duração dos itens automaticamente.'
+              : 'Limpe a busca para ver todos os produtos cadastrados ou leia uma nova nota fiscal para atualizar seu estoque.'
+          }
+          onOpenScanner={onOpenScanner}
+          secondaryActionLabel={
+            searchQuery || selectedCategory !== 'Todas'
+              ? 'Limpar filtros'
+              : 'Cadastrar item manual'
+          }
+          onSecondaryAction={
+            searchQuery || selectedCategory !== 'Todas'
+              ? () => {
+                  setSearchQuery('');
+                  setSelectedCategory('Todas');
+                }
+              : onOpenNewItem
+          }
+        />
       ) : (
         <div className="bg-white rounded-2xl border border-slate-200/80 divide-y divide-slate-100 overflow-hidden md:grid md:grid-cols-2 md:divide-y-0 md:gap-px md:bg-slate-200/70">
           {filteredItems.map((item) => {

@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Cloud,
+  Crown,
   HardDrive,
   Home,
   KeyRound,
@@ -98,6 +99,10 @@ import { ForcePinChangeModal } from './components/ForcePinChangeModal';
 import { HouseholdLoginScreen } from './components/HouseholdLoginScreen';
 import { HouseholdSyncModal } from './components/HouseholdSyncModal';
 import { NfceScannerModal } from './components/NfceScannerModal';
+import {
+  PremiumBillingCycle,
+  PremiumPlanModal,
+} from './components/PremiumPlanModal';
 import { AdminMutationEvent, SuperAdminModal } from './components/SuperAdminModal';
 import {
   OfflineBanner,
@@ -538,6 +543,16 @@ export default function App() {
   const desktopSwitcherRef = useRef<HTMLDivElement>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [premiumOpen, setPremiumOpen] = useState(false);
+  const [premiumInitialCycle, setPremiumInitialCycle] =
+    useState<PremiumBillingCycle>('annual');
+  const openPremiumModal = useCallback(
+    (cycle: PremiumBillingCycle = 'annual') => {
+      setPremiumInitialCycle(cycle);
+      setPremiumOpen(true);
+    },
+    []
+  );
   const [focusedReceiptEntry, setFocusedReceiptEntry] =
     useState<ImportedReceiptEntry | null>(null);
   const [financesScope, setFinancesScope] = useState<string>(() =>
@@ -3987,6 +4002,14 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => openPremiumModal('annual')}
+                className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Crown className="w-3.5 h-3.5 text-[#10B981]" />
+                <span>Plano Premium</span>
+              </button>
               <PWAInstallHeaderButton
                 onInstalledToast={(msg) => showToast(msg)}
               />
@@ -4072,6 +4095,7 @@ export default function App() {
             onEnablePantryAlerts={handleEnablePantryAlerts}
             onTestPantryAlerts={handleTestPantryAlerts}
             onOpenVehicles={() => setActiveTab('combustivel')}
+            onOpenPremium={openPremiumModal}
             onMarkFinished={handleMarkFinished}
             onOpenRestock={(item) => setRestockTarget(item)}
             onSelectItem={(item) => setDetailTarget(item)}
@@ -4120,6 +4144,7 @@ export default function App() {
               setEditingItem(null);
               setFormOpen(true);
             }}
+            onOpenScanner={() => setScannerOpen(true)}
             onRestoreIgnoredItem={handleRestoreIgnoredItem}
           />
         )}
@@ -4184,6 +4209,7 @@ export default function App() {
             onClearFocusedReceipt={() => setFocusedReceiptEntry(null)}
             lastUpdatedBy={state.sync.lastUpdatedBy || state.sync.memberName}
             onSelectItem={(item) => setDetailTarget(item)}
+            onOpenScanner={() => setScannerOpen(true)}
             onSwitchLinkedHousehold={handleSwitchLinkedHousehold}
             onActiveHousePinInvalidated={invalidateHouseholdSession}
             onAddCasualExpense={handleAddCasualExpense}
@@ -4348,6 +4374,10 @@ export default function App() {
           setBackupOpen(false);
           setAdminOpen(true);
         }}
+        onOpenPremium={(cycle) => {
+          setBackupOpen(false);
+          openPremiumModal(cycle);
+        }}
       />
 
       <HouseholdSyncModal
@@ -4396,6 +4426,13 @@ export default function App() {
         onClose={() => setAdminOpen(false)}
         activeHouseholdId={state.sync.householdId}
         onHouseholdMutated={handleAdminHouseholdMutated}
+      />
+
+      <PremiumPlanModal
+        open={premiumOpen}
+        initialCycle={premiumInitialCycle}
+        onClose={() => setPremiumOpen(false)}
+        onPlanSelected={(msg) => showToast(msg)}
       />
     </div>
   );

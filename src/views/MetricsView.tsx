@@ -77,6 +77,7 @@ import {
   ConfirmDeletePayload,
   ConfirmDeleteSheet,
 } from '../components/ConfirmDeleteSheet';
+import { MascotEmptyState } from '../components/MascotEmptyState';
 import { PriceComparisonTag } from '../components/PriceComparisonTag';
 import { StatusIndicator } from '../components/StatusIndicator';
 
@@ -101,6 +102,7 @@ interface MetricsViewProps {
   onClearFocusedReceipt?: () => void;
   lastUpdatedBy?: string | null;
   onSelectItem: (item: PantryItem) => void;
+  onOpenScanner?: () => void;
   onSwitchLinkedHousehold?: (house: LinkedHousehold) => void | Promise<void>;
   onActiveHousePinInvalidated?: (
     reason: string,
@@ -258,6 +260,7 @@ export function MetricsView({
   focusedReceiptEntry,
   onClearFocusedReceipt,
   onSelectItem,
+  onOpenScanner,
   onSwitchLinkedHousehold,
   onActiveHousePinInvalidated,
   onAddCasualExpense,
@@ -2247,8 +2250,25 @@ export function MetricsView({
           </div>
         </div>
 
+        {historyFilter === 'all' &&
+          purchaseGroups.length === 0 &&
+          filteredCasualExpenses.length === 0 &&
+          filteredExtraItems.length === 0 &&
+          onOpenScanner && (
+            <MascotEmptyState
+              title="Nenhum lançamento encontrado neste período"
+              description="Escaneie uma nota fiscal via QR Code, foto ou PDF para registrar compras, fretes, taxas e preços automaticamente."
+              onOpenScanner={onOpenScanner}
+            />
+          )}
+
         {/* Sub-section A: Individual Casual / Out-of-Routine Items (casual_expenses + extra_items) */}
-        {(historyFilter === 'all' || historyFilter === 'casual') && (
+        {((historyFilter === 'all' &&
+          (purchaseGroups.length > 0 ||
+            filteredCasualExpenses.length > 0 ||
+            filteredExtraItems.length > 0 ||
+            !onOpenScanner)) ||
+          historyFilter === 'casual') && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-100">
               <div className="flex items-center gap-2">
@@ -2265,9 +2285,17 @@ export function MetricsView({
 
             {filteredCasualExpenses.length === 0 &&
             filteredExtraItems.length === 0 ? (
-              <p className="text-xs text-slate-500 py-2">
-                Nenhum item avulso encontrado com os filtros atuais. Itens adicionados na Lista de Compras (como na categoria &ldquo;Outros&rdquo;) ou classificados como Avulso na nota fiscal aparecem aqui.
-              </p>
+              historyFilter === 'casual' && onOpenScanner ? (
+                <MascotEmptyState
+                  title="Nenhum lançamento avulso neste período"
+                  description="Leia um recibo ou nota fiscal via QR Code, foto ou PDF para lançar gastos avulsos, fretes ou taxas."
+                  onOpenScanner={onOpenScanner}
+                />
+              ) : (
+                <p className="text-xs text-slate-500 py-2">
+                  Nenhum item avulso encontrado com os filtros atuais. Itens adicionados na Lista de Compras (como na categoria &ldquo;Outros&rdquo;) ou classificados como Avulso na nota fiscal aparecem aqui.
+                </p>
+              )
             ) : (
               <ul className="divide-y divide-slate-100">
                 {/* Active extra_items from Lista de Compras (households.extra_items) */}
@@ -2479,7 +2507,12 @@ export function MetricsView({
         )}
 
         {/* Sub-section B: Confirmed Purchases / Receipts / Fuelings */}
-        {(historyFilter === 'all' || historyFilter === 'receipts') && (
+        {((historyFilter === 'all' &&
+          (purchaseGroups.length > 0 ||
+            filteredCasualExpenses.length > 0 ||
+            filteredExtraItems.length > 0 ||
+            !onOpenScanner)) ||
+          historyFilter === 'receipts') && (
           <div className="space-y-3 pt-2 border-t border-slate-100">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">
@@ -2510,9 +2543,17 @@ export function MetricsView({
             )}
 
             {purchaseGroups.length === 0 ? (
-              <p className="text-xs text-slate-500 py-2">
-                Nenhuma compra confirmada ou abastecimento registrado neste período.
-              </p>
+              historyFilter === 'receipts' && onOpenScanner ? (
+                <MascotEmptyState
+                  title="Nenhuma compra ou nota registrada"
+                  description="Escaneie o QR Code, tire foto ou envie o PDF de uma nota fiscal para registrar seus gastos automaticamente."
+                  onOpenScanner={onOpenScanner}
+                />
+              ) : (
+                <p className="text-xs text-slate-500 py-2">
+                  Nenhuma compra confirmada ou abastecimento registrado neste período.
+                </p>
+              )
             ) : (
               <div className="divide-y divide-slate-200/80 border border-slate-200/80 rounded-xl overflow-hidden">
                 {purchaseGroups.map((group, idx) => {
