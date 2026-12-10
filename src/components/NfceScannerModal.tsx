@@ -67,7 +67,9 @@ import {
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
 import {
-  classifyCameraErrorMessage,
+  classifyCameraError,
+  cleanupHtml5QrcodeInstance,
+  isLiveCameraSupported,
   startHtml5QrcodeWithFallback,
 } from '../utils/cameraScanner';
 import { matchVehicleFromHints } from '../utils/vehicles';
@@ -152,8 +154,13 @@ export function NfceScannerModal({
   const [rewardedUnlockNotice, setRewardedUnlockNotice] = useState<
     string | null
   >(null);
+  const [cameraStatus, setCameraStatus] = useState<
+    'idle' | 'starting' | 'active' | 'error'
+  >('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [cameraRetryKey, setCameraRetryKey] = useState(0);
+  const [cameraErrorReason, setCameraErrorReason] = useState<string | null>(
+    null
+  );
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
   const [sessionCategories, setSessionCategories] = useState<string[]>([]);
@@ -171,6 +178,8 @@ export function NfceScannerModal({
     useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const scannerContainerRef = useRef<HTMLDivElement | null>(null);
+  const cameraSessionEpochRef = useRef(0);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const photoAbortRef = useRef<AbortController | null>(null);
@@ -205,18 +214,10 @@ export function NfceScannerModal({
   };
 
   const stopCamera = async () => {
+    cameraSessionEpochRef.current += 1;
     const activeScanner = scannerRef.current;
     scannerRef.current = null;
-    if (activeScanner) {
-      try {
-        if (activeScanner.isScanning) {
-          await activeScanner.stop();
-        }
-        activeScanner.clear();
-      } catch {
-        // Ignore cleanup error if scanner wasn't running
-      }
-    }
+    await cleanupHtml5QrcodeInstance(activeScanner);
   };
 
   useEffect(() => {
@@ -226,7 +227,9 @@ export function NfceScannerModal({
       void stopCamera();
       setStep('capture');
       setDraft(null);
+      setCameraStatus('idle');
       setCameraError(null);
+      setCameraErrorReason(null);
       setPhotoError(null);
       setLastPhotoFile(null);
       setLastAiPartial(null);
@@ -419,85 +422,129 @@ export function NfceScannerModal({
   useEffect(() => {
     if (!open || step !== 'capture' || captureMode !== 'camera') {
       void stopCamera();
+      setCameraStatus('idle');
+      setCameraError(null);
+      setCameraErrorReason(null);
+    }
+  }, [open, step, captureMode]);
+
+  const handleStartLiveCamera = async () => {
+    if (!open || step !== 'capture' || captureMode !== 'camera') return;
+
+    const containerEl =
+      scannerContainerRef.current ??
+      document.getElementById(scannerContainerId);
+    if (
+      !containerEl ||
+      !containerEl.isConnected ||
+      containerEl.clientWidth === 0
+    ) {
+      setCameraStatus('error');
+      setCameraError(
+        'O container do leitor ao vivo ainda não está pronto na tela. Toque em "Tentar câmera novamente" ou use a câmera nativa.'
+      );
+      setCameraErrorReason(
+        !containerEl
+          ? `Elemento #${scannerContainerId} ausente no DOM`
+          : !containerEl.isConnected
+          ? `Elemento #${scannerContainerId} desconectado do DOM`
+          : `Container #${scannerContainerId} com largura 0`
+      );
       return;
     }
 
-    let cancelled = false;
-    let hasDecoded = false;
+    if (scannerRef.current) {
+      await stopCamera();
+    }
+
+    const sessionEpoch = cameraSessionEpochRef.current + 1;
+    cameraSessionEpochRef.current = sessionEpoch;
+    const isStale = () => cameraSessionEpochRef.current !== sessionEpoch;
+
     setCameraError(null);
+    setCameraErrorReason(null);
+    setCameraStatus('starting');
 
-    const startCamera = async () => {
-      try {
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        if (cancelled) return;
+    let hasDecoded = false;
+    let scanner: Html5Qrcode | null = null;
 
-        await stopCamera();
-        if (cancelled) return;
+    try {
+      scanner = new Html5Qrcode(scannerContainerId, {
+        verbose: false,
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.QR_CODE,
+          Html5QrcodeSupportedFormats.CODE_128,
+          Html5QrcodeSupportedFormats.ITF,
+          Html5QrcodeSupportedFormats.CODE_39,
+          Html5QrcodeSupportedFormats.EAN_13,
+        ],
+        useBarCodeDetectorIfSupported: true,
+      });
+      scannerRef.current = scanner;
 
-        const scanner = new Html5Qrcode(scannerContainerId, {
-          verbose: false,
-          formatsToSupport: [
-            Html5QrcodeSupportedFormats.QR_CODE,
-            Html5QrcodeSupportedFormats.CODE_128,
-            Html5QrcodeSupportedFormats.ITF,
-            Html5QrcodeSupportedFormats.CODE_39,
-            Html5QrcodeSupportedFormats.EAN_13,
-          ],
-          useBarCodeDetectorIfSupported: true,
-        });
-        scannerRef.current = scanner;
+      await startHtml5QrcodeWithFallback({
+        scanner,
+        containerId: scannerContainerId,
+        config: {
+          fps: 12,
+          qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
+            width: Math.max(
+              210,
+              Math.min(340, Math.floor(viewfinderWidth * 0.9))
+            ),
+            height: Math.max(
+              130,
+              Math.min(220, Math.floor(viewfinderHeight * 0.62))
+            ),
+          }),
+        },
+        isCancelled: isStale,
+        onSuccess: async (decodedText) => {
+          if (isStale() || hasDecoded) return;
+          hasDecoded = true;
+          await stopCamera();
+          setCameraStatus('idle');
+          setUrlInput(decodedText);
+          await runConsultUrlWithDeps(decodedText, latestCameraDepsRef.current);
+        },
+        onError: () => {
+          // Frame scan miss ignored
+        },
+      });
 
-        await startHtml5QrcodeWithFallback({
-          scanner,
-          config: {
-            fps: 12,
-            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
-              width: Math.max(210, Math.min(340, Math.floor(viewfinderWidth * 0.9))),
-              height: Math.max(130, Math.min(220, Math.floor(viewfinderHeight * 0.62))),
-            }),
-          },
-          isCancelled: () => cancelled,
-          onSuccess: async (decodedText) => {
-            if (cancelled || hasDecoded) return;
-            hasDecoded = true;
-            await stopCamera();
-            if (cancelled) return;
-            setUrlInput(decodedText);
-            await runConsultUrlWithDeps(decodedText, latestCameraDepsRef.current);
-          },
-          onError: () => {
-            // Frame scan miss ignored
-          },
-        });
-
-        if (cancelled) {
-          try {
-            if (scanner.isScanning) {
-              await scanner.stop();
-            }
-            scanner.clear();
-          } catch {
-            // Ignore cleanup error on late cancellation
-          }
-          if (scannerRef.current === scanner) {
-            scannerRef.current = null;
-          }
+      if (isStale()) {
+        await cleanupHtml5QrcodeInstance(scanner);
+        if (scannerRef.current === scanner) {
+          scannerRef.current = null;
         }
-      } catch (err) {
-        await stopCamera();
-        if (!cancelled) {
-          setCameraError(classifyCameraErrorMessage(err));
+        return;
+      }
+
+      setCameraStatus('active');
+    } catch (err) {
+      if (scanner) {
+        await cleanupHtml5QrcodeInstance(scanner);
+        if (scannerRef.current === scanner) {
+          scannerRef.current = null;
         }
       }
-    };
+      if (!isStale()) {
+        const classified = classifyCameraError(err);
+        setCameraStatus('error');
+        setCameraError(classified.message);
+        setCameraErrorReason(classified.reason);
+      }
+    }
+  };
 
-    void startCamera();
-
-    return () => {
-      cancelled = true;
-      void stopCamera();
-    };
-  }, [open, step, captureMode, cameraRetryKey]);
+  const handleOpenNativeCameraFromScanner = () => {
+    photoInputRef.current?.click();
+    void stopCamera();
+    setCameraStatus('idle');
+    setCameraError(null);
+    setCameraErrorReason(null);
+    setCaptureMode('photo');
+  };
 
   const handleSelectCaptureMode = (nextMode: CaptureMode) => {
     if (nextMode === captureMode) return;
@@ -1471,13 +1518,17 @@ export function NfceScannerModal({
 
           {captureMode === 'camera' ? (
             <div className="space-y-3">
-              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center relative">
-                <div id={scannerContainerId} className="w-full" />
+              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[240px] flex flex-col items-center justify-center relative">
+                <div
+                  id={scannerContainerId}
+                  ref={scannerContainerRef}
+                  className="w-full min-h-[240px]"
+                />
                 {isLoadingUrl && (
                   <div
                     role="status"
                     aria-live="polite"
-                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-10"
+                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-20"
                   >
                     <Loader2 className="w-8 h-8 animate-spin text-[#10B981]" />
                     <div className="space-y-1">
@@ -1492,7 +1543,7 @@ export function NfceScannerModal({
                       type="button"
                       onClick={() => {
                         cancelUrlRequest();
-                        setCameraRetryKey((k) => k + 1);
+                        void handleStartLiveCamera();
                       }}
                       className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:bg-slate-700"
                     >
@@ -1500,36 +1551,90 @@ export function NfceScannerModal({
                     </button>
                   </div>
                 )}
-                {cameraError && !isLoadingUrl && (
-                  <div className="p-5 text-center space-y-3">
-                    <Barcode className="w-8 h-8 text-slate-400 mx-auto" />
-                    <p className="text-xs text-slate-200 leading-relaxed">
-                      {cameraError}
-                    </p>
+
+                {!isLoadingUrl && cameraStatus === 'idle' && (
+                  <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center justify-center p-5 text-center space-y-3 z-10">
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-[#10B981] flex items-center justify-center">
+                      <QrCode className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1 max-w-xs">
+                      <p className="text-sm font-bold text-white">
+                        Leitor ao vivo de QR Code / Barras
+                      </p>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {isLiveCameraSupported()
+                          ? 'Toque para iniciar a câmera ao vivo ou tire uma foto direta do código pela câmera nativa.'
+                          : 'Este navegador embutido / WebView não expõe vídeo ao vivo (getUserMedia indisponível). Tire foto pela câmera nativa.'}
+                      </p>
+                    </div>
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          setCameraError(null);
-                          setCameraRetryKey((k) => k + 1);
-                        }}
-                        className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                        onClick={() => void handleStartLiveCamera()}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>Ativar câmera ao vivo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenNativeCameraFromScanner}
+                        className="min-h-[42px] px-3.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                      >
+                        <Camera className="w-4 h-4 text-[#10B981]" />
+                        <span>Tirar foto (câmera nativa)</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {!isLoadingUrl && cameraStatus === 'starting' && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="absolute inset-0 bg-slate-950/80 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-2.5 z-10"
+                  >
+                    <Loader2 className="w-7 h-7 animate-spin text-[#10B981]" />
+                    <p className="text-xs font-semibold text-white">
+                      Abrindo câmera ao vivo...
+                    </p>
+                  </div>
+                )}
+
+                {!isLoadingUrl && cameraStatus === 'error' && cameraError && (
+                  <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center p-4 sm:p-5 text-center space-y-3 z-10 overflow-y-auto">
+                    <Barcode className="w-7 h-7 text-amber-400 shrink-0" />
+                    <div className="space-y-1.5 max-w-sm">
+                      <p className="text-xs text-slate-100 leading-relaxed font-medium">
+                        {cameraError}
+                      </p>
+                      {cameraErrorReason && (
+                        <p className="text-[11px] font-mono text-amber-300/90 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 break-words">
+                          Motivo real: {cameraErrorReason}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={handleOpenNativeCameraFromScanner}
+                        className="min-h-[40px] px-3.5 rounded-lg bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Tirar foto pela câmera nativa</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleStartLiveCamera()}
+                        className="min-h-[40px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                         <span>Tentar câmera novamente</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleSelectCaptureMode('photo')}
-                        className="min-h-[38px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
-                      >
-                        <Camera className="w-3.5 h-3.5" />
-                        <span>Usar Foto / PDF</span>
-                      </button>
-                      <button
-                        type="button"
                         onClick={() => handleSelectCaptureMode('url')}
-                        className="min-h-[38px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                        className="min-h-[40px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
                       >
                         <Link2 className="w-3.5 h-3.5" />
                         <span>Colar URL / Chave</span>
@@ -1538,6 +1643,30 @@ export function NfceScannerModal({
                   </div>
                 )}
               </div>
+
+              {cameraStatus === 'active' && !isLoadingUrl && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenNativeCameraFromScanner}
+                    className="flex-1 min-h-[38px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-[#059669] text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-100"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Tirar foto pela câmera nativa</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void stopCamera();
+                      setCameraStatus('idle');
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                  >
+                    Parar câmera
+                  </button>
+                </div>
+              )}
+
               <p className="text-xs text-slate-500 text-center">
                 Aponte a câmera para o QR Code (NFC-e) ou código de barras de 44 dígitos (DANFE / NF-e).
               </p>

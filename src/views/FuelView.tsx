@@ -48,7 +48,9 @@ import {
   sanitizeAiErrorMessage,
 } from '../utils/nfce';
 import {
-  classifyCameraErrorMessage,
+  classifyCameraError,
+  cleanupHtml5QrcodeInstance,
+  isLiveCameraSupported,
   startHtml5QrcodeWithFallback,
 } from '../utils/cameraScanner';
 import {
@@ -373,13 +375,20 @@ export function FuelView({
     accessKey?: string | null;
     sourceUrl?: string | null;
   } | null>(null);
+  const [fuelCameraStatus, setFuelCameraStatus] = useState<
+    'idle' | 'starting' | 'active' | 'error'
+  >('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [fuelCameraRetryKey, setFuelCameraRetryKey] = useState(0);
+  const [fuelCameraErrorReason, setFuelCameraErrorReason] = useState<
+    string | null
+  >(null);
   const [fuelPhotoRetryMessage, setFuelPhotoRetryMessage] = useState<string | null>(
     null
   );
 
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
+  const qrContainerRef = useRef<HTMLDivElement | null>(null);
+  const fuelCameraEpochRef = useRef(0);
   const fuelPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const fuelGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const fuelUrlAbortRef = useRef<AbortController | null>(null);
@@ -408,18 +417,10 @@ export function FuelView({
   };
 
   const stopFuelQrCamera = async () => {
+    fuelCameraEpochRef.current += 1;
     const activeScanner = qrScannerRef.current;
     qrScannerRef.current = null;
-    if (activeScanner) {
-      try {
-        if (activeScanner.isScanning) {
-          await activeScanner.stop();
-        }
-        activeScanner.clear();
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    await cleanupHtml5QrcodeInstance(activeScanner);
   };
 
   useEffect(() => {
@@ -439,89 +440,129 @@ export function FuelView({
       void stopFuelQrCamera();
       setScanStatusMsg(null);
       setDuplicateFuelEntry(null);
+      setFuelCameraStatus('idle');
       setCameraError(null);
+      setFuelCameraErrorReason(null);
     }
   }, [fuelScannerOpen]);
 
   useEffect(() => {
     if (!fuelScannerOpen || scanMode !== 'camera') {
       void stopFuelQrCamera();
+      setFuelCameraStatus('idle');
+      setCameraError(null);
+      setFuelCameraErrorReason(null);
+    }
+  }, [fuelScannerOpen, scanMode]);
+
+  const handleStartFuelLiveCamera = async () => {
+    if (!fuelScannerOpen || scanMode !== 'camera') return;
+
+    const containerEl =
+      qrContainerRef.current ?? document.getElementById(qrReaderId);
+    if (
+      !containerEl ||
+      !containerEl.isConnected ||
+      containerEl.clientWidth === 0
+    ) {
+      setFuelCameraStatus('error');
+      setCameraError(
+        'O container do leitor ao vivo ainda não está pronto na tela. Toque em "Tentar câmera novamente" ou use a câmera nativa.'
+      );
+      setFuelCameraErrorReason(
+        !containerEl
+          ? `Elemento #${qrReaderId} ausente no DOM`
+          : !containerEl.isConnected
+          ? `Elemento #${qrReaderId} desconectado do DOM`
+          : `Container #${qrReaderId} com largura 0`
+      );
       return;
     }
 
-    let cancelled = false;
-    let hasDecoded = false;
+    if (qrScannerRef.current) {
+      await stopFuelQrCamera();
+    }
+
+    const sessionEpoch = fuelCameraEpochRef.current + 1;
+    fuelCameraEpochRef.current = sessionEpoch;
+    const isStale = () => fuelCameraEpochRef.current !== sessionEpoch;
+
     setCameraError(null);
+    setFuelCameraErrorReason(null);
+    setFuelCameraStatus('starting');
 
-    const start = async () => {
-      try {
-        await new Promise((r) => setTimeout(r, 120));
-        if (cancelled) return;
-        await stopFuelQrCamera();
-        if (cancelled) return;
+    let hasDecoded = false;
+    let scanner: Html5Qrcode | null = null;
 
-        const scanner = new Html5Qrcode(qrReaderId, {
-          formatsToSupport: [
-            Html5QrcodeSupportedFormats.QR_CODE,
-            Html5QrcodeSupportedFormats.CODE_128,
-            Html5QrcodeSupportedFormats.ITF,
-            Html5QrcodeSupportedFormats.CODE_39,
-            Html5QrcodeSupportedFormats.EAN_13,
-          ],
-          useBarCodeDetectorIfSupported: true,
-          verbose: false,
-        });
-        qrScannerRef.current = scanner;
+    try {
+      scanner = new Html5Qrcode(qrReaderId, {
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.QR_CODE,
+          Html5QrcodeSupportedFormats.CODE_128,
+          Html5QrcodeSupportedFormats.ITF,
+          Html5QrcodeSupportedFormats.CODE_39,
+          Html5QrcodeSupportedFormats.EAN_13,
+        ],
+        useBarCodeDetectorIfSupported: true,
+        verbose: false,
+      });
+      qrScannerRef.current = scanner;
 
-        await startHtml5QrcodeWithFallback({
-          scanner,
-          config: {
-            fps: 12,
-            qrbox: (viewfinderWidth, viewfinderHeight) => ({
-              width: Math.min(Math.round(viewfinderWidth * 0.88), 340),
-              height: Math.min(Math.round(viewfinderHeight * 0.56), 200),
-            }),
-          },
-          isCancelled: () => cancelled,
-          onSuccess: async (decoded) => {
-            if (cancelled || hasDecoded) return;
-            hasDecoded = true;
-            await stopFuelQrCamera();
-            if (cancelled) return;
-            setScanUrlInput(decoded);
-            await handleConsultFuelNfce(decoded);
-          },
-          onError: () => {},
-        });
+      await startHtml5QrcodeWithFallback({
+        scanner,
+        containerId: qrReaderId,
+        config: {
+          fps: 12,
+          qrbox: (viewfinderWidth, viewfinderHeight) => ({
+            width: Math.min(Math.round(viewfinderWidth * 0.88), 340),
+            height: Math.min(Math.round(viewfinderHeight * 0.56), 200),
+          }),
+        },
+        isCancelled: isStale,
+        onSuccess: async (decoded) => {
+          if (isStale() || hasDecoded) return;
+          hasDecoded = true;
+          await stopFuelQrCamera();
+          setFuelCameraStatus('idle');
+          setScanUrlInput(decoded);
+          await handleConsultFuelNfce(decoded);
+        },
+        onError: () => {},
+      });
 
-        if (cancelled) {
-          try {
-            if (scanner.isScanning) {
-              await scanner.stop();
-            }
-            scanner.clear();
-          } catch {
-            // Ignore late cleanup error
-          }
-          if (qrScannerRef.current === scanner) {
-            qrScannerRef.current = null;
-          }
+      if (isStale()) {
+        await cleanupHtml5QrcodeInstance(scanner);
+        if (qrScannerRef.current === scanner) {
+          qrScannerRef.current = null;
         }
-      } catch (err) {
-        await stopFuelQrCamera();
-        if (!cancelled) {
-          setCameraError(classifyCameraErrorMessage(err));
+        return;
+      }
+
+      setFuelCameraStatus('active');
+    } catch (err) {
+      if (scanner) {
+        await cleanupHtml5QrcodeInstance(scanner);
+        if (qrScannerRef.current === scanner) {
+          qrScannerRef.current = null;
         }
       }
-    };
+      if (!isStale()) {
+        const classified = classifyCameraError(err);
+        setFuelCameraStatus('error');
+        setCameraError(classified.message);
+        setFuelCameraErrorReason(classified.reason);
+      }
+    }
+  };
 
-    void start();
-
-    return () => {
-      cancelled = true;
-      void stopFuelQrCamera();
-    };
-  }, [fuelScannerOpen, scanMode, fuelCameraRetryKey]);
+  const handleOpenFuelNativeCameraFromScanner = () => {
+    fuelPhotoInputRef.current?.click();
+    void stopFuelQrCamera();
+    setFuelCameraStatus('idle');
+    setCameraError(null);
+    setFuelCameraErrorReason(null);
+    setScanMode('photo');
+  };
 
   const applyExtractedReceiptToForm = (parsed: {
     marketName: string;
@@ -2486,13 +2527,17 @@ export function FuelView({
 
           {scanMode === 'camera' ? (
             <div className="space-y-2.5">
-              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center relative">
-                <div id={qrReaderId} className="w-full" />
+              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[240px] flex flex-col items-center justify-center relative">
+                <div
+                  id={qrReaderId}
+                  ref={qrContainerRef}
+                  className="w-full min-h-[240px]"
+                />
                 {isScanningUrl && (
                   <div
                     role="status"
                     aria-live="polite"
-                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-10"
+                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-20"
                   >
                     <Loader2 className="w-8 h-8 animate-spin text-[#10B981]" />
                     <div className="space-y-1">
@@ -2507,7 +2552,7 @@ export function FuelView({
                       type="button"
                       onClick={() => {
                         cancelFuelUrlRequest();
-                        setFuelCameraRetryKey((k) => k + 1);
+                        void handleStartFuelLiveCamera();
                       }}
                       className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:bg-slate-700"
                     >
@@ -2515,35 +2560,124 @@ export function FuelView({
                     </button>
                   </div>
                 )}
-                {cameraError && !isScanningUrl && (
-                  <div className="p-5 text-center space-y-3">
-                    <p className="text-xs text-slate-200 leading-relaxed">
-                      {cameraError}
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-2">
+
+                {!isScanningUrl && fuelCameraStatus === 'idle' && (
+                  <div className="absolute inset-0 bg-slate-900/95 flex flex-col items-center justify-center p-5 text-center space-y-3 z-10">
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-[#10B981] flex items-center justify-center">
+                      <QrCode className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1 max-w-xs">
+                      <p className="text-sm font-bold text-white">
+                        Leitor ao vivo de QR Code / Barras
+                      </p>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {isLiveCameraSupported()
+                          ? 'Toque para iniciar a câmera ao vivo ou tire uma foto direta do cupom pela câmera nativa.'
+                          : 'Este navegador embutido / WebView não expõe vídeo ao vivo (getUserMedia indisponível). Tire foto pela câmera nativa.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          setCameraError(null);
-                          setFuelCameraRetryKey((k) => k + 1);
-                        }}
-                        className="min-h-[36px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                        onClick={() => void handleStartFuelLiveCamera()}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-emerald-700 active:scale-[0.98] transition-all"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Tentar câmera novamente</span>
+                        <Camera className="w-4 h-4" />
+                        <span>Ativar câmera ao vivo</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => setScanMode('photo')}
-                        className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                        onClick={handleOpenFuelNativeCameraFromScanner}
+                        className="min-h-[42px] px-3.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
                       >
-                        <Camera className="w-3.5 h-3.5" />
-                        <span>Foto / PDF</span>
+                        <Camera className="w-4 h-4 text-[#10B981]" />
+                        <span>Tirar foto (câmera nativa)</span>
                       </button>
                     </div>
                   </div>
                 )}
+
+                {!isScanningUrl && fuelCameraStatus === 'starting' && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="absolute inset-0 bg-slate-950/80 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-2.5 z-10"
+                  >
+                    <Loader2 className="w-7 h-7 animate-spin text-[#10B981]" />
+                    <p className="text-xs font-semibold text-white">
+                      Abrindo câmera ao vivo...
+                    </p>
+                  </div>
+                )}
+
+                {!isScanningUrl &&
+                  fuelCameraStatus === 'error' &&
+                  cameraError && (
+                    <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center p-4 sm:p-5 text-center space-y-3 z-10 overflow-y-auto">
+                      <Barcode className="w-7 h-7 text-amber-400 shrink-0" />
+                      <div className="space-y-1.5 max-w-sm">
+                        <p className="text-xs text-slate-100 leading-relaxed font-medium">
+                          {cameraError}
+                        </p>
+                        {fuelCameraErrorReason && (
+                          <p className="text-[11px] font-mono text-amber-300/90 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 break-words">
+                            Motivo real: {fuelCameraErrorReason}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={handleOpenFuelNativeCameraFromScanner}
+                          className="min-h-[40px] px-3.5 rounded-lg bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>Tirar foto pela câmera nativa</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleStartFuelLiveCamera()}
+                          className="min-h-[40px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Tentar câmera novamente</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setScanMode('url')}
+                          className="min-h-[40px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          <span>Colar URL / Chave</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
               </div>
+
+              {fuelCameraStatus === 'active' && !isScanningUrl && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenFuelNativeCameraFromScanner}
+                    className="flex-1 min-h-[38px] px-3 rounded-xl bg-emerald-50 border border-emerald-200 text-[#059669] text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-emerald-100"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Tirar foto pela câmera nativa</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void stopFuelQrCamera();
+                      setFuelCameraStatus('idle');
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-semibold hover:bg-slate-50"
+                  >
+                    Parar câmera
+                  </button>
+                </div>
+              )}
+
               <p className="text-[11px] text-slate-500 text-center">
                 Aponte para o QR Code da NFC-e ou para o código de barras (Code-128) de 44 dígitos da DANFE.
               </p>
