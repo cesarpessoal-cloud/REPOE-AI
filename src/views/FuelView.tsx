@@ -19,6 +19,7 @@ import {
   Plus,
   QrCode,
   ReceiptText,
+  RefreshCw,
   Trash2,
   Wallet,
   Wrench,
@@ -44,7 +45,12 @@ import {
   inferFuelTypeFromName,
   parseNfcePhotoWithGemini,
   parseNfceUrlWithFallback,
+  sanitizeAiErrorMessage,
 } from '../utils/nfce';
+import {
+  classifyCameraErrorMessage,
+  startHtml5QrcodeWithFallback,
+} from '../utils/cameraScanner';
 import {
   evaluateDocumentStatus,
   evaluateMaintenanceStatus,
@@ -368,51 +374,92 @@ export function FuelView({
     sourceUrl?: string | null;
   } | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [fuelCameraRetryKey, setFuelCameraRetryKey] = useState(0);
+  const [fuelPhotoRetryMessage, setFuelPhotoRetryMessage] = useState<string | null>(
+    null
+  );
 
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
   const fuelPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const fuelGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const fuelUrlAbortRef = useRef<AbortController | null>(null);
+  const fuelUrlEpochRef = useRef(0);
+  const fuelPhotoAbortRef = useRef<AbortController | null>(null);
+  const fuelPhotoEpochRef = useRef(0);
   const qrReaderId = 'repoe-ai-fuel-qr-reader';
 
+  const cancelFuelUrlRequest = () => {
+    fuelUrlEpochRef.current += 1;
+    if (fuelUrlAbortRef.current) {
+      fuelUrlAbortRef.current.abort();
+      fuelUrlAbortRef.current = null;
+    }
+    setIsScanningUrl(false);
+  };
+
+  const cancelFuelPhotoRequest = () => {
+    fuelPhotoEpochRef.current += 1;
+    if (fuelPhotoAbortRef.current) {
+      fuelPhotoAbortRef.current.abort();
+      fuelPhotoAbortRef.current = null;
+    }
+    setIsScanningPhoto(false);
+    setFuelPhotoRetryMessage(null);
+  };
+
   const stopFuelQrCamera = async () => {
-    if (qrScannerRef.current) {
+    const activeScanner = qrScannerRef.current;
+    qrScannerRef.current = null;
+    if (activeScanner) {
       try {
-        if (qrScannerRef.current.isScanning) {
-          await qrScannerRef.current.stop();
+        if (activeScanner.isScanning) {
+          await activeScanner.stop();
         }
-        qrScannerRef.current.clear();
+        activeScanner.clear();
       } catch {
         // Ignore cleanup errors
-      } finally {
-        qrScannerRef.current = null;
       }
     }
   };
 
   useEffect(() => {
+    return () => {
+      fuelUrlEpochRef.current += 1;
+      fuelPhotoEpochRef.current += 1;
+      fuelUrlAbortRef.current?.abort();
+      fuelPhotoAbortRef.current?.abort();
+      void stopFuelQrCamera();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!fuelScannerOpen) {
-      stopFuelQrCamera();
+      cancelFuelUrlRequest();
+      cancelFuelPhotoRequest();
+      void stopFuelQrCamera();
       setScanStatusMsg(null);
       setDuplicateFuelEntry(null);
       setCameraError(null);
-      setIsScanningUrl(false);
-      setIsScanningPhoto(false);
     }
   }, [fuelScannerOpen]);
 
   useEffect(() => {
     if (!fuelScannerOpen || scanMode !== 'camera') {
-      stopFuelQrCamera();
+      void stopFuelQrCamera();
       return;
     }
 
     let cancelled = false;
+    let hasDecoded = false;
     setCameraError(null);
 
     const start = async () => {
       try {
         await new Promise((r) => setTimeout(r, 120));
         if (cancelled) return;
+        await stopFuelQrCamera();
+        if (cancelled) return;
+
         const scanner = new Html5Qrcode(qrReaderId, {
           formatsToSupport: [
             Html5QrcodeSupportedFormats.QR_CODE,
@@ -425,39 +472,56 @@ export function FuelView({
           verbose: false,
         });
         qrScannerRef.current = scanner;
-        await scanner.start(
-          { facingMode: 'environment' },
-          {
+
+        await startHtml5QrcodeWithFallback({
+          scanner,
+          config: {
             fps: 12,
             qrbox: (viewfinderWidth, viewfinderHeight) => ({
               width: Math.min(Math.round(viewfinderWidth * 0.88), 340),
               height: Math.min(Math.round(viewfinderHeight * 0.56), 200),
             }),
           },
-          async (decoded) => {
-            if (cancelled) return;
+          isCancelled: () => cancelled,
+          onSuccess: async (decoded) => {
+            if (cancelled || hasDecoded) return;
+            hasDecoded = true;
             await stopFuelQrCamera();
+            if (cancelled) return;
             setScanUrlInput(decoded);
             await handleConsultFuelNfce(decoded);
           },
-          () => {}
-        );
-      } catch {
+          onError: () => {},
+        });
+
+        if (cancelled) {
+          try {
+            if (scanner.isScanning) {
+              await scanner.stop();
+            }
+            scanner.clear();
+          } catch {
+            // Ignore late cleanup error
+          }
+          if (qrScannerRef.current === scanner) {
+            qrScannerRef.current = null;
+          }
+        }
+      } catch (err) {
+        await stopFuelQrCamera();
         if (!cancelled) {
-          setCameraError(
-            'Câmera indisponível neste navegador. Cole a URL/chave de 44 dígitos ou envie foto ou PDF do cupom/DANFE.'
-          );
+          setCameraError(classifyCameraErrorMessage(err));
         }
       }
     };
 
-    start();
+    void start();
 
     return () => {
       cancelled = true;
-      stopFuelQrCamera();
+      void stopFuelQrCamera();
     };
-  }, [fuelScannerOpen, scanMode]);
+  }, [fuelScannerOpen, scanMode, fuelCameraRetryKey]);
 
   const applyExtractedReceiptToForm = (parsed: {
     marketName: string;
@@ -541,7 +605,7 @@ export function FuelView({
   };
 
   const handleConsultFuelNfce = async (rawInput: string) => {
-    const trimmed = rawInput.trim();
+    const trimmed = rawInput.replace(/[\r\n\t]+/g, ' ').trim();
     if (!trimmed) return;
     setScanStatusMsg(null);
     setDuplicateFuelEntry(null);
@@ -555,38 +619,61 @@ export function FuelView({
       return;
     }
 
+    cancelFuelUrlRequest();
+    const epoch = fuelUrlEpochRef.current + 1;
+    fuelUrlEpochRef.current = epoch;
+    const controller = new AbortController();
+    fuelUrlAbortRef.current = controller;
     setIsScanningUrl(true);
-    const draft = await parseNfceUrlWithFallback(trimmed, [], []);
-    setIsScanningUrl(false);
 
-    const dupAfterParse = findDuplicateReceipt(
-      {
-        rawInput: trimmed,
-        accessKey: draft.accessKey,
-        sourceUrl: draft.sourceUrl,
-      },
-      importedReceiptKeys
-    );
-    if (dupAfterParse) {
-      setDuplicateFuelEntry(dupAfterParse);
-      return;
-    }
+    try {
+      const draft = await parseNfceUrlWithFallback(trimmed, [], [], [], {
+        signal: controller.signal,
+      });
 
-    if (draft.items.length > 0) {
-      applyExtractedReceiptToForm(draft);
-    } else {
-      if (draft.marketName && draft.marketName !== 'Estabelecimento') {
-        setStationName(draft.marketName);
+      if (fuelUrlEpochRef.current !== epoch || draft.aborted) {
+        return;
       }
-      if (draft.date) setFormDate(draft.date);
-      const baseMsg =
-        draft.sourceNote ||
-        'Não foi possível ler os itens automaticamente do portal estadual.';
-      setScanStatusMsg(
-        draft.technicalError
-          ? `${baseMsg} (${draft.technicalError})`
-          : baseMsg
+
+      const dupAfterParse = findDuplicateReceipt(
+        {
+          rawInput: trimmed,
+          accessKey: draft.accessKey,
+          sourceUrl: draft.sourceUrl,
+        },
+        importedReceiptKeys
       );
+      if (dupAfterParse) {
+        setDuplicateFuelEntry(dupAfterParse);
+        return;
+      }
+
+      if (draft.items.length > 0) {
+        applyExtractedReceiptToForm(draft);
+      } else {
+        if (draft.marketName && draft.marketName !== 'Estabelecimento') {
+          setStationName(draft.marketName);
+        }
+        if (draft.date) setFormDate(draft.date);
+        setScanStatusMsg(
+          draft.sourceNote ||
+            'Não foi possível ler os itens automaticamente do portal estadual. Tente Foto / PDF (IA) ou preencha manualmente.'
+        );
+      }
+    } catch (err) {
+      if (fuelUrlEpochRef.current !== epoch) {
+        return;
+      }
+      setScanStatusMsg(
+        sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err))
+      );
+    } finally {
+      if (fuelUrlAbortRef.current === controller) {
+        fuelUrlAbortRef.current = null;
+      }
+      if (fuelUrlEpochRef.current === epoch) {
+        setIsScanningUrl(false);
+      }
     }
   };
 
@@ -597,43 +684,93 @@ export function FuelView({
     e.target.value = '';
     if (!file) return;
 
-    await stopFuelQrCamera();
-    setIsScanningPhoto(true);
-    setScanStatusMsg(null);
-    setDuplicateFuelEntry(null);
-    const { draft, error } = await parseNfcePhotoWithGemini(file, [], []);
-    setIsScanningPhoto(false);
-
-    const effectiveAccessKey =
-      draft.accessKey || extractNfceAccessKey(scanUrlInput);
-
-    const dupAfterAi = findDuplicateReceipt(
-      {
-        accessKey: effectiveAccessKey,
-        sourceUrl: draft.sourceUrl,
-      },
-      importedReceiptKeys
-    );
-    if (dupAfterAi) {
-      setDuplicateFuelEntry(dupAfterAi);
+    const isSupported =
+      file.type.startsWith('image/') ||
+      file.type === 'application/pdf' ||
+      /\.(jpe?g|png|webp|heic|heif|pdf)$/i.test(file.name);
+    if (!isSupported) {
+      setScanStatusMsg(
+        'Formato não suportado. Envie uma imagem (JPG, PNG, WEBP, HEIC) ou PDF da nota.'
+      );
       return;
     }
 
-    if (draft.items.length > 0) {
-      applyExtractedReceiptToForm({
-        ...draft,
-        accessKey: effectiveAccessKey,
-      });
-    } else {
-      const baseErr =
-        error ||
-        draft.sourceNote ||
-        'Não foi possível ler o cupom ou PDF. Tente uma imagem mais nítida ou outro arquivo.';
-      setScanStatusMsg(
-        draft.technicalError && !baseErr.includes(draft.technicalError)
-          ? `${baseErr} (${draft.technicalError})`
-          : baseErr
+    await stopFuelQrCamera();
+    cancelFuelPhotoRequest();
+    const epoch = fuelPhotoEpochRef.current + 1;
+    fuelPhotoEpochRef.current = epoch;
+    const controller = new AbortController();
+    fuelPhotoAbortRef.current = controller;
+
+    setIsScanningPhoto(true);
+    setFuelPhotoRetryMessage(null);
+    setScanStatusMsg(null);
+    setDuplicateFuelEntry(null);
+
+    try {
+      const { draft, error, aborted } = await parseNfcePhotoWithGemini(
+        file,
+        [],
+        [],
+        [],
+        {
+          signal: controller.signal,
+          onRetryStatus: (status) => {
+            if (fuelPhotoEpochRef.current === epoch) {
+              setFuelPhotoRetryMessage(status.message);
+            }
+          },
+        }
       );
+
+      if (fuelPhotoEpochRef.current !== epoch || aborted) {
+        return;
+      }
+
+      const effectiveAccessKey =
+        draft.accessKey || extractNfceAccessKey(scanUrlInput);
+
+      const dupAfterAi = findDuplicateReceipt(
+        {
+          accessKey: effectiveAccessKey,
+          sourceUrl: draft.sourceUrl,
+        },
+        importedReceiptKeys
+      );
+      if (dupAfterAi) {
+        setDuplicateFuelEntry(dupAfterAi);
+        return;
+      }
+
+      if (draft.items.length > 0) {
+        applyExtractedReceiptToForm({
+          ...draft,
+          accessKey: effectiveAccessKey,
+        });
+      } else {
+        setScanStatusMsg(
+          sanitizeAiErrorMessage(
+            error ||
+              draft.sourceNote ||
+              'Não foi possível ler o cupom ou PDF. Tente uma imagem mais nítida ou preencha manualmente.'
+          )
+        );
+      }
+    } catch (err) {
+      if (fuelPhotoEpochRef.current !== epoch) {
+        return;
+      }
+      setScanStatusMsg(
+        sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err))
+      );
+    } finally {
+      if (fuelPhotoAbortRef.current === controller) {
+        fuelPhotoAbortRef.current = null;
+      }
+      if (fuelPhotoEpochRef.current === epoch) {
+        setIsScanningPhoto(false);
+        setFuelPhotoRetryMessage(null);
+      }
     }
   };
 
@@ -2265,7 +2402,7 @@ export function FuelView({
         <input
           ref={fuelGalleryInputRef}
           type="file"
-          accept="image/*,application/pdf,.pdf"
+          accept="image/*,.heic,.heif,application/pdf,.pdf"
           onChange={handleFuelPhotoSelected}
           className="hidden"
         />
@@ -2299,7 +2436,11 @@ export function FuelView({
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100">
             <button
               type="button"
-              onClick={() => setScanMode('camera')}
+              onClick={() => {
+                cancelFuelUrlRequest();
+                cancelFuelPhotoRequest();
+                setScanMode('camera');
+              }}
               className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                 scanMode === 'camera'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -2311,7 +2452,11 @@ export function FuelView({
             </button>
             <button
               type="button"
-              onClick={() => setScanMode('url')}
+              onClick={() => {
+                cancelFuelUrlRequest();
+                cancelFuelPhotoRequest();
+                setScanMode('url');
+              }}
               className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                 scanMode === 'url'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -2323,7 +2468,11 @@ export function FuelView({
             </button>
             <button
               type="button"
-              onClick={() => setScanMode('photo')}
+              onClick={() => {
+                cancelFuelUrlRequest();
+                cancelFuelPhotoRequest();
+                setScanMode('photo');
+              }}
               className={`min-h-[42px] px-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
                 scanMode === 'photo'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -2337,12 +2486,62 @@ export function FuelView({
 
           {scanMode === 'camera' ? (
             <div className="space-y-2.5">
-              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center">
+              <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center relative">
                 <div id={qrReaderId} className="w-full" />
-                {cameraError && (
-                  <p className="p-5 text-xs text-slate-200 text-center leading-relaxed">
-                    {cameraError}
-                  </p>
+                {isScanningUrl && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-10"
+                  >
+                    <Loader2 className="w-8 h-8 animate-spin text-[#10B981]" />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-white">
+                        QR Code lido! Consultando nota...
+                      </p>
+                      <p className="text-xs text-slate-300">
+                        Extraindo dados do abastecimento na SEFAZ.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelFuelUrlRequest();
+                        setFuelCameraRetryKey((k) => k + 1);
+                      }}
+                      className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                    >
+                      Cancelar e ler outro código
+                    </button>
+                  </div>
+                )}
+                {cameraError && !isScanningUrl && (
+                  <div className="p-5 text-center space-y-3">
+                    <p className="text-xs text-slate-200 leading-relaxed">
+                      {cameraError}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCameraError(null);
+                          setFuelCameraRetryKey((k) => k + 1);
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Tentar câmera novamente</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScanMode('photo')}
+                        className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Foto / PDF</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
               <p className="text-[11px] text-slate-500 text-center">
@@ -2404,6 +2603,16 @@ export function FuelView({
                   ? 'Extraindo posto, litros, valor e odômetro com IA...'
                   : 'Tire foto do cupom do posto ou selecione uma imagem / arquivo PDF (DANFE ou recibo).'}
               </p>
+              {isScanningPhoto && fuelPhotoRetryMessage && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium inline-flex items-center justify-center gap-1.5 mx-auto"
+                >
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
+                  <span>{fuelPhotoRetryMessage}</span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"

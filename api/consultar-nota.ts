@@ -116,6 +116,7 @@ export function isAllowedSefazHost(hostname: string): boolean {
     'satsp',
     'portalsped',
     'set.',
+    'receita',
   ];
   return allowedFragments.some((frag) => host.includes(frag));
 }
@@ -612,7 +613,7 @@ async function fetchSafeSefazPage(
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
 
     try {
       const headers: Record<string, string> = {
@@ -668,6 +669,12 @@ async function fetchSafeSefazPage(
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
+  if (typeof res.setHeader === 'function') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+
   if (req.method === 'OPTIONS') {
     res.status(204).end?.();
     return;
@@ -691,7 +698,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     ? req.query?.chave[0]
     : req.query?.chave;
 
-  const rawInput =
+  const rawCandidate =
     typeof bodyObj.url === 'string'
       ? bodyObj.url.trim()
       : typeof bodyObj.accessKey === 'string'
@@ -703,6 +710,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       : typeof queryChave === 'string'
       ? queryChave.trim()
       : '';
+  const rawInput = rawCandidate.replace(/[\r\n\t]+/g, '').trim();
 
   if (!rawInput || rawInput.length > 2048) {
     res.status(400).json({
@@ -754,6 +762,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       });
       return;
     }
+  } else if (
+    !/^https?:\/\//i.test(targetUrlString) &&
+    /\.gov\.br(?:\/|$|\?)/i.test(targetUrlString)
+  ) {
+    targetUrlString = `https://${targetUrlString}`;
   }
 
   let parsedUrl: URL;

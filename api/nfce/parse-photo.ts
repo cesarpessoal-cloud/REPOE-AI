@@ -28,6 +28,7 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/webp',
   'image/heic',
+  'image/heif',
   'application/pdf',
 ]);
 
@@ -388,8 +389,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     if (!rawBase64 || !ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
       res.status(400).json({
         success: false,
+        code: 'INVALID_FILE_FORMAT',
+        retryable: false,
         message:
-          'Envie o texto extraído do PDF ou uma imagem comprimida (JPEG/PNG/WEBP) válida.',
+          'Envie o texto do PDF ou uma imagem válida (JPG, PNG, WEBP, HEIC ou PDF).',
       });
       return;
     }

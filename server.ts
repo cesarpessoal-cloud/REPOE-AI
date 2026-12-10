@@ -41,7 +41,9 @@ async function startServer() {
 
   app.post('/api/consultar-nota', smallJson, bridgeConsultarNota);
   app.get('/api/consultar-nota', bridgeConsultarNota);
+  app.options('/api/consultar-nota', bridgeConsultarNota);
   app.post('/api/nfce/parse', smallJson, bridgeConsultarNota);
+  app.options('/api/nfce/parse', bridgeConsultarNota);
   app.post('/api/nfce/parse-photo', photoJson, bridgeParsePhoto);
   app.options('/api/nfce/parse-photo', bridgeParsePhoto);
   app.post('/api/admin/verify', smallJson, bridgeAdminVerify);

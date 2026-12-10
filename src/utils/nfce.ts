@@ -618,123 +618,280 @@ export function findDuplicateReceipt(
   return null;
 }
 
+export function isNativeCapacitorRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean };
+  };
+  if (typeof w.Capacitor?.isNativePlatform === 'function') {
+    return Boolean(w.Capacitor.isNativePlatform());
+  }
+  return (
+    window.location.protocol === 'capacitor:' ||
+    window.location.protocol === 'file:'
+  );
+}
+
+export function resolveApiUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const envBase = (import.meta.env.VITE_API_BASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (envBase && /^https?:\/\//i.test(envBase)) {
+    return `${envBase}${normalizedPath}`;
+  }
+  return normalizedPath;
+}
+
+function looksLikeHtmlOrRawPayload(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[') ||
+    /^\s*(?:<!doctype|<html|<head|<body|<\?xml)/i.test(trimmed) ||
+    /"error"\s*:/i.test(trimmed) ||
+    /"code"\s*:\s*\d+/i.test(trimmed) ||
+    /"status"\s*:\s*"[A-Z_]+"/.test(trimmed) ||
+    /\bat\s+[A-Za-z0-9_.$]+\s*\(/.test(trimmed)
+  );
+}
+
+function sanitizeSefazErrorMessage(
+  raw: string | null | undefined,
+  status?: number | null
+): string {
+  const msg = (raw || '').trim();
+  const lower = msg.toLowerCase();
+
+  if (looksLikeHtmlOrRawPayload(msg)) {
+    if (isNativeCapacitorRuntime() && !import.meta.env.VITE_API_BASE_URL) {
+      return 'O app não conseguiu acessar o servidor de consulta de notas. Envie foto/PDF ou preencha os dados manualmente.';
+    }
+    return 'O portal da SEFAZ não respondeu corretamente agora. Tente novamente, envie foto/PDF ou preencha os dados manualmente.';
+  }
+
+  if (
+    status === 408 ||
+    status === 504 ||
+    lower.includes('timeout') ||
+    lower.includes('tempo limite') ||
+    lower.includes('abort')
+  ) {
+    return 'A consulta à SEFAZ demorou mais do que o esperado. Tente novamente ou use Foto / PDF (IA).';
+  }
+
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('network') ||
+    lower.includes('load failed') ||
+    lower.includes('econnreset')
+  ) {
+    return 'Falha de conexão ao consultar a nota. Verifique sua internet e tente novamente, ou use Foto / PDF (IA).';
+  }
+
+  if (status === 404) {
+    return 'Serviço de consulta indisponível no momento. Envie Foto / PDF (IA) ou preencha manualmente.';
+  }
+
+  if (status && status >= 500) {
+    return 'O portal da SEFAZ está instável no momento. Tente novamente em instantes ou envie Foto / PDF (IA).';
+  }
+
+  if (!msg) {
+    return 'Não foi possível ler os itens automaticamente pelo link. Tente novamente, envie Foto / PDF (IA) ou preencha manualmente.';
+  }
+
+  return msg;
+}
+
 export async function parseNfceUrlWithFallback(
   urlOrKey: string,
   pantryItems: PantryItem[],
   ignoredItems: IgnoredItem[],
-  existingCategories: string[] = []
-): Promise<NfceReceiptDraft> {
+  existingCategories: string[] = [],
+  options?: { signal?: AbortSignal }
+): Promise<NfceReceiptDraft & { aborted?: boolean }> {
   const todayISO = getTodayISO();
-  const inputAccessKey = extractNfceAccessKey(urlOrKey);
-  const normalizedUrl = normalizeNfceUrl(urlOrKey);
+  const cleanedInput = urlOrKey.replace(/[\r\n\t]+/g, ' ').trim();
+  const inputAccessKey = extractNfceAccessKey(cleanedInput);
+  const normalizedUrl = normalizeNfceUrl(cleanedInput);
+  const outerSignal = options?.signal;
 
-  try {
-    const resp = await fetch('/api/consultar-nota', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: urlOrKey }),
-    });
+  const makeEmptyUrlDraft = (
+    note: string,
+    extra?: Partial<NfceReceiptDraft> & { aborted?: boolean }
+  ): NfceReceiptDraft & { aborted?: boolean } => ({
+    marketName: 'Estabelecimento',
+    date: todayISO,
+    accessKey: inputAccessKey,
+    sourceUrl: normalizedUrl,
+    totalAmount: null,
+    sourceNote: note,
+    technicalError: null,
+    items: [],
+    ...extra,
+  });
 
-    const rawText = await resp.text();
-    let data: RawParsedNfceResponse;
-    try {
-      data = JSON.parse(rawText) as RawParsedNfceResponse;
-    } catch {
-      return {
-        marketName: 'Estabelecimento',
-        date: todayISO,
-        accessKey: inputAccessKey,
-        sourceUrl: normalizedUrl,
-        totalAmount: null,
-        sourceNote: 'O servidor retornou uma resposta inesperada ao consultar a nota.',
-        technicalError: `HTTP ${resp.status} ${resp.statusText || ''}: ${rawText.slice(0, 220)}`.trim(),
-        items: [],
-      };
+  if (outerSignal?.aborted) {
+    return makeEmptyUrlDraft('', { aborted: true });
+  }
+
+  const maxAttempts = 2;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (outerSignal?.aborted) {
+      return makeEmptyUrlDraft('', { aborted: true });
     }
 
-    if (data.success && Array.isArray(data.items) && data.items.length > 0) {
-      const marketLabel = data.marketName || 'Estabelecimento (NFC-e)';
-      const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
-        classifyReceiptLine(
-          it.name,
-          inferCategoryFromName(it.name, marketLabel, existingCategories),
-          it.quantity || 1,
-          it.unit || 'un',
-          it.unitPrice || 0,
-          pantryItems,
-          ignoredItems,
-          `nfce-line-${idx}-${Date.now()}`,
-          it.ean || it.code || null
-        )
-      );
+    const attemptController = new AbortController();
+    let timedOut = false;
+    const onOuterAbort = () => attemptController.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      attemptController.abort();
+    }, 22_000);
 
-      const reconciled = reconcileReceiptWithFeesAndTotal({
-        items: mappedItems,
-        existingCategories,
-        subtotalAmount: data.subtotalAmount ?? null,
-        deliveryFee: data.deliveryFee ?? null,
-        serviceFee: data.serviceFee ?? null,
-        otherFees: data.otherFees ?? null,
-        discountAmount: data.discountAmount ?? null,
-        totalAmount: data.totalAmount ?? null,
+    try {
+      const resp = await fetch(resolveApiUrl('/api/consultar-nota'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: cleanedInput }),
+        signal: attemptController.signal,
       });
 
+      window.clearTimeout(timeoutId);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+
+      if (outerSignal?.aborted) {
+        return makeEmptyUrlDraft('', { aborted: true });
+      }
+
+      const rawText = await resp.text();
+      let data: RawParsedNfceResponse | null = null;
+      try {
+        data = JSON.parse(rawText) as RawParsedNfceResponse;
+      } catch {
+        data = null;
+      }
+
+      if (!data) {
+        const isTransient =
+          attempt + 1 < maxAttempts &&
+          (resp.status === 502 || resp.status === 503 || resp.status === 504);
+        if (isTransient) {
+          const okWait = await waitWithAbort(900, outerSignal);
+          if (!okWait) return makeEmptyUrlDraft('', { aborted: true });
+          continue;
+        }
+
+        return makeEmptyUrlDraft(
+          sanitizeSefazErrorMessage(rawText, resp.status)
+        );
+      }
+
+      if (data.success && Array.isArray(data.items) && data.items.length > 0) {
+        const marketLabel = data.marketName || 'Estabelecimento (NFC-e)';
+        const mappedItems: NfceDraftItem[] = data.items.map((it, idx) =>
+          classifyReceiptLine(
+            it.name,
+            inferCategoryFromName(it.name, marketLabel, existingCategories),
+            it.quantity || 1,
+            it.unit || 'un',
+            it.unitPrice || 0,
+            pantryItems,
+            ignoredItems,
+            `nfce-line-${idx}-${Date.now()}`,
+            it.ean || it.code || null
+          )
+        );
+
+        const reconciled = reconcileReceiptWithFeesAndTotal({
+          items: mappedItems,
+          existingCategories,
+          subtotalAmount: data.subtotalAmount ?? null,
+          deliveryFee: data.deliveryFee ?? null,
+          serviceFee: data.serviceFee ?? null,
+          otherFees: data.otherFees ?? null,
+          discountAmount: data.discountAmount ?? null,
+          totalAmount: data.totalAmount ?? null,
+        });
+
+        return {
+          marketName: marketLabel,
+          date: data.date || todayISO,
+          accessKey: data.accessKey || inputAccessKey || null,
+          sourceUrl: normalizedUrl,
+          subtotalAmount: data.subtotalAmount ?? null,
+          deliveryFee: data.deliveryFee ?? null,
+          serviceFee: data.serviceFee ?? null,
+          otherFees: data.otherFees ?? null,
+          discountAmount: data.discountAmount ?? null,
+          totalAmount: data.totalAmount ?? null,
+          reconciliationNote: reconciled.reconciliationNote,
+          sourceNote:
+            'Itens extraídos diretamente do portal da SEFAZ. Confira antes de confirmar.',
+          technicalError: null,
+          items: reconciled.items,
+        };
+      }
+
+      const isTransientError =
+        attempt + 1 < maxAttempts &&
+        (resp.status === 502 || resp.status === 503 || resp.status === 504);
+      if (isTransientError) {
+        const okWait = await waitWithAbort(900, outerSignal);
+        if (!okWait) return makeEmptyUrlDraft('', { aborted: true });
+        continue;
+      }
+
       return {
-        marketName: marketLabel,
-        date: data.date || todayISO,
-        accessKey: data.accessKey || inputAccessKey || null,
+        marketName: data.partial?.marketName || 'Estabelecimento',
+        date: data.partial?.date || todayISO,
+        accessKey: data.partial?.accessKey || inputAccessKey || null,
         sourceUrl: normalizedUrl,
-        subtotalAmount: data.subtotalAmount ?? null,
-        deliveryFee: data.deliveryFee ?? null,
-        serviceFee: data.serviceFee ?? null,
-        otherFees: data.otherFees ?? null,
-        discountAmount: data.discountAmount ?? null,
-        totalAmount: data.totalAmount ?? null,
-        reconciliationNote: reconciled.reconciliationNote,
-        sourceNote:
-          'Itens extraídos diretamente do portal da SEFAZ. Confira antes de confirmar.',
+        subtotalAmount: data.partial?.subtotalAmount ?? null,
+        deliveryFee: data.partial?.deliveryFee ?? null,
+        serviceFee: data.partial?.serviceFee ?? null,
+        otherFees: data.partial?.otherFees ?? null,
+        discountAmount: data.partial?.discountAmount ?? null,
+        totalAmount: data.partial?.totalAmount ?? null,
+        sourceNote: sanitizeSefazErrorMessage(data.message, resp.status),
         technicalError: null,
-        items: reconciled.items,
+        items: [],
       };
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+
+      if (outerSignal?.aborted) {
+        return makeEmptyUrlDraft('', { aborted: true });
+      }
+
+      const rawErrMsg = err instanceof Error ? err.message : String(err);
+      const isTimeoutAbort =
+        timedOut || (err instanceof DOMException && err.name === 'AbortError');
+      const isNetworkErr =
+        err instanceof TypeError && /fetch|network|failed|load/i.test(rawErrMsg);
+
+      if (attempt + 1 < maxAttempts && (isTimeoutAbort || isNetworkErr)) {
+        const okWait = await waitWithAbort(900, outerSignal);
+        if (!okWait) return makeEmptyUrlDraft('', { aborted: true });
+        continue;
+      }
+
+      return makeEmptyUrlDraft(
+        isTimeoutAbort
+          ? 'A consulta à SEFAZ demorou mais do que o esperado. Tente novamente ou use Foto / PDF (IA).'
+          : sanitizeSefazErrorMessage(rawErrMsg)
+      );
     }
-
-    const technicalDetail =
-      data.technicalError ||
-      (!resp.ok
-        ? `HTTP ${resp.status} ${resp.statusText || ''}: ${data.message || 'Erro no servidor'}`.trim()
-        : data.message || null);
-
-    return {
-      marketName: data.partial?.marketName || 'Estabelecimento',
-      date: data.partial?.date || todayISO,
-      accessKey: data.partial?.accessKey || inputAccessKey || null,
-      sourceUrl: normalizedUrl,
-      subtotalAmount: data.partial?.subtotalAmount ?? null,
-      deliveryFee: data.partial?.deliveryFee ?? null,
-      serviceFee: data.partial?.serviceFee ?? null,
-      otherFees: data.partial?.otherFees ?? null,
-      discountAmount: data.partial?.discountAmount ?? null,
-      totalAmount: data.partial?.totalAmount ?? null,
-      sourceNote:
-        data.message ||
-        'Não foi possível ler os itens automaticamente do portal estadual.',
-      technicalError: technicalDetail,
-      items: [],
-    };
-  } catch (err) {
-    const technicalMsg =
-      err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    return {
-      marketName: 'Estabelecimento',
-      date: todayISO,
-      accessKey: inputAccessKey,
-      sourceUrl: normalizedUrl,
-      totalAmount: null,
-      sourceNote: 'Falha de conexão ao consultar /api/consultar-nota.',
-      technicalError: technicalMsg,
-      items: [],
-    };
   }
+
+  return makeEmptyUrlDraft(
+    'Não foi possível consultar a nota na SEFAZ agora. Tente novamente ou use Foto / PDF (IA).'
+  );
 }
 
 type PreparedReceiptPayload =
@@ -751,7 +908,8 @@ type PreparedReceiptPayload =
       sourceType: 'photo_canvas' | 'pdf_canvas';
     };
 
-const MAX_IMAGE_PAYLOAD_BYTES = 300 * 1024; // 300 KB target
+const MAX_IMAGE_PAYLOAD_BYTES = 320 * 1024; // 320 KB target
+const HARD_MAX_IMAGE_PAYLOAD_BYTES = 950 * 1024; // Hard safety cap well below serverless limits
 
 function estimateBase64Bytes(dataUrlOrBase64: string): number {
   const clean = dataUrlOrBase64.replace(/^data:[^;]+;base64,/i, '');
@@ -760,62 +918,124 @@ function estimateBase64Bytes(dataUrlOrBase64: string): number {
 
 function encodeCanvasToBoundedJpeg(
   canvas: HTMLCanvasElement,
-  initialQuality = 0.75
+  initialQuality = 0.78
 ): string {
-  const qualities = [initialQuality, 0.65, 0.55, 0.45];
+  const qualities = [initialQuality, 0.66, 0.54, 0.44];
   let best = canvas.toDataURL('image/jpeg', initialQuality);
-  if (estimateBase64Bytes(best) <= MAX_IMAGE_PAYLOAD_BYTES) {
+  let bestBytes = estimateBase64Bytes(best);
+  if (bestBytes <= MAX_IMAGE_PAYLOAD_BYTES) {
     return best;
   }
 
   for (let i = 1; i < qualities.length; i++) {
     const attempt = canvas.toDataURL('image/jpeg', qualities[i]);
-    best = attempt;
-    if (estimateBase64Bytes(attempt) <= MAX_IMAGE_PAYLOAD_BYTES) {
+    const bytes = estimateBase64Bytes(attempt);
+    if (bytes < bestBytes) {
+      best = attempt;
+      bestBytes = bytes;
+    }
+    if (bytes <= MAX_IMAGE_PAYLOAD_BYTES) {
       return attempt;
     }
   }
 
-  // If still above 300 KB (e.g. ultra-noisy 1280px photo), scale canvas down 75%
-  const scaledCanvas = document.createElement('canvas');
-  scaledCanvas.width = Math.max(400, Math.round(canvas.width * 0.75));
-  scaledCanvas.height = Math.max(400, Math.round(canvas.height * 0.75));
-  const sCtx = scaledCanvas.getContext('2d');
-  if (sCtx) {
+  // Progressive downscale for high-resolution / noisy mobile camera receipts
+  const scaleSteps = [0.78, 0.6, 0.46];
+  for (const scale of scaleSteps) {
+    const scaledCanvas = document.createElement('canvas');
+    scaledCanvas.width = Math.max(360, Math.round(canvas.width * scale));
+    scaledCanvas.height = Math.max(360, Math.round(canvas.height * scale));
+    const sCtx = scaledCanvas.getContext('2d');
+    if (!sCtx) continue;
+
     sCtx.fillStyle = '#FFFFFF';
     sCtx.fillRect(0, 0, scaledCanvas.width, scaledCanvas.height);
     sCtx.drawImage(canvas, 0, 0, scaledCanvas.width, scaledCanvas.height);
-    const smaller = scaledCanvas.toDataURL('image/jpeg', 0.68);
-    if (estimateBase64Bytes(smaller) < estimateBase64Bytes(best)) {
-      return smaller;
+
+    for (const q of [0.7, 0.58, 0.46]) {
+      const attempt = scaledCanvas.toDataURL('image/jpeg', q);
+      const bytes = estimateBase64Bytes(attempt);
+      if (bytes < bestBytes) {
+        best = attempt;
+        bestBytes = bytes;
+      }
+      if (bytes <= MAX_IMAGE_PAYLOAD_BYTES) {
+        return attempt;
+      }
     }
   }
 
   return best;
 }
 
-async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPayload> {
-  const objectUrl = URL.createObjectURL(file);
+function loadImageWithTimeout(src: string, timeoutMs = 15_000): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('IMAGE_DECODE_ERROR'));
+    }, timeoutMs);
 
-  const loadImage = (src: string) =>
-    new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('IMAGE_DECODE_ERROR'));
-      img.src = src;
-    });
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(new Error('IMAGE_DECODE_ERROR'));
+    };
+    img.src = src;
+  });
+}
+
+async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPayload> {
+  if (!file || file.size === 0) {
+    throw new Error('O arquivo de imagem selecionado está vazio.');
+  }
+
+  const maxDim = 1280;
+  let bitmap: ImageBitmap | null = null;
 
   try {
-    let img: HTMLImageElement;
-    try {
-      img = await loadImage(objectUrl);
-    } finally {
-      URL.revokeObjectURL(objectUrl);
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+    let drawable: CanvasImageSource | null = null;
+
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file);
+        sourceWidth = bitmap.width;
+        sourceHeight = bitmap.height;
+        drawable = bitmap;
+      } catch {
+        bitmap = null;
+      }
     }
 
-    const maxDim = 1280;
-    let width = img.naturalWidth || img.width;
-    let height = img.naturalHeight || img.height;
+    if (!drawable) {
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = await loadImageWithTimeout(objectUrl);
+        sourceWidth = img.naturalWidth || img.width;
+        sourceHeight = img.naturalHeight || img.height;
+        drawable = img;
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+
+    if (!sourceWidth || !sourceHeight) {
+      throw new Error('IMAGE_DECODE_ERROR');
+    }
+
+    let width = sourceWidth;
+    let height = sourceHeight;
     if (width > maxDim || height > maxDim) {
       if (width >= height) {
         height = Math.max(1, Math.round((height * maxDim) / width));
@@ -831,14 +1051,20 @@ async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPaylo
     canvas.height = Math.max(1, height);
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('Não foi possível preparar o canvas para comprimir a imagem.');
+      throw new Error('Não foi possível preparar a imagem para leitura automática.');
     }
 
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(drawable, 0, 0, canvas.width, canvas.height);
 
-    const compressed = encodeCanvasToBoundedJpeg(canvas, 0.75);
+    const compressed = encodeCanvasToBoundedJpeg(canvas, 0.78);
+    if (estimateBase64Bytes(compressed) > HARD_MAX_IMAGE_PAYLOAD_BYTES * 2) {
+      throw new Error(
+        'A imagem ficou grande demais mesmo após compressão. Tire uma foto mais próxima do cupom.'
+      );
+    }
+
     return {
       mode: 'image',
       imageBase64: compressed,
@@ -847,13 +1073,24 @@ async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPaylo
       sourceType: 'photo_canvas',
     };
   } catch (err) {
-    // Only fall back to raw data URL if small enough and decodable isn't available (e.g., HEIC)
     if (err instanceof Error && err.message === 'IMAGE_DECODE_ERROR') {
-      if (file.size <= 1_800_000) {
+      const mimeLower = (file.type || '').toLowerCase();
+      const allowedRawMime = new Set([
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+      ]);
+      if (
+        file.size <= HARD_MAX_IMAGE_PAYLOAD_BYTES &&
+        (!mimeLower || allowedRawMime.has(mimeLower))
+      ) {
         const rawDataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onerror = () =>
-            reject(new Error('Falha ao ler o arquivo da imagem selecionada.'));
+            reject(new Error('Falha ao ler a imagem selecionada. Tente novamente.'));
           reader.onload = () =>
             resolve(typeof reader.result === 'string' ? reader.result : '');
           reader.readAsDataURL(file);
@@ -862,17 +1099,21 @@ async function compressImageFileToJpeg(file: File): Promise<PreparedReceiptPaylo
           return {
             mode: 'image',
             imageBase64: rawDataUrl,
-            mimeType: file.type || 'image/jpeg',
+            mimeType: allowedRawMime.has(mimeLower) ? mimeLower : 'image/jpeg',
             isPdf: false,
             sourceType: 'photo_canvas',
           };
         }
       }
       throw new Error(
-        'Não foi possível decodificar esta imagem no navegador. Tente tirar a foto novamente ou usar JPG/PNG.'
+        'Não foi possível processar esta foto no aparelho. Tente tirar a foto novamente ou enviar em JPG/PNG.'
       );
     }
     throw err;
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
   }
 }
 
@@ -1010,15 +1251,7 @@ export interface ParseNfcePhotoOptions {
 }
 
 function looksLikeRawJson(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  return (
-    trimmed.startsWith('{') ||
-    trimmed.startsWith('[') ||
-    /"error"\s*:/i.test(trimmed) ||
-    /"code"\s*:\s*\d+/i.test(trimmed) ||
-    /"status"\s*:\s*"[A-Z_]+"/.test(trimmed)
-  );
+  return looksLikeHtmlOrRawPayload(text);
 }
 
 export function sanitizeAiErrorMessage(
@@ -1028,6 +1261,13 @@ export function sanitizeAiErrorMessage(
 ): string {
   const msg = (raw || '').trim();
   const lower = msg.toLowerCase();
+
+  if (/^\s*(?:<!doctype|<html|<head|<body)/i.test(msg)) {
+    if (isNativeCapacitorRuntime() && !import.meta.env.VITE_API_BASE_URL) {
+      return 'O leitor por IA não conseguiu alcançar o servidor neste aplicativo. Use URL / Chave ou preencha os dados manualmente.';
+    }
+    return 'O serviço de leitura por IA está temporariamente indisponível. Tente novamente em instantes ou preencha os dados manualmente.';
+  }
 
   if (
     code === 'MISSING_API_KEY' ||
@@ -1082,6 +1322,22 @@ export function sanitizeAiErrorMessage(
     lower.includes('deadline_exceeded')
   ) {
     return 'A leitura com IA demorou mais do que o esperado. Tente novamente ou preencha os dados manualmente.';
+  }
+
+  if (lower.includes('password') || lower.includes('encrypted')) {
+    return 'Este arquivo PDF está protegido por senha. Remova a senha ou envie uma foto/print da nota.';
+  }
+
+  if (lower.includes('invalid pdf') || lower.includes('corrupt')) {
+    return 'Não foi possível abrir este PDF. Verifique se o arquivo está completo ou envie uma foto da nota.';
+  }
+
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed')
+  ) {
+    return 'Falha de conexão ao enviar a foto para análise. Verifique sua internet e tente novamente.';
   }
 
   if (status === 404) {
@@ -1291,7 +1547,7 @@ export async function parseNfcePhotoWithGemini(
     }, 35_000);
 
     try {
-      const resp = await fetch('/api/nfce/parse-photo', {
+      const resp = await fetch(resolveApiUrl('/api/nfce/parse-photo'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
@@ -1314,7 +1570,9 @@ export async function parseNfcePhotoWithGemini(
       }
 
       if (!resp.ok || !data) {
+        const isHtmlFallback = /^\s*(?:<!doctype|<html|<head|<body)/i.test(rawText);
         const shouldRetry =
+          !isHtmlFallback &&
           retryIndex < maxRetries &&
           isRetryableAiFailure({
             status: resp.status,

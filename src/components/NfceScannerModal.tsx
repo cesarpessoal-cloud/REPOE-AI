@@ -66,6 +66,10 @@ import {
   sanitizeAiErrorMessage,
 } from '../utils/nfce';
 import { formatCurrencyBR } from '../utils/pricing';
+import {
+  classifyCameraErrorMessage,
+  startHtml5QrcodeWithFallback,
+} from '../utils/cameraScanner';
 import { matchVehicleFromHints } from '../utils/vehicles';
 import { BottomSheet } from './BottomSheet';
 import { PriceComparisonTag } from './PriceComparisonTag';
@@ -149,6 +153,7 @@ export function NfceScannerModal({
     string | null
   >(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraRetryKey, setCameraRetryKey] = useState(0);
   const [draft, setDraft] = useState<NfceReceiptDraft | null>(null);
   const [showAutoIgnored, setShowAutoIgnored] = useState(false);
   const [sessionCategories, setSessionCategories] = useState<string[]>([]);
@@ -170,6 +175,8 @@ export function NfceScannerModal({
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const photoAbortRef = useRef<AbortController | null>(null);
   const photoRequestEpochRef = useRef(0);
+  const urlAbortRef = useRef<AbortController | null>(null);
+  const urlRequestEpochRef = useRef(0);
   const scannerContainerId = 'repoe-ai-qr-reader';
 
   const mergedCategories = mergeAvailableCategories(
@@ -186,6 +193,15 @@ export function NfceScannerModal({
     }
     setIsLoadingPhoto(false);
     setPhotoRetryMessage(null);
+  };
+
+  const cancelUrlRequest = () => {
+    urlRequestEpochRef.current += 1;
+    if (urlAbortRef.current) {
+      urlAbortRef.current.abort();
+      urlAbortRef.current = null;
+    }
+    setIsLoadingUrl(false);
   };
 
   const stopCamera = async () => {
@@ -206,6 +222,7 @@ export function NfceScannerModal({
   useEffect(() => {
     if (!open) {
       cancelPhotoRetryAndRequest();
+      cancelUrlRequest();
       void stopCamera();
       setStep('capture');
       setDraft(null);
@@ -215,7 +232,6 @@ export function NfceScannerModal({
       setLastAiPartial(null);
       setManualEntryOpen(false);
       setManualFormError(null);
-      setIsLoadingUrl(false);
       setShowAutoIgnored(false);
       setSessionCategories([]);
       setCustomCatLineId(null);
@@ -261,9 +277,14 @@ export function NfceScannerModal({
   useEffect(() => {
     return () => {
       photoRequestEpochRef.current += 1;
+      urlRequestEpochRef.current += 1;
       if (photoAbortRef.current) {
         photoAbortRef.current.abort();
         photoAbortRef.current = null;
+      }
+      if (urlAbortRef.current) {
+        urlAbortRef.current.abort();
+        urlAbortRef.current = null;
       }
       void stopCamera();
     };
@@ -314,6 +335,87 @@ export function NfceScannerModal({
     applyVehicleInferenceForDraft,
   };
 
+  const runConsultUrlWithDeps = async (
+    rawUrl: string,
+    deps: {
+      pantryItems: PantryItem[];
+      ignoredItems: IgnoredItem[];
+      availableCategories: string[];
+      importedReceiptKeys: ImportedReceiptEntry[];
+      applyVehicleInferenceForDraft: (parsedDraft: NfceReceiptDraft) => void;
+    }
+  ) => {
+    const trimmed = rawUrl.replace(/[\r\n\t]+/g, ' ').trim();
+    if (!trimmed) return;
+    await stopCamera();
+    cancelUrlRequest();
+
+    const quickDuplicate = findDuplicateReceipt(
+      { rawInput: trimmed },
+      deps.importedReceiptKeys
+    );
+    if (quickDuplicate) {
+      setDraft({
+        marketName: quickDuplicate.marketName,
+        date: quickDuplicate.date,
+        accessKey: quickDuplicate.accessKey ?? null,
+        sourceUrl: quickDuplicate.normalizedUrl ?? null,
+        totalAmount: quickDuplicate.totalAmount,
+        items: [],
+      });
+      setStep('review');
+      return;
+    }
+
+    const epoch = urlRequestEpochRef.current + 1;
+    urlRequestEpochRef.current = epoch;
+    const controller = new AbortController();
+    urlAbortRef.current = controller;
+    setIsLoadingUrl(true);
+
+    try {
+      const parsed = await parseNfceUrlWithFallback(
+        trimmed,
+        deps.pantryItems,
+        deps.ignoredItems,
+        deps.availableCategories,
+        { signal: controller.signal }
+      );
+
+      if (urlRequestEpochRef.current !== epoch || parsed.aborted) {
+        return;
+      }
+
+      setDraft(parsed);
+      deps.applyVehicleInferenceForDraft(parsed);
+      setStep('review');
+    } catch (err) {
+      if (urlRequestEpochRef.current !== epoch) {
+        return;
+      }
+      setDraft({
+        marketName: 'Estabelecimento',
+        date: getTodayISO(),
+        accessKey: extractNfceAccessKey(trimmed),
+        sourceUrl: normalizeNfceUrl(trimmed),
+        totalAmount: null,
+        sourceNote: sanitizeAiErrorMessage(
+          err instanceof Error ? err.message : String(err)
+        ),
+        technicalError: null,
+        items: [],
+      });
+      setStep('review');
+    } finally {
+      if (urlAbortRef.current === controller) {
+        urlAbortRef.current = null;
+      }
+      if (urlRequestEpochRef.current === epoch) {
+        setIsLoadingUrl(false);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!open || step !== 'capture' || captureMode !== 'camera') {
       void stopCamera();
@@ -321,6 +423,7 @@ export function NfceScannerModal({
     }
 
     let cancelled = false;
+    let hasDecoded = false;
     setCameraError(null);
 
     const startCamera = async () => {
@@ -344,52 +447,28 @@ export function NfceScannerModal({
         });
         scannerRef.current = scanner;
 
-        await scanner.start(
-          { facingMode: 'environment' },
-          {
+        await startHtml5QrcodeWithFallback({
+          scanner,
+          config: {
             fps: 12,
             qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
               width: Math.max(210, Math.min(340, Math.floor(viewfinderWidth * 0.9))),
               height: Math.max(130, Math.min(220, Math.floor(viewfinderHeight * 0.62))),
             }),
           },
-          async (decodedText) => {
-            if (cancelled) return;
+          isCancelled: () => cancelled,
+          onSuccess: async (decodedText) => {
+            if (cancelled || hasDecoded) return;
+            hasDecoded = true;
             await stopCamera();
+            if (cancelled) return;
             setUrlInput(decodedText);
-            const deps = latestCameraDepsRef.current;
-            const quickDuplicate = findDuplicateReceipt(
-              { rawInput: decodedText },
-              deps.importedReceiptKeys
-            );
-            if (quickDuplicate) {
-              setDraft({
-                marketName: quickDuplicate.marketName,
-                date: quickDuplicate.date,
-                accessKey: quickDuplicate.accessKey ?? null,
-                sourceUrl: quickDuplicate.normalizedUrl ?? null,
-                totalAmount: quickDuplicate.totalAmount,
-                items: [],
-              });
-              setStep('review');
-              return;
-            }
-            setIsLoadingUrl(true);
-            const parsed = await parseNfceUrlWithFallback(
-              decodedText,
-              deps.pantryItems,
-              deps.ignoredItems,
-              deps.availableCategories
-            );
-            setDraft(parsed);
-            deps.applyVehicleInferenceForDraft(parsed);
-            setIsLoadingUrl(false);
-            setStep('review');
+            await runConsultUrlWithDeps(decodedText, latestCameraDepsRef.current);
           },
-          () => {
+          onError: () => {
             // Frame scan miss ignored
-          }
-        );
+          },
+        });
 
         if (cancelled) {
           try {
@@ -404,11 +483,10 @@ export function NfceScannerModal({
             scannerRef.current = null;
           }
         }
-      } catch {
+      } catch (err) {
+        await stopCamera();
         if (!cancelled) {
-          setCameraError(
-            'Câmera indisponível ou sem permissão neste navegador. Cole a URL/chave de 44 dígitos ou importe foto/PDF no Modo IA.'
-          );
+          setCameraError(classifyCameraErrorMessage(err));
         }
       }
     };
@@ -419,47 +497,23 @@ export function NfceScannerModal({
       cancelled = true;
       void stopCamera();
     };
-  }, [open, step, captureMode]);
+  }, [open, step, captureMode, cameraRetryKey]);
 
   const handleSelectCaptureMode = (nextMode: CaptureMode) => {
     if (nextMode === captureMode) return;
     cancelPhotoRetryAndRequest();
+    cancelUrlRequest();
     setCaptureMode(nextMode);
   };
 
   const handleConsultUrl = async (rawUrl: string) => {
-    const trimmed = rawUrl.trim();
-    if (!trimmed) return;
-    await stopCamera();
-
-    const quickDuplicate = findDuplicateReceipt(
-      { rawInput: trimmed },
-      importedReceiptKeys
-    );
-    if (quickDuplicate) {
-      setDraft({
-        marketName: quickDuplicate.marketName,
-        date: quickDuplicate.date,
-        accessKey: quickDuplicate.accessKey ?? null,
-        sourceUrl: quickDuplicate.normalizedUrl ?? null,
-        totalAmount: quickDuplicate.totalAmount,
-        items: [],
-      });
-      setStep('review');
-      return;
-    }
-
-    setIsLoadingUrl(true);
-    const parsed = await parseNfceUrlWithFallback(
-      trimmed,
+    await runConsultUrlWithDeps(rawUrl, {
       pantryItems,
       ignoredItems,
-      availableCategories
-    );
-    setDraft(parsed);
-    applyVehicleInferenceForDraft(parsed);
-    setIsLoadingUrl(false);
-    setStep('review');
+      availableCategories,
+      importedReceiptKeys,
+      applyVehicleInferenceForDraft,
+    });
   };
 
   const handleParseUrl = async (e: React.FormEvent) => {
@@ -554,88 +608,101 @@ export function NfceScannerModal({
     setRewardedUnlockNotice(null);
     setIsLoadingPhoto(true);
 
-    const {
-      draft: photoDraft,
-      error,
-      aborted,
-      partial,
-    } = await parseNfcePhotoWithGemini(
-      file,
-      pantryItems,
-      ignoredItems,
-      availableCategories,
-      {
-        signal: controller.signal,
-        onRetryStatus: (status) => {
-          if (photoRequestEpochRef.current === epoch) {
-            setPhotoRetryMessage(status.message);
-          }
-        },
-      }
-    );
-
-    if (photoRequestEpochRef.current !== epoch || aborted) {
-      return;
-    }
-
-    photoAbortRef.current = null;
-    setIsLoadingPhoto(false);
-    setPhotoRetryMessage(null);
-
-    const preservedAccessKey =
-      photoDraft.accessKey ||
-      partial?.accessKey ||
-      draft?.accessKey ||
-      extractNfceAccessKey(urlInput) ||
-      null;
-
-    if (photoDraft.items.length === 0) {
-      const displayErr = sanitizeAiErrorMessage(
-        error || photoDraft.sourceNote || null
-      );
-      setPhotoError(displayErr);
-      setLastAiPartial({
-        marketName: partial?.marketName || photoDraft.marketName,
-        date: partial?.date || photoDraft.date,
-        accessKey: preservedAccessKey,
-        totalAmount: partial?.totalAmount ?? photoDraft.totalAmount ?? null,
-      });
-
-      if (step === 'capture' && captureMode === 'photo') {
-        if (preservedAccessKey && !draft?.accessKey) {
-          setDraft({
-            ...photoDraft,
-            accessKey: preservedAccessKey,
-            sourceUrl: draft?.sourceUrl || null,
-            technicalError: null,
-          });
+    try {
+      const {
+        draft: photoDraft,
+        error,
+        aborted,
+        partial,
+      } = await parseNfcePhotoWithGemini(
+        file,
+        pantryItems,
+        ignoredItems,
+        availableCategories,
+        {
+          signal: controller.signal,
+          onRetryStatus: (status) => {
+            if (photoRequestEpochRef.current === epoch) {
+              setPhotoRetryMessage(status.message);
+            }
+          },
         }
+      );
+
+      if (photoRequestEpochRef.current !== epoch || aborted) {
         return;
       }
 
-      setDraft({
+      const preservedAccessKey =
+        photoDraft.accessKey ||
+        partial?.accessKey ||
+        draft?.accessKey ||
+        extractNfceAccessKey(urlInput) ||
+        null;
+
+      if (photoDraft.items.length === 0) {
+        const displayErr = sanitizeAiErrorMessage(
+          error || photoDraft.sourceNote || null
+        );
+        setPhotoError(displayErr);
+        setLastAiPartial({
+          marketName: partial?.marketName || photoDraft.marketName,
+          date: partial?.date || photoDraft.date,
+          accessKey: preservedAccessKey,
+          totalAmount: partial?.totalAmount ?? photoDraft.totalAmount ?? null,
+        });
+
+        if (step === 'capture' && captureMode === 'photo') {
+          if (preservedAccessKey && !draft?.accessKey) {
+            setDraft({
+              ...photoDraft,
+              accessKey: preservedAccessKey,
+              sourceUrl: draft?.sourceUrl || null,
+              technicalError: null,
+            });
+          }
+          return;
+        }
+
+        setDraft({
+          ...photoDraft,
+          accessKey: preservedAccessKey,
+          sourceUrl: draft?.sourceUrl || null,
+          technicalError: null,
+        });
+        setStep('review');
+        return;
+      }
+
+      const mergedDraft: NfceReceiptDraft = {
         ...photoDraft,
         accessKey: preservedAccessKey,
         sourceUrl: draft?.sourceUrl || null,
         technicalError: null,
-      });
+      };
+
+      consumeAiPhotoScan();
+      setLastAiPartial(null);
+      setManualEntryOpen(false);
+      applyVehicleInferenceForDraft(mergedDraft);
+      setDraft(mergedDraft);
       setStep('review');
-      return;
+    } catch (err) {
+      if (photoRequestEpochRef.current !== epoch) {
+        return;
+      }
+      setPhotoError(
+        sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err))
+      );
+    } finally {
+      if (photoAbortRef.current === controller) {
+        photoAbortRef.current = null;
+      }
+      if (photoRequestEpochRef.current === epoch) {
+        setIsLoadingPhoto(false);
+        setPhotoRetryMessage(null);
+      }
     }
-
-    const mergedDraft: NfceReceiptDraft = {
-      ...photoDraft,
-      accessKey: preservedAccessKey,
-      sourceUrl: draft?.sourceUrl || null,
-      technicalError: null,
-    };
-
-    consumeAiPhotoScan();
-    setLastAiPartial(null);
-    setManualEntryOpen(false);
-    applyVehicleInferenceForDraft(mergedDraft);
-    setDraft(mergedDraft);
-    setStep('review');
   };
 
   const handlePhotoSelected = async (
@@ -644,6 +711,16 @@ export function NfceScannerModal({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const isSupported =
+      file.type.startsWith('image/') ||
+      file.type === 'application/pdf' ||
+      /\.(jpe?g|png|webp|heic|heif|pdf)$/i.test(file.name);
+    if (!isSupported) {
+      setPhotoError(
+        'Formato de arquivo não suportado. Envie uma foto (JPG, PNG, WEBP, HEIC) ou arquivo PDF da nota.'
+      );
+      return;
+    }
     await runPhotoAnalysis(file);
   };
 
@@ -1312,6 +1389,7 @@ export function NfceScannerModal({
                   type="button"
                   onClick={() => {
                     cancelPhotoRetryAndRequest();
+                    cancelUrlRequest();
                     setStep('capture');
                   }}
                   className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-semibold hover:bg-slate-50"
@@ -1345,7 +1423,7 @@ export function NfceScannerModal({
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/*,application/pdf,.pdf"
+        accept="image/*,.heic,.heif,application/pdf,.pdf"
         onChange={handlePhotoSelected}
         className="hidden"
       />
@@ -1395,12 +1473,68 @@ export function NfceScannerModal({
             <div className="space-y-3">
               <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 min-h-[220px] flex flex-col items-center justify-center relative">
                 <div id={scannerContainerId} className="w-full" />
-                {cameraError && (
-                  <div className="p-5 text-center space-y-2">
+                {isLoadingUrl && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="absolute inset-0 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-5 text-center space-y-3 z-10"
+                  >
+                    <Loader2 className="w-8 h-8 animate-spin text-[#10B981]" />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-white">
+                        QR Code lido! Consultando nota...
+                      </p>
+                      <p className="text-xs text-slate-300">
+                        Buscando itens diretamente no portal da SEFAZ.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelUrlRequest();
+                        setCameraRetryKey((k) => k + 1);
+                      }}
+                      className="min-h-[36px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                    >
+                      Cancelar e ler outro código
+                    </button>
+                  </div>
+                )}
+                {cameraError && !isLoadingUrl && (
+                  <div className="p-5 text-center space-y-3">
                     <Barcode className="w-8 h-8 text-slate-400 mx-auto" />
                     <p className="text-xs text-slate-200 leading-relaxed">
                       {cameraError}
                     </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCameraError(null);
+                          setCameraRetryKey((k) => k + 1);
+                        }}
+                        className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Tentar câmera novamente</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectCaptureMode('photo')}
+                        className="min-h-[38px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Usar Foto / PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectCaptureMode('url')}
+                        className="min-h-[38px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-700"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>Colar URL / Chave</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1628,7 +1762,10 @@ export function NfceScannerModal({
                         : 'Ler com IA: Foto ou PDF da Nota'}
                     </p>
                     <p className="text-xs text-slate-500">
-                      Aceita imagens (JPG, PNG, WEBP) e PDF de DANFE (NF-e), NFS-e de oficina/serviços ou recibos sem QR Code. Identifica itens, categoria, placa e KM automaticamente.
+                      Aceita imagens (JPG, PNG, WEBP, HEIC) e PDF de DANFE (NF-e), NFS-e de oficina/serviços ou recibos sem QR Code.
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Dica: apoie a nota em superfície plana, bem iluminada e com os valores visíveis.
                     </p>
                   </div>
 
@@ -2013,7 +2150,7 @@ export function NfceScannerModal({
               </div>
             )}
 
-            {!duplicateEntry && (draft.sourceNote || draft.technicalError) && (
+            {!duplicateEntry && draft.sourceNote && (
               <div
                 className={`rounded-xl px-3 py-2.5 border space-y-2 ${
                   draft.items.length === 0
@@ -2021,15 +2158,7 @@ export function NfceScannerModal({
                     : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 }`}
               >
-                {draft.sourceNote && (
-                  <p className="text-xs leading-relaxed">{draft.sourceNote}</p>
-                )}
-                {draft.technicalError &&
-                  !/^\s*[\[{]/.test(draft.technicalError) && (
-                    <p className="text-[11px] font-mono bg-white/80 border border-amber-300/80 rounded-lg px-2.5 py-1.5 text-red-700 break-words">
-                      Detalhe técnico: {draft.technicalError}
-                    </p>
-                  )}
+                <p className="text-xs leading-relaxed">{draft.sourceNote}</p>
                 {isLoadingPhoto && photoRetryMessage && (
                   <p className="text-xs font-medium text-amber-900 inline-flex items-center gap-1.5">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -2038,10 +2167,29 @@ export function NfceScannerModal({
                 )}
                 {draft.items.length === 0 && (
                   <div className="flex flex-wrap gap-2">
+                    {(draft.sourceUrl || draft.accessKey || urlInput.trim()) && (
+                      <button
+                        type="button"
+                        disabled={isLoadingUrl || isLoadingPhoto}
+                        onClick={() =>
+                          void handleConsultUrl(
+                            draft.sourceUrl || urlInput.trim() || draft.accessKey || ''
+                          )
+                        }
+                        className="min-h-[38px] px-3 rounded-lg bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {isLoadingUrl ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Consultar link novamente</span>
+                      </button>
+                    )}
                     {lastPhotoFile && (
                       <button
                         type="button"
-                        disabled={isLoadingPhoto}
+                        disabled={isLoadingPhoto || isLoadingUrl}
                         onClick={handleRetryLastPhoto}
                         className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
                       >
@@ -2050,12 +2198,12 @@ export function NfceScannerModal({
                         ) : (
                           <RefreshCw className="w-3.5 h-3.5" />
                         )}
-                        <span>Tentar novamente</span>
+                        <span>Tentar foto novamente</span>
                       </button>
                     )}
                     <button
                       type="button"
-                      disabled={isLoadingPhoto}
+                      disabled={isLoadingPhoto || isLoadingUrl}
                       onClick={() => photoInputRef.current?.click()}
                       className="min-h-[38px] px-3 rounded-lg bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-700 disabled:opacity-50"
                     >
@@ -2072,7 +2220,7 @@ export function NfceScannerModal({
                     </button>
                     <button
                       type="button"
-                      disabled={isLoadingPhoto}
+                      disabled={isLoadingPhoto || isLoadingUrl}
                       onClick={() => galleryInputRef.current?.click()}
                       className="min-h-[38px] px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/60 disabled:opacity-50"
                     >
@@ -2081,7 +2229,7 @@ export function NfceScannerModal({
                     </button>
                     <button
                       type="button"
-                      disabled={isLoadingPhoto}
+                      disabled={isLoadingPhoto || isLoadingUrl}
                       onClick={handleAddEmptyLine}
                       className="min-h-[38px] px-3 rounded-lg bg-white border border-amber-300 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100/60 disabled:opacity-50"
                     >
