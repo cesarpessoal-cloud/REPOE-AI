@@ -106,6 +106,7 @@ import {
 } from './components/PremiumPlanModal';
 import { useSubscription } from './hooks/useSubscription';
 import { AdminMutationEvent, SuperAdminModal } from './components/SuperAdminModal';
+import { SupportContactSection } from './components/SupportContactSection';
 import {
   OfflineBanner,
   PWAInstallBanner,
@@ -4141,7 +4142,7 @@ export default function App() {
       </div>
 
       {/* Main Content Canvas */}
-      <main className="flex-1 w-full max-w-6xl min-w-0 mx-auto px-3 sm:px-6 pt-4 pb-24 md:pb-10">
+      <main className="flex-1 w-full max-w-6xl min-w-0 mx-auto px-3 sm:px-6 pt-4 pb-6 md:pb-10">
         {activeTab === 'painel' && (
           <DashboardView
             key={
@@ -4287,23 +4288,28 @@ export default function App() {
         )}
       </main>
 
-      {/* Quiet Desktop Footer */}
-      <footer className="hidden md:block border-t border-slate-200/70 bg-white/60">
-        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between text-xs text-slate-500">
-          <span>
-            Repõe Aí ·{' '}
-            {isRealtimeConnected
-              ? `Sincronização ativa (${state.sync.inviteCode})`
-              : 'Armazenamento local no navegador'}
-          </span>
-          <button
-            type="button"
-            onClick={() => setBackupOpen(true)}
-            className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-[#059669] transition-colors"
-          >
-            <ArchiveRestore className="w-3.5 h-3.5" />
-            <span>Configurações, Ignorados e Backup (JSON)</span>
-          </button>
+      {/* Quiet Footer */}
+      <footer className="border-t border-slate-200/70 bg-white/60 pb-20 md:pb-0">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 min-w-0">
+            <span>
+              Repõe Aí ·{' '}
+              {isRealtimeConnected
+                ? `Sincronização ativa (${state.sync.inviteCode})`
+                : 'Armazenamento local no navegador'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setBackupOpen(true)}
+              className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-[#059669] transition-colors"
+            >
+              <ArchiveRestore className="w-3.5 h-3.5" />
+              <span>Configurações, Ignorados e Backup (JSON)</span>
+            </button>
+          </div>
+          <div className="pt-2 border-t border-slate-200/60">
+            <SupportContactSection variant="footer" />
+          </div>
         </div>
       </footer>
 

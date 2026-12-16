@@ -14,6 +14,7 @@ import {
   PremiumBillingCycle,
   PremiumOfferCard,
 } from './PremiumPlanModal';
+import { SupportContactSection } from './SupportContactSection';
 
 interface BackupModalProps {
   open: boolean;
@@ -230,6 +231,8 @@ export function BackupModal({
               <span>Restaurar itens iniciais de exemplo</span>
             </button>
           )}
+
+          <SupportContactSection variant="card" />
 
           {onOpenAdmin && (
             <div className="pt-2 flex justify-end">
